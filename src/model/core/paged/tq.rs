@@ -561,6 +561,7 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             prefetch: 0,
             span: std::ptr::null(),
             q_off: 0,
+            split_fixed: 0,
             oq: std::ptr::null_mut(),
             od: std::ptr::null_mut(),
             oq_npad: 0,
