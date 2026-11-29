@@ -27,8 +27,9 @@ use std::ops::Range;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Frames before this version are refused: both ranks must run the same build.
-const VERSION: u32 = 16;
+/// Frames before this version are refused: both ranks must run the same build. 17: rank 1's
+/// [`Reply::Hello`] says whether its MoE routers run on Legion's kernel (#1183).
+const VERSION: u32 = 17;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,8 +300,14 @@ pub fn rows_check(v: &[f32]) -> u64 {
 /// Rank 1's answer to each request, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
+    /// The answer to a [`Request::Hello`] or [`Request::TpHello`]: the rank's KV blocks and,
+    /// `router_miss`, why one of its main-pass MoE routers misses Legion's router kernel
+    /// ([`crate::model::core::Model::legion_router_miss`]; `None`: every one takes it). Rank 0
+    /// folds a prompt's long last part into the grid's step only where no rank reports a miss
+    /// (#1183): rank 1 of a split holds routers rank 0 never sees.
     Hello {
         n_blocks: u32,
+        router_miss: Option<String>,
     },
     Done,
     /// A step's output ([`crate::model::core::StepOutput`]) and rank 1's milliseconds on it.
@@ -822,8 +829,13 @@ impl Reply {
         let mut head = Vec::new();
         let mut bulk = Vec::new();
         let kind = match self {
-            Reply::Hello { n_blocks } => {
+            Reply::Hello {
+                n_blocks,
+                router_miss,
+            } => {
                 put_u32(&mut head, n_blocks);
+                head.push(u8::from(router_miss.is_some()));
+                head.extend_from_slice(router_miss.unwrap_or_default().as_bytes());
                 R_HELLO
             }
             Reply::Done => R_DONE,
@@ -861,7 +873,18 @@ impl Reply {
     fn decode(kind: u32, head: &[u8], bulk: Vec<f32>) -> Result<Self, String> {
         let mut r = Cursor { b: head, at: 0 };
         let reply = match kind {
-            R_HELLO => Reply::Hello { n_blocks: r.u32()? },
+            R_HELLO => {
+                let n_blocks = r.u32()?;
+                let router_miss = (r.u8()? != 0).then(|| {
+                    let why = String::from_utf8_lossy(&head[r.at..]).into_owned();
+                    r.at = head.len();
+                    why
+                });
+                Reply::Hello {
+                    n_blocks,
+                    router_miss,
+                }
+            }
             R_DONE => Reply::Done,
             R_STEP => {
                 let argmax = r.u32s()?;
