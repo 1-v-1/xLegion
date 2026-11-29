@@ -171,8 +171,9 @@ pub fn set_d512_pair(on: bool) {
 }
 
 /// [`set_d512_pair`] for the calling thread's launches (benches): `Some(0)` `paged_prefill_mma`,
-/// `Some(1)` the pair kernel for every group it covers, `Some(-1)` [`d512_pair`]'s pick; `None`
-/// follows [`set_d512_pair`] again.
+/// `Some(n)` the pair kernel with `n` tokens a CTA (1, 2 or 4; any other positive `n` 4) for
+/// every group it covers, `Some(-1)` [`d512_pair_tokens`]'s pick; `None` follows
+/// [`set_d512_pair`] again.
 pub fn set_d512_pair_here(mode: Option<i32>) {
     PAIR_HERE.with(|c| c.set(mode));
 }
@@ -185,9 +186,30 @@ pub fn d512_pair(n_tok: usize, n_seqs: usize, n_head_kv: usize, sms: usize) -> b
     n_tok >= 2 && sms > 0 && n_tok.div_ceil(4) * n_head_kv * n_seqs <= sms
 }
 
-/// The launch's `d512_pair` ([`set_d512_pair`]): 0 unless the group has heads of 512 at 8 query
-/// heads a kv head in a cache that is not compact, more than one token per sequence and no
-/// split over the key blocks.
+/// The warp-pair kernel's tokens a CTA for a group ([`d512_pair`]'s arguments), 0 where the group
+/// does not take it (#1161). A CTA has a warp pair per token (a token's 8 query heads), so at 4
+/// tokens a CTA a verify step of one sequence is only `ceil(n_tok / 4) × n_head_kv` CTAs, each
+/// walking the whole context: 8 on a GB10's 48 SMs at 8 tokens and Gemma 4 31B's 4 kv heads.
+/// Two tokens a CTA where that grid still fits one wave, else 4: on a GB10 at one sequence a call
+/// of 2-16 tokens runs 11-14% faster at 8K-64K keys (3.66 -> 3.22 ms at 8 tokens and 64K),
+/// even at 2 tokens, where both grids are 4 CTAs; at 4 sequences of 2-4 tokens both take the
+/// same time. One token a CTA is no faster than 4 at 4-8 tokens (the calls read the cache at
+/// about the same rate) and loses past one wave, so the pick never takes it. A pair's work
+/// depends only on its token's columns, so every choice gives the same bits.
+pub fn d512_pair_tokens(n_tok: usize, n_seqs: usize, n_head_kv: usize, sms: usize) -> usize {
+    if !d512_pair(n_tok, n_seqs, n_head_kv, sms) {
+        return 0;
+    }
+    if n_tok.div_ceil(2) * n_head_kv * n_seqs <= sms {
+        2
+    } else {
+        4
+    }
+}
+
+/// The launch's `d512_pair` ([`set_d512_pair`]), the pair kernel's tokens a CTA (1, 2 or 4): 0
+/// unless the group has heads of 512 at 8 query heads a kv head in a cache that is not compact,
+/// more than one token per sequence and no split over the key blocks.
 #[cfg(feature = "cuda")]
 fn d512_pair_for(
     d: usize,
@@ -208,9 +230,11 @@ fn d512_pair_for(
     {
         -1 => {
             let sms = crate::hw::per_device::current().map_or(0, crate::hw::per_device::sm_count);
-            i32::from(d512_pair(n_tok, n_seqs, n_head_kv, sms.max(0) as usize))
+            d512_pair_tokens(n_tok, n_seqs, n_head_kv, sms.max(0) as usize) as i32
         }
-        m => i32::from(m > 0),
+        m if m <= 0 => 0,
+        m @ (1 | 2) => m,
+        _ => 4,
     }
 }
 
@@ -268,7 +292,7 @@ pub fn set_d512_prefetch_here(on: Option<bool>) {
 }
 
 /// The launch's `prefetch` (#689 r20): 1 where the group runs on the warp-pair kernel
-/// (`d512_pair` 1) and [`set_d512_prefetch_here`] says so, else by default with at most
+/// (`d512_pair` > 0) and [`set_d512_prefetch_here`] says so, else by default with at most
 /// [`D512_PREFETCH_SEQS`] sequences. On a GB10 a cold call of Gemma 4 31B's global attention at
 /// one sequence runs 8-10% faster with it from 32K keys on, while 4 sequences' pages at once
 /// run up to 8% slower.
@@ -1186,8 +1210,9 @@ struct LaunchParams {
     /// With `split`: every row of a 2-16-token group split over the key blocks, the weights of
     /// this many blocks at a time ([`wmma_split_plan`]); 0: the last token's rows only.
     vsplit_chunk: i32,
-    /// Heads of 512 at 8 query heads a kv head on sm_80+: 1 runs the group on the warp-pair
-    /// prefill kernel ([`d512_pair_for`]); 0: `paged_prefill_mma`.
+    /// Heads of 512 at 8 query heads a kv head on sm_80+: 1, 2 or 4 runs the group on the
+    /// warp-pair prefill kernel with that many tokens a CTA ([`d512_pair_for`]); 0:
+    /// `paged_prefill_mma`.
     d512_pair: i32,
     /// Heads of 256 at 6 query heads a kv head on sm_80+: 1 runs the group on the pair kernel, 2 on
     /// the quad kernel ([`verify_grid_for`]); 0: `paged_prefill_mma`.
@@ -1852,6 +1877,8 @@ pub mod hopper;
 mod m884_tests;
 #[cfg(test)]
 mod oq_tests;
+#[cfg(all(test, feature = "cuda"))]
+mod pair_tests;
 #[cfg(test)]
 mod parts_tests;
 pub mod qm_bench;

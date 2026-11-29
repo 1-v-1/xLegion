@@ -12,8 +12,11 @@
 // chunk: warp h owns output dims c * 256 + h * 128 .. + 127 of chunks c = 0, 1, so both work on
 // every V chunk. On a K chunk warp h takes the 16-key blocks 2 h and 2 h + 1 of the 64-key tile;
 // the pair swaps its column maxima, the sum and its halves of P through 768 bytes of shared memory
-// behind a 64-thread barrier. A CTA: 8 warps, 4 pairs, 32 query columns of one kv head (half of
-// paged_prefill_mma's), K and V through the same ring of 64 keys x 256 dims, three stages.
+// behind a 64-thread barrier. A CTA: P = 4, 2 or 1 warp pairs (8, 4 or 2 warps), 8 query columns
+// a pair (a token's 8 query heads), K and V through the same ring of 64 keys x 256 dims, three
+// stages. P = 4 is 32 columns (half of paged_prefill_mma's); fewer pairs put fewer tokens in a CTA
+// for more CTAs on a verify step's small grid (#1161): each pair's columns are one token whatever
+// P is, and a pair's work depends only on them, so every P gives the same bits.
 //
 // Every value goes through the same operations in the same order as there:
 // - A score is one chain of 16 MMAs from zero per K chunk, the two added as s0 + s1; scale and
@@ -31,10 +34,11 @@
 
 namespace fa_pair {
 
-template <int D> struct Shape {
+template <int D, int P = 4> struct Shape {
     static_assert(D == 512, "the warp-pair kernel is for heads of 512");
-    static constexpr int NW      = 8;                              // warps per CTA
-    static constexpr int PAIRS   = NW / 2;                         // warp pairs
+    static_assert(P == 1 || P == 2 || P == 4, "1, 2 or 4 warp pairs a CTA");
+    static constexpr int PAIRS   = P;                              // warp pairs
+    static constexpr int NW      = 2 * PAIRS;                      // warps per CTA
     static constexpr int COLS    = 8 * PAIRS;                      // query columns per CTA
     static constexpr int CH      = 256;                            // dims per chunk
     static constexpr int NS      = 3;                              // ring stages
@@ -52,10 +56,10 @@ __device__ __forceinline__ void pair_sync(int id) {
 }
 #endif
 
-template <int D, int G>
-__global__ void __launch_bounds__(Shape<D>::NW * 32, 1) paged_prefill_pair(const legion_paged_attn p) {
+template <int D, int G, int P>
+__global__ void __launch_bounds__(Shape<D, P>::NW * 32, 1) paged_prefill_pair(const legion_paged_attn p) {
 #ifdef LEGION_PAGED_MMA
-    using SH = Shape<D>;
+    using SH = Shape<D, P>;
     using fa::cp_async16;
     using fa::ldsm;
     using fa::ldsm_t;
@@ -413,17 +417,31 @@ __global__ void __launch_bounds__(Shape<D>::NW * 32, 1) paged_prefill_pair(const
 #endif
 }
 
-// Where legion_paged_attn::d512_pair says so (heads of 512, 8 query heads a kv head, a non-compact
-// cache, no key-block split). -1: no shared memory for it on this device (paged_prefill_mma instead).
-template <int D, int G>
-int launch(const legion_paged_attn & p, cudaStream_t st) {
+// One launch of paged_prefill_pair with P warp pairs (P tokens) a CTA. -1: no shared memory for it
+// on this device.
+template <int D, int G, int P>
+int launch_pairs(const legion_paged_attn & p, cudaStream_t st) {
+    using SH = Shape<D, P>;
     static std::atomic<int8_t> opted_in[GGML_CUDA_MAX_DEVICES];
-    if (!legion_device::smem_opt_in(opted_in, paged_prefill_pair<D, G>, (int) Shape<D>::SMEM)) {
+    if (!legion_device::smem_opt_in(opted_in, paged_prefill_pair<D, G, P>, (int) SH::SMEM)) {
         return -1;
     }
-    constexpr int QT = Shape<D>::COLS / G;
-    paged_prefill_pair<D, G><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), Shape<D>::NW * 32, Shape<D>::SMEM, st>>>(p);
+    constexpr int QT = SH::COLS / G;
+    paged_prefill_pair<D, G, P><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), SH::NW * 32, SH::SMEM, st>>>(p);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+// Where legion_paged_attn::d512_pair says so (heads of 512, 8 query heads a kv head, a non-compact
+// cache, no key-block split), with d512_pair tokens a CTA (1, 2 or 4; paged::d512_pair_tokens).
+// -1: no shared memory for it on this device (paged_prefill_mma instead).
+template <int D, int G>
+int launch(const legion_paged_attn & p, cudaStream_t st) {
+    static_assert(G == 8, "a warp pair's 8 columns are one token's query heads");
+    switch (p.d512_pair) {
+        case 1:  return launch_pairs<D, G, 1>(p, st);
+        case 2:  return launch_pairs<D, G, 2>(p, st);
+        default: return launch_pairs<D, G, 4>(p, st);
+    }
 }
 
 }  // namespace fa_pair

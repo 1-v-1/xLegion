@@ -118,9 +118,10 @@ struct legion_paged_attn {
     // is paged::wmma_split_plan on the Rust side).
     int32_t vsplit_chunk;
     // Heads of 512 at 8 query heads a kv head, not compact, on sm_80+ without a split (Gemma 4's
-    // global layers, #1181): 1 runs the group on paged_prefill_pair (sm80/paged_attn_pair.cuh,
-    // each column's output over a warp pair) instead of paged_prefill_mma; the same bits. Picked
-    // on the Rust side (paged::d512_pair) for small groups.
+    // global layers, #1181): 1, 2 or 4 runs the group on paged_prefill_pair (sm80/paged_attn_pair.cuh,
+    // each column's output over a warp pair) with that many tokens a CTA (#1161) instead of
+    // paged_prefill_mma; the same bits. Picked on the Rust side (paged::d512_pair_tokens) for small
+    // groups.
     int32_t d512_pair;
     // Heads of 256 at 6 query heads a kv head, not compact, on sm_80+ without a split (Qwen3.8-27B's
     // attention layers, #689): 1 runs the group on paged_prefill_grid (sm80/paged_attn_grid.cuh,

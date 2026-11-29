@@ -42,7 +42,8 @@ pub struct PagedQmBenchArgs {
     no_edges: bool,
     /// Heads of 512 instead (`--heads 32,4`: Gemma 4 31B's global layers): these kernels against
     /// `paged_prefill_mma` (#1181), `--modes` ignored: `auto` (the warp-pair kernel where the
-    /// default picks it), `pair` (the warp-pair kernel for every group), `split` (over the key
+    /// default picks it, at the default's tokens a CTA), `pair` / `pair2` / `pair1` (the
+    /// warp-pair kernel at 4 / 2 / 1 tokens a CTA for every group, #1161), `split` (over the key
     /// blocks as `--paged-verify-split`; other bits, timed for reference).
     #[arg(long, value_delimiter = ',')]
     d512: Vec<String>,
@@ -65,7 +66,7 @@ pub struct PagedQmBenchArgs {
     /// 48 MiB read), `tlb` / `tlb64k` (one 4-byte read every 2 MiB / 64 KiB over 8 GiB), `pt64k`
     /// / `pt2m` (the call's own K/V pools touched every 64 KiB / 2 MiB first); parts join with +.
     /// Kernels: `--grid` main, mma (no queries-as-M kernel), auto, pair, quad, quad0; `--d512`
-    /// main / mma, auto, pair. Groups of one token a sequence are decode steps.
+    /// main / mma, auto, pair, pair2, pair1. Groups of one token a sequence are decode steps.
     #[arg(long, value_delimiter = ',')]
     cold: Vec<String>,
     /// With `--cold --d512`: run each kernel with each of these start-of-kernel page prefetches
