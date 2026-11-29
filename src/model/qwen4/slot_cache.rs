@@ -522,27 +522,52 @@ pub(crate) struct SlotCounters {
     pub evictions: u64,
     pub overflow: u64,
     pub drops: u64,
-    /// The first invariant the kernel broke: `(kind, a, b)`, kind 0 for none. A non-zero
-    /// kind is a wrong-read candidate, not a tuning signal - see the kinds in kv_slots.cu.
-    pub bad: (u64, u64, u64),
+    /// The first invariant the kernel broke, and how often they happen. A non-zero kind is a
+    /// wrong-read candidate, not a tuning signal - see the kinds in kv_slots.cu.
+    pub bad: SlotBad,
 }
 
-/// A broken invariant is an error line, once per process: it means a read went somewhere
-/// wrong, which no amount of hit-rate tuning explains away.
+/// What the window says about its broken invariants. `count` is the difference between one
+/// unlucky read and a standing mechanism; `segment` and `age` say whose bytes were wrong and
+/// how long after the slot was written they turned stale - which is exactly what separates
+/// "the copy is wrong" from "a write never refreshed it".
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SlotBad {
+    pub kind: u64,
+    pub block: u64,
+    pub slot: u64,
+    pub count: u64,
+    /// The segment index of the first one: the layer is `index / 2`, K when even, V when odd.
+    pub segment: u64,
+    /// Steps between that slot's bytes being written and the read that found them stale.
+    pub age: u64,
+}
+
+/// A broken invariant is an error line: it means a read went somewhere wrong, which no amount
+/// of hit-rate tuning explains away. It repeats on the stats poll while the count is still
+/// growing, because "once at startup" and "every few seconds" are different problems and the
+/// first line alone cannot tell them apart. The `age` is the discriminator: 0 says the copy
+/// itself is wrong, anything else says the authority moved after the slot was written.
 #[cfg(feature = "cuda")]
-pub(crate) fn report_bad(bad: (u64, u64, u64)) {
-    if bad.0 == 0 {
+pub(crate) fn report_bad(bad: SlotBad) {
+    if bad.kind == 0 {
         return;
     }
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let prev = SEEN.swap(bad.count, std::sync::atomic::Ordering::Relaxed);
+    if bad.count <= prev {
         return;
     }
     tracing::error!(
-        kind = bad.0,
-        a = bad.1,
-        b = bad.2,
-        "kv slots: a window invariant broke (1 entry names an unclaimed slot, 2 id outside the pool, 3 mapping past the window, 4 victim took a live slot, 5 a copy did not land, 6 a slot a hit read is not its block's bytes)"
+        kind = bad.kind,
+        block = bad.block,
+        slot = bad.slot,
+        count = bad.count,
+        since = bad.count - prev,
+        layer = bad.segment / 2,
+        kv = if bad.segment % 2 == 0 { "K" } else { "V" },
+        age = bad.age,
+        "kv slots: a window invariant broke (1 entry names an unclaimed slot, 2 id outside the pool, 3 mapping past the window, 4 victim took a live slot, 5 a copy did not land, 6 a slot a hit read is not its block's bytes; age 0 = the copy itself, age > 0 = the authority changed after the slot was written)"
     );
 }
 
@@ -588,20 +613,32 @@ pub(crate) fn read_counters() -> SlotCounters {
     if !ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         return SlotCounters::default();
     }
-    let mut out = [0u64; 11];
+    let mut out = [0u64; 13];
     let mut sum = [0u64; 6];
-    let mut bad = (0u64, 0u64, 0u64);
+    let mut bad = SlotBad::default();
     let mut devs: Vec<usize> = pools().lock().unwrap().iter().map(|&(_, d)| d).collect();
     devs.sort_unstable();
     devs.dedup();
     for &dev in devs.iter() {
-        // SAFETY: plain C, `out` is 6 u64s.
+        // SAFETY: plain C, `out` is 6 counters plus the invariant report.
         if unsafe { legion_kv_slots_read(dev as i32, out.as_mut_ptr()) } == 0 {
             for (a, b) in sum.iter_mut().zip(out.iter()) {
                 *a += *b;
             }
-            if out[6] != 0 && bad.0 == 0 {
-                bad = (out[6], out[7], out[8]);
+            if out[6] != 0 {
+                // How often adds across devices; whose bytes were wrong stays the first one.
+                let seen = SlotBad {
+                    kind: out[6],
+                    block: out[7],
+                    slot: out[8],
+                    count: out[9],
+                    segment: out[10],
+                    age: out[11],
+                };
+                bad.count += seen.count;
+                if bad.kind == 0 {
+                    bad = seen;
+                }
             }
         }
     }
@@ -728,7 +765,7 @@ pub(crate) fn read_counters() -> SlotCounters {
 }
 
 #[cfg(not(feature = "cuda"))]
-pub(crate) fn report_bad(_: (u64, u64, u64)) {}
+pub(crate) fn report_bad(_: SlotBad) {}
 
 /// The engine's release hook: a block the allocator freed loses its slot (§4.10.6). With
 /// the mechanism off this is one relaxed load on the allocator's path.

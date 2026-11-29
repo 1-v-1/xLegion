@@ -58,7 +58,10 @@ struct ReleaseRing {
     // victim took a slot the walk had already read this call. 5: a copy did not land. 6: a
     // slot a hit read does not hold its block's bytes - the mapping went stale somewhere.
     volatile int bad_kind;
-    volatile long long bad[4];
+    // [0] block, [1] slot, [2] how many times a stale read has been caught at all, [3] the
+    // segment of the first one (layer = index/2, K when even), [4] the steps between that
+    // slot's bytes being written and the read that found them stale.
+    volatile long long bad[8];
     static const int R = 1 << 16;
     volatile int ids[R];
 };
@@ -86,6 +89,7 @@ struct Slots {
     int3* verify_list = nullptr;       // (copy_max) sampled hits: (block, slot, segment)
     int32_t* verify_count = nullptr;
     int32_t* ref_epoch = nullptr;      // (w) the resolve epoch that last read each slot
+    int32_t* slot_set = nullptr;       // (w) the resolve epoch that last wrote each slot's bytes
     int32_t* meta = nullptr;           // [0] the clock hand, [1] the epoch: device-persistent
     Seg* segs = nullptr;               // (n_segs) the copy targets
     int n_segs = 0;
@@ -113,7 +117,7 @@ void free_state(Slots& s) {
     cudaFree(s.residency);   cudaFree(s.slot_block); cudaFree(s.slot_ref);
     cudaFree(s.ctl);         cudaFree(s.claim_list); cudaFree(s.copy_list);
     cudaFree(s.copy_count);  cudaFree(s.refresh_count); cudaFree(s.protected_mark);
-    cudaFree(s.claimed_mark); cudaFree(s.ref_epoch);
+    cudaFree(s.claimed_mark); cudaFree(s.ref_epoch); cudaFree(s.slot_set);
     cudaFree(s.span_list); cudaFree(s.span_count);
     cudaFree(s.verify_list); cudaFree(s.verify_count);
     cudaFree(s.meta);        cudaFree(s.segs);
@@ -197,7 +201,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         if (r < 0) continue;
         s.ref_epoch[r] = epoch;  // read by this step's attention: off-limits to victims
         int q = atomicAdd(s.refresh_count, 1);
-        if (q < s.copy_max) s.copy_list[q] = make_int2((int)b, r);
+        if (q < s.copy_max) { s.copy_list[q] = make_int2((int)b, r); s.slot_set[r] = epoch; }
         else s.residency[b] = -1;  // cannot refresh: drop the copy rather than read it
     }
     __syncthreads();
@@ -313,6 +317,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
             s.slot_block[taken] = (uint32_t)(b + 1);
             s.slot_ref[taken] = 1;
             s.ref_epoch[taken] = epoch;
+            s.slot_set[taken] = epoch;  // its bytes are being written this call
             s.copy_list[out++] = make_int2((int)b, (int)taken);
             atomicAdd(&s.ctl[C_MISSES], 1ULL);
         }
@@ -411,7 +416,19 @@ __global__ void copy_kernel(Slots s) {
     __syncthreads();
     if (sh_diff != 0) {
         s.residency[p.x] = -1;
-        bad(s, 6, p.x, p.y);
+        // Count them: one event and a standing mechanism are different answers, and only the
+        // first one's details are kept.
+        s.ring->bad[2]++;
+        if (s.ring->bad_kind == 0) {
+            s.ring->bad[0] = p.x;
+            s.ring->bad[1] = p.y;
+            s.ring->bad[3] = p.z;
+            // Age 0 means the slot's bytes were written by this very call, so the copy itself
+            // is wrong. Age > 0 means the authority changed after the slot was written: a
+            // write no refresh covered, or an id recycled underneath the mapping.
+            s.ring->bad[4] = (long long)(s.meta[1] - s.slot_set[p.y]);
+            s.ring->bad_kind = 6;
+        }
     }
 }
 
@@ -460,6 +477,7 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
               cudaMalloc((void**)&s.verify_list, copy_max * sizeof(int3)) == cudaSuccess &&
               cudaMalloc((void**)&s.verify_count, 4) == cudaSuccess &&
               cudaMalloc((void**)&s.ref_epoch, w * 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.slot_set, w * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.meta, 8) == cudaSuccess &&
               cudaMalloc((void**)&s.segs, n_segs * sizeof(Seg)) == cudaSuccess &&
               cudaHostAlloc((void**)&s.ring, sizeof(ReleaseRing), cudaHostAllocMapped) == cudaSuccess;
@@ -474,6 +492,7 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
          cudaMemset(s.span_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.verify_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.ref_epoch, 0, w * 4) == cudaSuccess &&
+         cudaMemset(s.slot_set, 0, w * 4) == cudaSuccess &&
          cudaMemset(s.meta, 0, 8) == cudaSuccess;
     if (ok) {
         s.ring->produce = 0;
@@ -554,7 +573,7 @@ int legion_kv_slots_read(int dev, unsigned long long* ctl) {
     ctl[C_DROPS] = it->second.ring->drops;  // counted host-side, so read it from the ring
     const volatile ReleaseRing* r = it->second.ring;
     ctl[6] = (unsigned long long)r->bad_kind;  // the first broken invariant, if any
-    for (int i = 0; i < 4; i++) ctl[7 + i] = (unsigned long long)r->bad[i];
+    for (int i = 0; i < 6; i++) ctl[7 + i] = (unsigned long long)r->bad[i];
     return 0;
 }
 
