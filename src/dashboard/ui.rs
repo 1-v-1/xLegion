@@ -626,6 +626,13 @@ fn pct(v: Option<f64>) -> String {
     na(v, |v| format!("{v:.0}%"))
 }
 
+/// One decimal. The slot panel's `link` now lives in a fraction of a percent after the
+/// window stopped refusing its own writes, and a rounded `0%` there reads as "nothing left
+/// to look at" when it is the number to watch.
+fn pct1(v: Option<f64>) -> String {
+    na(v, |v| format!("{v:.1}%"))
+}
+
 fn tokens(n: u64) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1e6)
@@ -1419,7 +1426,7 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::raw(format!(
             "slot {} tok  served {}",
             tokens(e.kv_slot_window as u64 * 64),
-            pct(share(e.kv_slot_hits))
+            pct1(share(e.kv_slot_hits))
         )));
         // The unserved side spelled out: `prot` is the step's own writes for which the window
         // had no room, `ovf` an ordinary miss it had no room for. Those two ask for different
@@ -1427,7 +1434,7 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         // working set does - so they stay apart even though both are link traffic.
         lines.push(Line::raw(format!(
             "link {} = prot {} ovf {}",
-            pct(share(link)),
+            pct1(share(link)),
             tokens(e.kv_slot_protected),
             tokens(e.kv_slot_overflow)
         )));
@@ -1436,7 +1443,7 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         // rising number is a bug, not a signal to tune).
         let mut last = format!(
             "local {}  evict {}  stale {}",
-            pct(share(e.kv_slot_protected_local)),
+            pct1(share(e.kv_slot_protected_local)),
             tokens(e.kv_slot_evictions),
             e.kv_slot_stale
         );
