@@ -567,7 +567,7 @@ pub(super) struct ModelArgs {
     pub qsa_scores_ggml: bool,
     /// qwen4exp prompt steps: pick the indexer's best pools with ggml's top_k instead of
     /// Legion's one-launch top-k (the same pools, but for scores tied exactly at the threshold).
-    /// For comparisons.
+    /// For comparisons. Rejected with --deterministic because cutoff ties are not repeatable.
     #[arg(long)]
     pub qsa_topk_ggml: bool,
     /// qwen4exp: the hyper-connection mixer's combine-and-norm through the generic kernel
@@ -1268,7 +1268,7 @@ struct EngineArgs {
     /// nothing decoding a prompt still gets the full --max-batch-tokens. Long prompts read
     /// slower meanwhile; pair it with --ttft-target. The fit error is logged every 30 s. Only
     /// step boundaries move. Not with --pipeline-groups above 1 (nor over two machines
-    /// without --pipeline-groups 1).
+    /// without --pipeline-groups 1), or with --deterministic.
     #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(1..))]
     itl_target: Option<u32>,
     /// Model engine: time-to-first-token target in ms, from a request's arrival (off by
@@ -1601,16 +1601,18 @@ struct EngineArgs {
     /// repeated prefix is read again, and the drafts do not adapt. Requests decoded at the same time share steps whose size
     /// changes the sums (#49), so it also admits requests in waves (see
     /// --deterministic-gather-ms): requests sent together give the same bytes every run, and
-    /// a request sent while others run waits for them to finish.
+    /// a request sent while others run waits for them to finish. Refuses a positive
+    /// --spec-draft-temperature, --qsa-topk-ggml, --itl-target and --ttft-target.
     #[arg(long)]
     deterministic: bool,
     /// With --deterministic: an idle server gathers requests until none has arrived for this
     /// many milliseconds (at most 20 times as long), admits them together in a fixed order (by
-    /// prompt, then limits; equal requests in arrival order), and holds requests that arrive
-    /// while they run until all of them are done. Default 200 ms (each wave's first request
-    /// waits that long; a client that sends the next request once one finishes must make it
-    /// within the window, ~50 ms measured on a POWER9 host). 0: admit requests as they arrive,
-    /// as without --deterministic; then requests decoded together follow their arrival timing.
+    /// prompt, then limits, then sampling and constraints; equal requests in arrival order),
+    /// and holds requests that arrive while they run until all of them are done. Default 200
+    /// ms (each wave's first request waits that long; a client that sends the next request
+    /// once one finishes must make it within the window, ~50 ms measured on a POWER9 host).
+    /// 0: admit requests as they arrive, as without --deterministic; then requests decoded
+    /// together follow their arrival timing.
     #[arg(
         long,
         value_name = "MS",
@@ -1718,8 +1720,7 @@ struct EngineArgs {
 }
 
 impl EngineArgs {
-    /// Refuses switches that make `--deterministic`'s output follow the expert cache's contents
-    /// (`--expert-mv-vram` 1 and 2 sum a cached expert in another order than an uncached one).
+    /// Refuses settings incompatible with repeatable deterministic waves.
     fn check_deterministic(&self, switches: &Switches) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.deterministic || switches.expert_mv_vram.unwrap_or(0) == 0,
@@ -1729,6 +1730,21 @@ impl EngineArgs {
         anyhow::ensure!(
             !self.deterministic || self.prefix_cache_states.unwrap_or(0) == 0,
             "--deterministic turns prefix caching off: --prefix-cache-states must be 0 or left out"
+        );
+        anyhow::ensure!(
+            !self.deterministic || self.draft_settings.spec_draft_temperature <= 0.0,
+            "--deterministic requires --spec-draft-temperature 0: stochastic drafts share \
+             an RNG across requests"
+        );
+        anyhow::ensure!(
+            !self.deterministic || !self.model.qsa_topk_ggml,
+            "--deterministic cannot use --qsa-topk-ggml: ggml QSA top-k cutoff ties \
+             are not repeatable"
+        );
+        anyhow::ensure!(
+            !self.deterministic || (self.itl_target.is_none() && self.ttft_target.is_none()),
+            "--deterministic cannot use --itl-target or --ttft-target: SLO scheduling \
+             changes steps using measured times"
         );
         Ok(())
     }

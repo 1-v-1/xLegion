@@ -6,6 +6,24 @@ use crate::gguf::GgufFile;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn deterministic_wave_key_is_opt_in_and_survives_queueing() {
+    let mut e = engine(Some("qwen35"));
+    let req = request();
+    assert!(e.prepare(req.clone()).unwrap().wave_key.is_none());
+    e.deterministic_waves = true;
+    let prepared = e.prepare(req.clone()).unwrap();
+    let expected = prepared.wave_key.clone();
+    assert!(expected.is_some());
+    let mut other = req;
+    other.sampling.seed = Some(42);
+    assert_ne!(expected, e.prepare(other).unwrap().wave_key);
+    let (tx, rx) = std::sync::mpsc::channel();
+    e.submit = Some(tx);
+    let _stream = e.submit_prepared(prepared).ok().unwrap();
+    assert_eq!(rx.recv().unwrap().wave_key, expected);
+}
+
+#[test]
 fn json_overrides_thinking_and_template_kwargs() {
     let engine = engine(None);
     let mut req = request();
@@ -78,6 +96,7 @@ fn engine(arch: Option<&str>) -> LmEngine {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ggml-vocab-qwen35.gguf");
     let tokenizer = Arc::new(Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap());
     LmEngine {
+        deterministic_waves: false,
         vision: None,
         info: ModelInfo::default(),
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer).for_arch(arch),

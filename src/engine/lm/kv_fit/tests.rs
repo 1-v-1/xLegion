@@ -81,6 +81,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ggml-vocab-qwen35.gguf");
     let tokenizer = Arc::new(Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap());
     LmEngine {
+        deterministic_waves: false,
         vision: None,
         info: ModelInfo::default(),
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer),

@@ -440,16 +440,22 @@ through the same tiles). What does change the output:
 | `--glm-pair-balance`: which GPU of a pair computes an uncached expert follows the cache's contents, and so does the order of the routed sum. The contents follow the cache's size (the auto size follows a few MB of free VRAM), the requests served before, and when a swap's copy or a refill after a long prompt is seen finished. | off | `--deterministic` (each step waits for the copies and the refill, #1165) plus a fixed `--expert-cache-gib`, and the same requests served before. Maya-S v2 on 4x V100: the same bytes in two runs at C=1/4 and at depth 1536/4096; C=1 at depth 1536 -7.5%, at 4096 -2%, depth 0 unchanged. |
 | `--glm-cross-balance`: as `--glm-pair-balance`, over all four GPUs. | off | as `--glm-pair-balance` (not measured) |
 | `--glm-pair-split`: which experts are computed in two halves (added in the exchange) follows the cache's contents. | off | as `--glm-pair-balance` (not measured) |
-| `--qsa-topk-ggml`: ggml's `top_k` picks between scores tied exactly at the threshold in the order its threads arrive. | off | off |
+| `--qsa-topk-ggml`: ggml's radix `top_k` picks between scores tied exactly at the threshold in the order its threads arrive. | off | refused (the gather path, e.g. with `--attention gather` or a KV cache in host memory, still picks with ggml's `top_k`) |
+| A positive `--spec-draft-temperature`: the stochastic drafts of all requests draw from one RNG. | `0` | refused |
+| `--itl-target` / `--ttft-target`: measured times and deadlines move prompt cuts and the order. | off | refused |
 
-`--deterministic` sets the first four, refuses `--expert-mv-vram` 1 and 2, and with the GLM
-pair balance or split makes each step wait for the expert cache's copies. Its waves: an
-idle server gathers requests until none has arrived for `--deterministic-gather-ms` (200 ms),
-orders them by prompt tokens and limits (equal requests in arrival order) and admits them
-together; a request that arrives while a wave runs waits until the wave is done. So a client
-that sends its requests together (a batch, the bench det client's C=16) gets the same steps,
-and the same bytes, every run, and one that keeps C requests in flight gets waves of C. The
-first request of a wave waits the window, and a wave's free slots stay idle until it ends.
+`--deterministic` sets the first four and refuses the settings above that it cannot make
+repeatable. With the GLM pair balance or split it makes each step wait for the expert cache's
+copies. Its waves: an idle server gathers requests until none has arrived for
+`--deterministic-gather-ms` (200 ms), orders them by prompt tokens and limits, then by the rest
+of the request (sampling settings and seed, logprobs, stop strings, response format and tools,
+the resolved reasoning settings, priority; fair-share groups by their members, not their
+hashes), equal requests in arrival order, and admits them together; a request that arrives
+while a wave runs waits until the wave is done. So a client that sends its requests together
+(a batch, the bench det client's C=16) gets the same steps, and the same bytes, every run, and
+one that keeps C requests in flight gets waves of C. The bytes hold for the same waves and the
+same settings only: a request batched with other requests takes other steps. The first request
+of a wave waits the window, and a wave's free slots stay idle until it ends.
 Measured on one GB10 (Qwen3.8-Flash-Next UD-Q4_K_XL + Q8_0 MTP, `--deterministic
 --spec-gate-cost-model off`, bench det client): C=1, C=4 and C=16 rounds and the three chats give
 the same texts in every round and after a server restart; with `--deterministic-gather-ms 0`

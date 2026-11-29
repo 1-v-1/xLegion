@@ -649,6 +649,43 @@ fn deterministic_flag() {
 }
 
 #[test]
+fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
+    use clap::{CommandFactory, FromArgMatches};
+
+    let check = |argv: &[&str]| {
+        let command = Cli::command().mut_subcommand("serve", |c| {
+            c.mut_arg("spec_draft_temperature", |a| a.env(None::<&str>))
+        });
+        let matches = command
+            .try_get_matches_from(["legion", "serve"].into_iter().chain(argv.iter().copied()))
+            .unwrap();
+        let Command::Serve(a) = Cli::from_arg_matches(&matches).unwrap().command else {
+            unreachable!()
+        };
+        a.engine
+            .check_deterministic(&a.engine.model.served_switches())
+    };
+    for args in [
+        vec!["--spec-draft-temperature", "0.75"],
+        vec!["--spec-draft-temperature", "inf"],
+        vec!["--qsa-topk-ggml"],
+        vec!["--itl-target", "50"],
+        vec!["--ttft-target", "500"],
+        vec!["--itl-target", "50", "--ttft-target", "500"],
+    ] {
+        assert!(check(&args).is_ok(), "ordinary serving: {args:?}");
+        let on = [vec!["--deterministic"], args.clone()].concat();
+        let error = check(&on).unwrap_err().to_string();
+        assert!(error.contains("--deterministic"), "{error}");
+        assert!(error.contains(args[0]), "{error}");
+        // Turning off gathering does not bypass any contract guard.
+        assert!(check(&[on, vec!["--deterministic-gather-ms", "0"]].concat()).is_err());
+    }
+    assert!(check(&["--deterministic"]).is_ok());
+    assert!(check(&["--deterministic", "--spec-draft-temperature", "0"]).is_ok());
+}
+
+#[test]
 fn deterministic_reaches_the_expert_cache() {
     // #1165: the residency settings carry --deterministic; off without it.
     assert!(!serve_args(&[]).engine.residency().deterministic);
