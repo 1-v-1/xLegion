@@ -1417,28 +1417,35 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         let share = |n: u64| (sel > 0).then(|| n as f64 * 100.0 / sel as f64);
         let link = e.kv_slot_misses + e.kv_slot_protected + e.kv_slot_overflow;
         lines.push(Line::raw(format!(
-            "slot {} tok  served {}  link {}  local {}",
+            "slot {} tok  served {}",
             tokens(e.kv_slot_window as u64 * 64),
-            pct(share(e.kv_slot_hits)),
-            pct(share(link)),
-            pct(share(e.kv_slot_protected_local))
+            pct(share(e.kv_slot_hits))
         )));
-        // The mechanisms, in the order they explain a slow run: `prot` is the step's own
-        // writes for which the window had no room left, `ovf` is an ordinary miss it had no
-        // room for, `stale` is the self-check finding a slot that no longer matches (it
-        // retires the mapping, so reads stay correct - a rising number is a bug, not a signal
-        // to tune).
-        let mut side = format!(
-            "evict {}  prot {}  ovf {}  stale {}",
-            tokens(e.kv_slot_evictions),
+        // The unserved side spelled out: `prot` is the step's own writes for which the window
+        // had no room, `ovf` an ordinary miss it had no room for. Those two ask for different
+        // actions - one means the step's writes are outgrowing the window, the other that the
+        // working set does - so they stay apart even though both are link traffic.
+        lines.push(Line::raw(format!(
+            "link {} = prot {} ovf {}",
+            pct(share(link)),
             tokens(e.kv_slot_protected),
-            tokens(e.kv_slot_overflow),
-            e.kv_slot_stale,
+            tokens(e.kv_slot_overflow)
+        )));
+        // `local` again because it is neither; `stale` is the self-check finding a slot that
+        // no longer matches its block (it retires the mapping, so reads stay correct - any
+        // rising number is a bug, not a signal to tune).
+        let mut last = format!(
+            "local {}  evict {}  stale {}",
+            pct(share(e.kv_slot_protected_local)),
+            tokens(e.kv_slot_evictions),
+            e.kv_slot_stale
         );
+        // Rare and serious enough to overrun a line for: a full release ring dropped ids
+        // whose slots then went stale, and the whole window was flushed to cover it.
         if e.kv_slot_drops > 0 {
-            side.push_str(&format!("  drops {}", tokens(e.kv_slot_drops)));
+            last.push_str(&format!("  drops {}", tokens(e.kv_slot_drops)));
         }
-        lines.push(Line::raw(side));
+        lines.push(Line::raw(last));
     }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
