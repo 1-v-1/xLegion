@@ -1881,7 +1881,8 @@ struct ServerArgs {
     /// more than axum's built-in 2 MB default.
     #[arg(long, default_value_t = 64)]
     max_request_mb: usize,
-    /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then exit anyway.
+    /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses
+    /// still streaming (cleanly, so clients see the stream end) and exit.
     #[arg(long, default_value_t = 30)]
     shutdown_timeout_secs: u64,
     /// Name to serve the model under; repeatable. Replaces the engine id in `/v1/models`.

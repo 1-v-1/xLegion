@@ -1,8 +1,9 @@
 // Conversation storage in IndexedDB (database "legion"). Promise-based, no dependencies.
 //   conversations {id, title, created, updated}
-//   messages      {id, convId, parentId, role, content, reasoning, created, stats, images}
+//   messages      {id, convId, parentId, role, content, reasoning, created, stats, images, notice}
 // parentId (the previous message's id, or null) is what lets branching come later;
 // stats holds the final usage/timing numbers of a reply (null until recorded);
+// notice is why a reply ended early, {kind, text} from finish.js (null or missing otherwise);
 // images holds a user message's attachments as [{mime, blob}] (Blobs store natively;
 // records written before attachments simply have no images field).
 const TITLE_LENGTH = 40;

@@ -92,7 +92,7 @@ Supported devices: `cpu` or `cuda`.
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
 | `--no-webui` | - | `false` | Do not serve the built-in web UI at `/`. |
 | `--max-request-mb` | - | `64` | Refuse request bodies larger than this many megabytes. |
-| `--shutdown-timeout-secs` | - | `30` | On SIGINT/SIGTERM, wait this many seconds for in-flight requests. |
+| `--shutdown-timeout-secs` | - | `30` | On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses still streaming cleanly and exit. |
 | `--served-model-name` | - | - | Name to serve the model under; replaces the engine id in `/v1/models`. |
 | `--sampling-defaults` | `LEGION_SAMPLING_DEFAULTS` | `model` | Defaults for the sampling parameters a request leaves out (see [Sampling defaults](#sampling-defaults)): `model` = the model's own, then OpenAI's; `openai` = OpenAI's (temperature 1, top_p 1, no top-k / min-p, no penalties). |
 | `--default-temperature`, `--default-top-p`, `--default-top-k`, `--default-min-p`, `--default-presence-penalty`, `--default-frequency-penalty`, `--default-repetition-penalty` | - | - | The operator's default for that parameter, over the model's (requests that set it still win). |

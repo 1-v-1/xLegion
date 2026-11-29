@@ -5,7 +5,8 @@
 // Per-message actions (shown on hover): user messages can be edited inline — saving resends
 // and drops everything after the edited message; assistant messages can be regenerated
 // (replaces the reply), copied (raw markdown) or deleted. While a reply streams a Stop
-// button aborts the request and the partial text is kept.
+// button aborts the request and the partial text is kept. A reply cut short (token limit,
+// error, dropped connection) keeps its text and thinking and shows a notice saying why.
 // Messages are persisted as they happen (store.js): the user message when sent, the assistant
 // reply created when streaming starts and updated when it finishes or is stopped, so closing
 // the tab mid-reply loses nothing. User messages may carry images (attach.js): stored as
@@ -14,6 +15,7 @@ import { streamChat } from "./api.js";
 import { imagesRow, requestMessage, takeAttachments } from "./attach.js";
 import { emit, on } from "./bus.js";
 import { initMarkdown, setMarkdown, streamInto } from "./markdown.js";
+import { replyNotice } from "./finish.js";
 import { customBody, getSettings, requestOptions, systemMessage } from "./settings.js";
 import { computeStats, formatStats, thinkingLabel } from "./stats.js";
 import { state } from "./state.js";
@@ -103,16 +105,29 @@ function statsLine(stats) {
   return el;
 }
 
+// Why a reply ended early (finish.js): token limit, error, Stop before the answer.
+function noticeLine(notice) {
+  const el = document.createElement("div");
+  el.className = `notice ${notice.kind}`;
+  el.textContent = notice.text;
+  return el;
+}
+
 // Assistant message built from a message object, so stored messages (reasoning, stats)
 // render like freshly streamed ones. Returns the message element and its answer container.
 function assistantBubble(m) {
   const el = document.createElement("div");
   el.className = "message assistant";
-  if (m.reasoning) el.append(thinkingBlock(m.reasoning, "Thinking"));
+  if (m.reasoning) {
+    const thinking = thinkingBlock(m.reasoning, "Thinking");
+    thinking.open = !m.content; // a reply without an answer shows its thinking
+    el.append(thinking);
+  }
   const content = document.createElement("div");
   content.className = "content";
   setMarkdown(content, m.content); // built as DOM nodes, never parsed as HTML
   el.append(content);
+  if (m.notice) el.append(noticeLine(m.notice));
   if (m.stats) el.append(statsLine(m.stats));
   el.append(actionsBar(m));
   elements.set(m, el);
@@ -122,7 +137,8 @@ function assistantBubble(m) {
 }
 
 // The live thinking block of a streaming reply: open while reasoning arrives, collapsed
-// with the elapsed time once the answer starts (or the reply ends).
+// with the elapsed time once the answer starts; a reply that ends without an answer keeps it
+// open (collapse(true)), so the thinking stays in view.
 function liveThinking(messageEl, contentEl) {
   const details = thinkingBlock("", "Thinking");
   details.open = true;
@@ -137,11 +153,11 @@ function liveThinking(messageEl, contentEl) {
       body.textContent += text;
       scroll();
     },
-    collapse() {
+    collapse(keepOpen = false) {
       if (done) return;
       done = true;
       if (startMs !== null) summary.textContent = thinkingLabel((performance.now() - startMs) / 1000);
-      details.open = false;
+      details.open = keepOpen;
     },
   };
 }
@@ -158,13 +174,20 @@ async function saveMessage(msg, parentId) {
 }
 
 // Streams the reply to the conversation so far into an assistant message (already in
-// state.messages and stored) and its bubble. Stop (AbortError) keeps the partial text;
-// a reply that stayed empty (error, or stopped before the first token) is dropped again.
+// state.messages and stored) and its bubble. Whatever arrived is kept: Stop (AbortError), an
+// error (sent by the server in the stream, or the connection dropping) or the token limit
+// (finish_reason "length") keep the partial answer and the thinking, with a notice saying why
+// the reply ended (finish.js), stored with the message. Only a reply that stayed empty (no
+// answer, no thinking) is dropped again; its error, if any, shows in an error bubble.
 async function streamReply(reply, el, answer) {
   const live = streamInto(answer, scroll);
   let thinking = null;
   let usage = null;
   let timings = null;
+  let finish = null; // the finish_reason the server sent, null until one arrives
+  let error = null; // the message of a failed request or stream
+  let stopped = false;
+  let maxTokens = null;
   const startMs = performance.now();
   let firstTokenMs = null;
   controller = new AbortController();
@@ -183,13 +206,20 @@ async function streamReply(reply, el, answer) {
     };
     const system = systemMessage(settings); // the system prompt is not stored in the conversation
     if (system) body.messages.unshift(system);
+    maxTokens = body.max_completion_tokens ?? body.max_tokens ?? null;
     for await (const chunk of streamChat(body, controller.signal)) {
+      if (chunk.error) {
+        error = chunk.error.message || "The server failed the request.";
+        continue; // read on to [DONE], so the request ends cleanly
+      }
       if (chunk.usage) {
         usage = chunk.usage; // the final include_usage chunk
         timings = chunk.timings;
         continue;
       }
-      const delta = chunk.choices?.[0]?.delta;
+      const choice = chunk.choices?.[0];
+      if (choice?.finish_reason) finish = choice.finish_reason;
+      const delta = choice?.delta;
       if (!delta) continue;
       if (delta.reasoning_content) {
         if (firstTokenMs === null) firstTokenMs = performance.now();
@@ -205,31 +235,39 @@ async function streamReply(reply, el, answer) {
       }
     }
   } catch (err) {
-    if (err.name !== "AbortError") bubble("error", err.message); // Stop is not an error
+    if (err.name === "AbortError") stopped = true; // Stop is not an error
+    else error = err.message;
   } finally {
     controller = null;
     live.flush();
-    thinking?.collapse(); // also when the reply ends without an answer
+    thinking?.collapse(!reply.content); // a reply without an answer keeps its thinking open
+    const kept = Boolean(reply.content || reply.reasoning);
+    const hasAnswer = Boolean(reply.content);
+    const limit = maxTokens ?? usage?.completion_tokens ?? null;
+    reply.notice = replyNotice({ finish, error, stopped, hasAnswer, limit });
+    if (kept && reply.notice) el.insertBefore(noticeLine(reply.notice), el.querySelector(".actions"));
     if (usage) {
       reply.stats = computeStats(usage, startMs, firstTokenMs, performance.now(), timings);
       if (reply.stats) el.insertBefore(statsLine(reply.stats), el.querySelector(".actions"));
-      scroll(); // keep the stats line and the actions in view
     }
-    if (!reply.content) {
+    scroll(); // keep the notice, the stats line and the actions in view
+    if (!kept) {
       const i = state.messages.indexOf(reply); // the conversation may have changed meanwhile
       if (i !== -1) state.messages.splice(i, 1);
       elements.delete(reply);
       el.remove();
+      if (reply.notice && !stopped) bubble("error", reply.notice.text); // never a silent drop
     }
     state.busy = false;
     emit("busy", { busy: false });
     emit("messages", { messages: state.messages });
-    // Persist the finished or stopped reply; drop the placeholder when there is nothing to keep.
-    if (reply.content) {
+    // Persist the finished, stopped or failed reply; drop the placeholder when there is nothing to keep.
+    if (kept) {
       await store.updateMessage(reply.id, {
         content: reply.content,
         reasoning: reply.reasoning,
         stats: reply.stats ?? null,
+        notice: reply.notice,
       });
     } else {
       await store.deleteMessages([reply.id]);
@@ -323,6 +361,7 @@ async function regenerate(m) {
   m.content = "";
   m.reasoning = "";
   m.stats = null;
+  m.notice = null;
   const content = document.createElement("div");
   content.className = "content";
   el.replaceChildren(content, actionsBar(m));
