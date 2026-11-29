@@ -214,8 +214,20 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // cells the walk names for re-pointing.
     if (tid == 0) *s.copy_count = 0;
     __syncthreads();
+    // A prompt step does not page. It is the phase that streams weights across the same link
+    // the copy would use (`prefill_link_gb_s` is near the whole of it), it selects blocks
+    // once and consumes them inside this prompt, and a 3072-token stride would rewrite the
+    // window with rows the decode steps never ask for again. Strata does the same thing for
+    // the same reason (§1.6). The write-through in step 1 still runs - a resident slot must
+    // still be refreshed or the next step reads old bytes - and skipping the walk also keeps
+    // the reported shares describing decode, which is the traffic this feature can act on.
+    // `n_tok` is what a step writes per sequence: 1 decoding, k+1 verifying (far under this),
+    // hundreds or thousands in a prompt. Getting the side wrong only means one step is not
+    // optimised; nothing here depends on it for correctness.
+    constexpr int PROMPT_TOKENS = 16;
+    const long long walk_rows = n_tok > PROMPT_TOKENS ? 0 : (long long)rows;
     const int cap = (int)sel_nb1 - 1;
-    for (int i = tid; i < rows * cap; i += RT) {
+    for (int i = tid; i < walk_rows * cap; i += RT) {
         int row = i / cap, slot = i % cap;
         const int32_t* r = sel + (long long)row * sel_nb1;
         if (slot >= (r[0] < 0 ? 0 : r[0])) continue;

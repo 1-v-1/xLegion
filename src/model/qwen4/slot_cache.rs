@@ -95,6 +95,12 @@ pub struct SlotCtl {
     pub overflow: u64,
 }
 
+/// A step that writes more than this many tokens per sequence is a prompt, not a decode: a
+/// decode writes 1, a verify k+1 (speculative depth stays far under this), a prompt chunk
+/// hundreds or thousands. Only the optimisation depends on it - such a step does not page -
+/// so a wrong side costs no more than a step that was not optimised. Mirrored by the kernel.
+pub(crate) const PROMPT_TOKENS: usize = 16;
+
 impl SlotState {
     /// An empty cache over a pool of `n_blocks` with a `w`-block window.
     pub fn new(w: usize, n_blocks: usize) -> Self {
@@ -178,7 +184,14 @@ impl SlotState {
         // host-backed miss claims one.
         let mut claim: Vec<usize> = Vec::new();
         let mut claiming = vec![false; self.n_blocks];
-        for row in 0..rows {
+        // A prompt step does not page (see the kernel for the reasoning: it is the
+        // bandwidth-bound phase, its selections are consumed inside the prompt, and a
+        // 3072-token stride would rewrite the window with rows decode never asks for again).
+        // The refresh in step 1 still runs, so correctness does not depend on this - only the
+        // optimisation, and the reported shares now describe decode, which is the traffic the
+        // window can act on.
+        let walk_rows = if n_tok > PROMPT_TOKENS { 0 } else { rows };
+        for row in 0..walk_rows {
             let r = &sel[row * sel_nb1..];
             let cnt = r[0].max(0) as usize;
             let seq = (row / n_tok).min(n_seqs - 1);
@@ -423,6 +436,27 @@ mod tests {
         assert!(s.step_at(0, &[0]).is_empty(), "device memory is never paged");
         assert_eq!(s.st.ctl.protected_local, 1);
         assert_eq!(s.st.ctl.overflow, 0);
+    }
+
+    /// A prompt step neither pages nor counts: it is the bandwidth-bound phase, its selections
+    /// are consumed inside the prompt, and leaving it in the denominator would describe prompt
+    /// traffic on a panel meant to explain decode.
+    #[test]
+    fn a_prompt_step_neither_pages_nor_counts() {
+        let mut s = Sim::new(W);
+        // One row selecting blocks 2 and 4, repeated over 32 rows so `rows / n_tok` is a
+        // single sequence: a prompt chunk rather than a decode.
+        let mut sel = vec![0i32; 32 * 4];
+        sel[..4].copy_from_slice(&[2, 0, 128, 0]);
+        let copies = s
+            .st
+            .resolve_step(&mut s.table, 4, &sel, 4, 32, 32, &[0]);
+        assert!(copies.is_empty(), "a prompt claims nothing");
+        assert_eq!(s.st.ctl.misses, 0);
+        assert_eq!(s.st.ctl.hits, 0, "and nothing is counted");
+        // The same selection from a decode step does page.
+        let copies = s.st.resolve_step(&mut s.table, 4, &[2, 0, 128, 0], 4, 1, 1, &[0]);
+        assert_eq!(copies.len(), 2, "a decode claims what it selects");
     }
 
     #[test]
