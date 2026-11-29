@@ -87,6 +87,7 @@ Supported devices: `cpu` or `cuda`.
 | `--spec-pad-longest` | - | `off` | Speculative decoding: a verify step pads its sequences only to the step's longest draft instead of `1 + --spec-k` (`--spec-fixed`, `--deterministic`) or `1 +` the depth policy's depth. When every draft stopped early (`--spec-p-min`) the step runs fewer rows of attention, DeltaNet, dense matmuls and the output head; each row count is a verify graph of its own (`--verify-kept-graphs`). |
 | `--spec-p-floor` | - | `0.5` | Model engine, drafters other than `mtp`: the adaptive depth is the largest one whose last draft is still accepted with at least this probability, in (0, 1). |
 | `--default-max-tokens` | - | `4096` | `max_tokens` for OpenAI chat requests that set none. |
+| `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
 | `--no-webui` | - | `false` | Do not serve the built-in web UI at `/`. |

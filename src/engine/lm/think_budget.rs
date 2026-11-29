@@ -101,6 +101,11 @@ impl Marks {
         })
     }
 
+    /// The tokens that open and close the reasoning (`<think>` and `</think>`).
+    pub(super) fn open_close(&self) -> (u32, u32) {
+        (self.open, self.close)
+    }
+
     /// The tokens the budget writes.
     #[cfg(test)]
     pub(super) fn inject(&self) -> &[u32] {

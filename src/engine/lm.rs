@@ -47,6 +47,7 @@ mod pipe;
 pub mod pipe_split;
 mod plan;
 mod preempt;
+mod reasoning_stop;
 pub mod report;
 mod response_format;
 mod slo;
@@ -1251,6 +1252,9 @@ pub struct LmConfig {
     /// `--undeclared-tool-calls call`: a well-formed call naming a tool the request did not
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
+    /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
+    /// reasoning is open ([`reasoning_stop`]).
+    pub stop_on_reasoning_close: bool,
     /// `--deterministic`'s admission in waves ([`waves`]): an idle engine gathers requests
     /// until none arrived for this long, admits them in a fixed order, and holds later ones
     /// until it is idle again. `None`: admit requests as they arrive.
@@ -1719,6 +1723,7 @@ impl LmConfig {
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
             ring_checkpoint_log: false,
             undeclared_tool_calls: false,
+            stop_on_reasoning_close: false,
             deterministic_gather: None,
             admit_gather: None,
             prefix_capture_cut: false,
@@ -6327,7 +6332,9 @@ impl LmEngine {
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
-            chat_format: chat_format.clone(),
+            chat_format: chat_format
+                .clone()
+                .with_reasoning_stop(cfg.stop_on_reasoning_close),
             stop_tokens,
             masks: MaskPool::new(cfg.grammar_threads),
             pool: if slot_blocks > 0 {
@@ -9921,6 +9928,9 @@ struct Active<'t> {
     first: Option<Instant>,
     /// The request's thinking budget, when it sent one ([`think_budget`]).
     budget: Option<think_budget::ThinkBudget<'t>>,
+    /// `--stop-on-reasoning-close` for a chat reply in a format with reasoning
+    /// ([`reasoning_stop`]).
+    reasoning_stop: Option<reasoning_stop::ReasoningStop>,
 }
 
 impl<'t> Active<'t> {
@@ -9972,6 +9982,11 @@ impl<'t> Active<'t> {
                     job.start.reasoning == Some(true),
                 )
             });
+        // A chat reply that splits reasoning, not under a response format.
+        let reasoning_stop = (chat_format.reasoning_stop())
+            .filter(|_| job.grammar.is_none())
+            .zip(job.start.reasoning)
+            .map(|(marks, inside)| reasoning_stop::ReasoningStop::new(marks, inside));
         Self {
             sampler: Sampler::new(&job.sampling),
             constraint,
@@ -9993,6 +10008,7 @@ impl<'t> Active<'t> {
             queue_ms: job.queued_at.elapsed().as_secs_f64() * 1e3,
             first: None,
             budget,
+            reasoning_stop,
         }
     }
 
@@ -10140,6 +10156,16 @@ impl<'t> Active<'t> {
             self.end(outbox, FinishReason::Stop, true);
             return None;
         }
+        // `--stop-on-reasoning-close`: a close with no reasoning open ends the reply as an
+        // end-of-turn token does (not a thinking budget's own close, nor below `min_tokens`).
+        if !self.ignore_eos
+            && forced.is_none()
+            && self.generated >= self.min_tokens
+            && self.reasoning_stop.as_ref().is_some_and(|r| r.ends(token))
+        {
+            self.end(outbox, FinishReason::Stop, true);
+            return None;
+        }
         if !picked {
             self.sampler.accept(token);
         }
@@ -10147,6 +10173,9 @@ impl<'t> Active<'t> {
         self.first_token.get_or_insert_with(Instant::now);
         if let Some(b) = &mut self.budget {
             b.accept(token);
+        }
+        if let Some(r) = &mut self.reasoning_stop {
+            r.accept(token);
         }
 
         // Stop strings are not checked until `min_tokens` tokens exist.

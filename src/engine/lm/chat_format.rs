@@ -35,6 +35,13 @@ pub(super) struct ChatFormat {
     /// The reasoning markers a thinking budget follows and the close it writes
     /// ([`super::think_budget`]); `None`: requests' budgets do nothing.
     think: Option<Marks>,
+    /// The reasoning's open and close tokens when the close ends nothing but reasoning
+    /// (`<think>`/`</think>`, Gemma 4's channel): what `--stop-on-reasoning-close` follows
+    /// ([`super::reasoning_stop`]). `None` for Inkling-2 and Muse Glimmer, whose close ends
+    /// every message.
+    stray_close: Option<(u32, u32)>,
+    /// `--stop-on-reasoning-close` ([`Self::with_reasoning_stop`]).
+    stop_on_close: bool,
 }
 
 /// The architectures (`general.architecture`) whose replies after a closed think block have
@@ -77,6 +84,8 @@ impl ChatFormat {
                 framed: true,
                 qwen_think: false,
                 think: Marks::tags(tok, inkling::THINKING, inkling::END, inkling::END),
+                stray_close: None,
+                stop_on_close: false,
             };
         }
         // Muse Glimmer: messages `<|start|>assistant to=RECIPIENT<|message|>...` ending in
@@ -96,6 +105,8 @@ impl ChatFormat {
                 framed: true,
                 qwen_think: false,
                 think: Marks::messages(tok, muse::START, muse::MESSAGE, "to=self", muse::EOM),
+                stray_close: None,
+                stop_on_close: false,
             };
         }
         let gemma4 = ["<|channel>", "<channel|>", "<|tool_call>"]
@@ -169,9 +180,24 @@ impl ChatFormat {
             strict_tools,
             shown: Vec::new(),
             framed: false,
+            stray_close: think.as_ref().map(Marks::open_close),
             think,
             qwen_think: false,
+            stop_on_close: false,
         }
+    }
+
+    /// `--stop-on-reasoning-close`: `on` ends a reply on a reasoning close with no reasoning
+    /// open ([`Self::reasoning_stop`]).
+    pub(super) fn with_reasoning_stop(mut self, on: bool) -> Self {
+        self.stop_on_close = on;
+        self
+    }
+
+    /// The reasoning's open and close tokens a reply follows to end on a stray close, when
+    /// `--stop-on-reasoning-close` is on and this format has one ([`super::reasoning_stop`]).
+    pub(super) fn reasoning_stop(&self) -> Option<(u32, u32)> {
+        self.stray_close.filter(|_| self.stop_on_close)
     }
 
     /// The markers a thinking budget follows in this format, if it has them.

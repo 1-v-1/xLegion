@@ -1567,6 +1567,13 @@ struct EngineArgs {
     /// the tool channel (the client reports an unknown tool) rather than the conversation.
     #[arg(long, value_enum, default_value_t = UndeclaredToolCallsArg::Text)]
     undeclared_tool_calls: UndeclaredToolCallsArg,
+    /// Chat replies end (finish reason `stop`) when the model writes its end of reasoning
+    /// (`</think>`, Gemma 4's `<channel|>`) with no reasoning open: after its reasoning closed,
+    /// or in the answer with thinking off. For models that end replies with `</think>` before
+    /// their end-of-turn token and, when sampled, run on past it in one answer after another
+    /// (Fara1.5). The token is left out of the reply. Off by default.
+    #[arg(long)]
+    stop_on_reasoning_close: bool,
     /// Model engine, debug (#46): with --prefix-cache-interval, end a prefill step at every
     /// point as before in-step saves (one more step per point), even where the step could save
     /// the state inside it. Off by default; for comparing the two ways' bits.
@@ -2233,6 +2240,7 @@ pub async fn run(
                 ring_checkpoint_span: e.ring_checkpoint_span,
                 ring_checkpoint_log: e.ring_checkpoint_log,
                 undeclared_tool_calls: e.undeclared_tool_calls == UndeclaredToolCallsArg::Call,
+                stop_on_reasoning_close: e.stop_on_reasoning_close,
                 deterministic_gather,
                 admit_gather,
                 prefix_capture_cut: e.prefix_capture_cut,
