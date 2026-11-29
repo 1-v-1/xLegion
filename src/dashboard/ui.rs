@@ -1400,46 +1400,44 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         )),
     ];
     if e.kv_slot_window > 0 {
-        // The KV slot cache (docs/kv-streaming-porting-notes.md §4.7). `served` is the share
-        // of *every* selected block the window answered from VRAM. The ratio here used to
-        // divide by `hits + misses` alone, which left out blocks already in device memory,
-        // the step's own writes, and selections the window had no room for - so it read
-        // ~100% on traffic that was mostly crossing the link. `link` is the part the window
-        // could not serve; it is the number the feature has to make small.
+        // The KV slot cache (docs/kv-streaming-porting-notes.md §4.7). The three percentages
+        // are every selected block the window was asked about, and they add to 100: `served`
+        // answered from VRAM, `link` still had to cross it, `local` is a block this step
+        // writes that is already in device memory - a local read, so it is neither a win for
+        // the window nor a loss. An earlier ratio divided only by `hits + misses`, which left
+        // out all of `local` and every refusal and so read ~100% whatever the traffic did.
+        //
+        // Kept to two short lines: this panel is narrow on purpose and the previous form ran
+        // past any usable width. Absolute counts go to `/metrics`.
         let sel = e.kv_slot_hits
             + e.kv_slot_misses
             + e.kv_slot_protected
             + e.kv_slot_protected_local
             + e.kv_slot_overflow;
+        let share = |n: u64| (sel > 0).then(|| n as f64 * 100.0 / sel as f64);
         let link = e.kv_slot_misses + e.kv_slot_protected + e.kv_slot_overflow;
         lines.push(Line::raw(format!(
-            "slot win {} tok  served {}  link {} ({} of {} sel)",
+            "slot {} tok  served {}  link {}  local {}",
             tokens(e.kv_slot_window as u64 * 64),
-            pct((sel > 0).then(|| e.kv_slot_hits as f64 * 100.0 / sel as f64)),
-            pct((sel > 0).then(|| link as f64 * 100.0 / sel as f64)),
-            e.kv_slot_hits,
-            sel
+            pct(share(e.kv_slot_hits)),
+            pct(share(link)),
+            pct(share(e.kv_slot_protected_local))
         )));
-        // What the unserved side is made of, since "slow" reads differently for each:
-        // `prot` is a block the step is writing that has no slot yet and sits in the host
-        // range, `ovf` is a window too small for the step's working set, `drops` means a full
-        // release ring flushed the window, and `stale` means a sampled hit found its slot
-        // holding someone else's bytes (the window retires it, so reads stay correct).
-        let mut side = vec![
-            format!("evict {}", e.kv_slot_evictions),
-            format!("prot {}", e.kv_slot_protected),
-            format!("ovf {}", e.kv_slot_overflow),
-        ];
-        if e.kv_slot_protected_local > 0 {
-            side.push(format!("local {}", e.kv_slot_protected_local));
-        }
+        // The mechanisms, in the order they explain a slow run: `prot` is the step's own
+        // writes crossing the link, `ovf` is a window too small for the step's working set,
+        // `stale` is the self-check finding a slot that no longer matches (it retires the
+        // mapping, so reads stay correct - a rising number is a bug, not a tuning signal).
+        let mut side = format!(
+            "evict {}  prot {}  ovf {}  stale {}",
+            tokens(e.kv_slot_evictions),
+            tokens(e.kv_slot_protected),
+            tokens(e.kv_slot_overflow),
+            e.kv_slot_stale,
+        );
         if e.kv_slot_drops > 0 {
-            side.push(format!("drops {}", e.kv_slot_drops));
+            side.push_str(&format!("  drops {}", tokens(e.kv_slot_drops)));
         }
-        if e.kv_slot_stale > 0 {
-            side.push(format!("stale {}", e.kv_slot_stale));
-        }
-        lines.push(Line::raw(format!("slot {}", side.join("  "))));
+        lines.push(Line::raw(side));
     }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
