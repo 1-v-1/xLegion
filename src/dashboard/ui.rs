@@ -1424,9 +1424,10 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
             pct(share(e.kv_slot_protected_local))
         )));
         // The mechanisms, in the order they explain a slow run: `prot` is the step's own
-        // writes crossing the link, `ovf` is a window too small for the step's working set,
-        // `stale` is the self-check finding a slot that no longer matches (it retires the
-        // mapping, so reads stay correct - a rising number is a bug, not a tuning signal).
+        // writes for which the window had no room left, `ovf` is an ordinary miss it had no
+        // room for, `stale` is the self-check finding a slot that no longer matches (it
+        // retires the mapping, so reads stay correct - a rising number is a bug, not a signal
+        // to tune).
         let mut side = format!(
             "evict {}  prot {}  ovf {}  stale {}",
             tokens(e.kv_slot_evictions),

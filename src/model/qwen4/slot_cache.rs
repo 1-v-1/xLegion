@@ -9,10 +9,13 @@
 //! KV capacity - sequences share `n_blocks - w` blocks instead of `n_blocks` - and nothing
 //! else: no extra VRAM, no extra pinned RAM, and the tier boundary stays where the user put
 //! it, so recent blocks keep landing in device memory on their own (§4.10.2).
-//! A slot is a copy of one block whose bytes equal the authority's: a block this step writes
-//! is never a *claim*, and if it is already resident this step's copy refreshes it from the
-//! authority (the write-through §4.10.1 dropped; taken here as a whole-block byte copy, so a
-//! copy matches what the write kernel stored bit for bit and never goes stale).
+//! A slot is a copy of one block whose bytes equal the authority's. A block this step writes
+//! keeps that property by being **filled after the write**, not by being left out of the
+//! window: if it is already resident its slot is refreshed, and if it is not, it is claimed
+//! like any other miss - the copy runs after this step's writes on the same stream, so the
+//! slot receives exactly the bytes this step produced. (§4.10.17: the earlier rule of never
+//! claiming a written block turned out to be what the remaining link traffic was made of,
+//! since the block a step grows is the one every later step selects.)
 //!
 //! This module is the model that both other bodies mirror:
 //! - the op's CPU implementation runs it as its reference (tests, and the parity oracle);
@@ -22,9 +25,10 @@
 //! The per-step contract (`resolve_step`):
 //! 1. drain the released-block queue (radix frees; §4.10.6) - a recycled id must not answer
 //!    with its previous owner's slot,
-//! 2. the blocks this step writes are never claimed (§4.10.3), and a resident one has its slot
-//!    refreshed from the authority first: that write-through is what keeps a copy from going
-//!    stale (§4.10.1),
+//! 2. a resident block the step writes has its slot refreshed from the authority first - that
+//!    write-through is what keeps a copy from going stale (§4.10.1). A written block with no
+//!    slot is not skipped: step 3 claims it, and the copy that fills it is ordered after the
+//!    write (§4.10.17),
 //! 3. walk the selections: a block whose slot holds it is a hit; only a host-backed miss
 //!    claims one - a block already in device memory crosses no link, so paging it would spend
 //!    a slot and a full copy on data that was never slow,
@@ -77,8 +81,13 @@ pub struct SlotCtl {
     pub hits: u64,
     /// Selected cells whose block was claimed into a slot.
     pub misses: u64,
-    /// Selected cells skipped as write-protected (never paged, §4.10.3).
+    /// Selected cells whose block this step writes **in the host range** and for which no
+    /// slot could be had this step, so the read crossed the link. A written block that does
+    /// get a slot is a hit like any other: the copy that fills it runs after the write.
     pub protected_skips: u64,
+    /// Selected cells whose block this step writes and which is already in device memory: a
+    /// local read, so it belongs in the denominator and never on the link side.
+    pub protected_local: u64,
     /// Slots taken from other blocks.
     pub evictions: u64,
     /// Misses no victim could serve (every slot the step needed): the read stays an
@@ -136,11 +145,13 @@ impl SlotState {
         debug_assert_eq!(sel_nb1, cap + 1);
         let mut held = vec![false; self.w];
 
-        // 1. The blocks this step writes: never claimed (§4.10.3), and a resident one has its
-        // slot refreshed - the write-through that keeps a copy from going stale (G4), taken as
-        // a whole-block byte copy so it matches `set_rows` bit for bit. The refresh leads the
+        // 1. Mark the blocks this step writes, and refresh the ones already resident - the
+        // write-through that keeps a copy from going stale (G4), taken as a whole-block byte
+        // copy so it matches what the write kernel stored bit for bit. The refresh leads the
         // copy list and is never dropped for a claim; where the list cannot hold one, the
-        // mapping dies and that read falls back to the authority.
+        // mapping dies and that read falls back to the authority. A written block that has no
+        // slot is handled in step 2, which claims it like any other miss: the copy that fills
+        // it runs after this step's write, so filling it is safe (§4.10.17).
         let mut protected = vec![false; self.n_blocks];
         let mut copies: Vec<(u32, u32)> = Vec::new();
         for s in 0..n_seqs {
@@ -182,16 +193,41 @@ impl SlotState {
                     continue;
                 }
                 let b = e as usize;
-                if b == last_blk || protected[b] || b < self.hbm {
+                if b == last_blk {
                     continue;
                 }
                 last_blk = b;
                 let v = self.residency[b];
+                if protected[b] {
+                    if v >= 0 {
+                        // Step 1 queued its refresh from the bytes this step just wrote, so
+                        // the attention reads the slot: a served read, counted as one. It used
+                        // to be left out of the counts altogether, which is part of why the
+                        // panel's shares did not add up to anything interpretable.
+                        held[v as usize] = true;
+                        self.slot_ref[v as usize] = 1;
+                        self.ctl.hits += 1;
+                    } else if b < self.hbm {
+                        self.ctl.protected_local += 1; // in device memory: no link crossed
+                    } else if !claiming[b] {
+                        // No slot and host-backed. This is the read that used to be written
+                        // off as unavoidable - the block a step grows, so it is selected again
+                        // on every later step until it goes cold, and it crossed the link on
+                        // all of them. Claim it: the copy is ordered after this step's writes,
+                        // so the slot receives exactly the bytes this step produced.
+                        claiming[b] = true;
+                        claim.push(b);
+                    }
+                    continue;
+                }
                 if v >= 0 {
                     held[v as usize] = true;
                     self.slot_ref[v as usize] = 1;
                     self.ctl.hits += 1;
                     continue;
+                }
+                if b < self.hbm {
+                    continue; // already device memory: claiming it would copy bytes never paged
                 }
                 if !claiming[b] {
                     claiming[b] = true;
@@ -236,7 +272,16 @@ impl SlotState {
                     self.ctl.misses += 1;
                     copies.push((b as u32, v as u32));
                 }
-                None => self.ctl.overflow += 1,
+                None => {
+                    // Kept apart because they call for different answers: `overflow` means the
+                    // window is too small for the step's working set, a written block with no
+                    // slot means the window is being outgrown by the step's own writes.
+                    if protected[b] {
+                        self.ctl.protected_skips += 1;
+                    } else {
+                        self.ctl.overflow += 1;
+                    }
+                }
             }
         }
         copies
@@ -343,20 +388,41 @@ mod tests {
     }
 
     #[test]
-    fn a_block_this_step_writes_is_never_claimed() {
+    fn a_block_this_step_writes_is_claimed_and_read_from_its_slot() {
+        // The block a step grows is selected again on every later step until it goes cold, so
+        // leaving it out of the window was the largest remaining share of link traffic. It is
+        // claimed now: the copy is ordered after this step's writes, so the slot receives the
+        // bytes this step just produced, and the read still names the block asked for.
         let mut s = Sim::new(W);
-        // The step's token writes block 2 (pos 0); its selection picks that block's cells
-        // and block 4's. §4.10.3: the written block stays an identity read.
-        let sel = vec![3, 0, 1, 128];
-        for (i, t) in s.table.iter_mut().enumerate() {
-            *t = (W + i) as i32;
-        }
-        let copies = s.st.resolve_step(&mut s.table, 4, &sel, 4, 1, 1, &[0]);
-        assert!(copies.iter().all(|&(b, _)| b != 2), "block 2 was written, never copied");
-        assert!(copies.iter().any(|&(b, _)| b == 4));
-        assert_eq!(s.st.residency[2], -1);
-        assert_eq!(s.st.residency[2], -1, "a block being written is never cached");
-        assert_eq!(s.reads(&[0, 1]), vec![2, 2], "and is read from its own rows");
+        let copies = s.step_at(0, &[0, 1, 128]); // writes block 2, selects blocks 2 and 4
+        assert!(copies.iter().any(|&(b, _)| b == 2), "a written block is claimed");
+        assert!(copies.iter().any(|&(b, _)| b == 4), "an ordinary miss still is");
+        assert!(s.st.residency[2] >= 0, "and it stays resident");
+        assert_eq!(s.reads(&[0, 1]), vec![2, 2], "and answers as block 2, not its neighbour");
+        assert_eq!(s.st.ctl.misses, 2);
+        assert_eq!(s.st.ctl.protected_skips, 0, "nothing was refused: both fit");
+    }
+
+    /// The three ways a selection can meet a block the step writes are counted apart, because
+    /// only one of them crosses a link.
+    #[test]
+    fn written_blocks_are_counted_by_where_their_bytes_actually_come_from() {
+        let mut s = Sim::new(W);
+        s.st.hbm = W + 1; // block 2 is device memory; block 4 is host-backed
+        // Warm block 4 first: being host-backed, that is a claim.
+        assert_eq!(s.step_at(1024, &[128]).len(), 1);
+        // The step now writes that same block. It is resident, so its slot is refreshed from
+        // the new bytes and the read is served - a hit, where it used to be skipped entirely
+        // and left out of the denominator.
+        let copies = s.step_at(128, &[128]);
+        assert!(copies.iter().any(|&(b, _)| b == 4), "refreshed into its slot");
+        assert_eq!(s.st.ctl.hits, 1, "a refreshed write-set block is a served read");
+        assert_eq!(s.st.ctl.protected_skips, 0);
+        // A written block in device memory with no slot is neither served nor a link read:
+        // counting it with the misses is what made the old numbers unreadable.
+        assert!(s.step_at(0, &[0]).is_empty(), "device memory is never paged");
+        assert_eq!(s.st.ctl.protected_local, 1);
+        assert_eq!(s.st.ctl.overflow, 0);
     }
 
     #[test]

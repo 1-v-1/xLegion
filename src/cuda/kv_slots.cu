@@ -7,11 +7,11 @@
 // attention launch, `legion_kv_slots_graph` runs the model's resolve as two captured,
 // synchronization-free kernels on the step's stream:
 //   resolve_kernel - one block, phases with barriers, the model's walk step for step:
-//     drain the released ids, protect the step's write spans (refreshing a span block that is
-//     resident: the write-through, §4.10.3), walk the selections (hits mark the clock, misses
-//     claim once, and a block below the tier boundary is never claimed - paging bytes that
-//     never crossed the link buys nothing), then the second-chance clock picks victims that
-//     take no slot this step reads.
+//     drain the released ids, mark the step's write spans (refreshing one that is resident:
+//     the write-through, §4.10.1), walk the selections (a resident block is served from its
+//     slot, and both it and any slot just filled are off-limits to the clock; anything with
+//     no slot claims once - a block below the tier boundary excepted, since paging bytes that
+//     never crossed the link buys nothing), then the second-chance clock picks its victims.
 //   copy_kernel - fixed grid, exits on the device count: each entry copies its block's K and
 //     V rows authority -> slot, per segment (the registered pool bases). Same tiered virtual
 //     range on both sides, so a copy is a plain device copy. It then checks the sampled hits
@@ -184,13 +184,14 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     __syncthreads();
     const int epoch = sh_epoch;
 
-    // 1. Protect the blocks this step's tokens write (§4.10.3): never a claim. The span's
-    // table entries are identity ids by that same rule, so no indirection is needed. A span
-    // block already resident has its slot refreshed - the write-through (G4) that keeps a
-    // resident copy from going stale, queued at the front of the copy list and never dropped
-    // for a claim: an entry re-pointed at a slot the step still has to write would read the
-    // step's own old bytes. Where the list cannot hold it, the copy is dropped and the block
-    // stops being a slot, so the entry stays an identity read.
+    // 1. Mark the blocks this step's tokens write. A span block already resident has its slot
+    // refreshed - the write-through (G4) that keeps a copy from going stale - queued at the
+    // front of the copy list and never dropped for a claim: the copy is what makes a slot's
+    // bytes equal the authority's, including for the bytes written this step. Where the list
+    // cannot hold it, the mapping dies and that read falls back to the authority. A span block
+    // with no slot is not skipped here: step 2 claims it, and the copy that fills it is
+    // ordered after this step's writes. The table is never written, so a span entry is a block
+    // id and needs no indirection.
     for (int i = tid; i < n_seqs * nt; i += RT) {
         int p = pos[i / nt] + i % nt;
         if (p < 0 || p / 64 >= tab_nb1) continue;
@@ -235,14 +236,25 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         int32_t v = s.residency[b];
         if (v >= s.w) bad(s, 3, b, v);
         if (s.protected_mark[b]) {
-            // A block this step writes: its slot, if it has one, was refreshed above, and the
-            // attention reads it through the remap either way. Where it has no slot, the read
-            // is local only if the block is in the device range - counting both together made
-            // the miss side uninterpretable, since one of them crosses no link at all.
-            if (v < 0) atomicAdd(&s.ctl[b < s.hbm ? C_PROT_LOCAL : C_PROTECTED], 1ULL);
-            continue;
-        }
-        if (v >= 0) {
+            if (v >= 0) {
+                // Step 1 refreshed this slot from the bytes this step wrote, so the attention
+                // reads the slot: a served read, and counted as one. It was skipped before,
+                // which is part of why the shares added up to nothing interpretable.
+                s.slot_ref[v] = 1;
+                s.ref_epoch[v] = epoch;
+                atomicAdd(&s.ctl[C_HITS], 1ULL);
+                continue;  // not sampled: this very call refilled it
+            }
+            if (b < s.hbm) {
+                atomicAdd(&s.ctl[C_PROT_LOCAL], 1ULL);  // device memory: no link crossed
+                continue;
+            }
+            // No slot, host-backed, and this step is writing it. That read crosses the link
+            // now and on every step until the block goes cold, which made it the largest
+            // remaining share of the traffic - so claim it like any other miss. The copy is
+            // ordered after this step's writes on the same stream, so the slot receives
+            // exactly the bytes this step produced, and the attention reads those.
+        } else if (v >= 0) {
             // Served from the slot. Stamp it like the other two phases do: the second-chance
             // bit alone is not enough, because the sweep clears it as it passes and the same
             // slot can come round twice inside one call's `2 * w` tries. Without the epoch it
@@ -273,17 +285,19 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
             }
             continue;
         }
-        // A block below the tier boundary is device memory already: claiming it spends a
-        // window slot and a full copy on bytes that never crossed the link, and evicts a
-        // host block that would have.
+        // Reaching here means no slot: a block below the tier boundary is device memory
+        // already, and claiming one spends a window slot and a full copy on bytes that never
+        // crossed the link, evicting a host block that would have.
         if (b < s.hbm) continue;
         if (atomicExch(&s.claimed_mark[b], 1) == 0) {
             int at = atomicAdd(s.copy_count, 1);
             if (at < s.copy_max)
                 s.claim_list[at] = (int32_t)b;
             else {
-                s.claimed_mark[b] = 0; // the list is full: read it as identity this step
-                atomicAdd(&s.ctl[C_OVERFLOW], 1ULL);
+                s.claimed_mark[b] = 0; // the list is full: read it from the authority
+                // Kept apart: `overflow` says the window is too small for the step's working
+                // set, `protected` says the step's own writes are outgrowing it.
+                atomicAdd(&s.ctl[s.protected_mark[b] ? C_PROTECTED : C_OVERFLOW], 1ULL);
             }
         }
     }
@@ -322,7 +336,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
             }
             if (taken < 0 || out >= s.copy_max) {
                 s.claimed_mark[b] = 0;  // give the mark back: else never cached again
-                atomicAdd(&s.ctl[C_OVERFLOW], 1ULL);
+                atomicAdd(&s.ctl[s.protected_mark[b] ? C_PROTECTED : C_OVERFLOW], 1ULL);
                 continue;
             }
             s.residency[b] = (int32_t)taken;
