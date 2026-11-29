@@ -7276,6 +7276,8 @@ impl Worker {
                     s.kv_slot_misses = c.misses;
                     s.kv_slot_evictions = c.evictions;
                     s.kv_slot_protected = c.protected;
+                    s.kv_slot_protected_local = c.protected_local;
+                    s.kv_slot_stale = c.bad.count;
                     s.kv_slot_overflow = c.overflow;
                     s.kv_slot_drops = c.drops;
                     crate::model::qwen4::slot_cache::report_bad(c.bad);

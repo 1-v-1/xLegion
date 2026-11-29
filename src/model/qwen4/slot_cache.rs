@@ -519,6 +519,9 @@ pub(crate) struct SlotCounters {
     pub hits: u64,
     pub misses: u64,
     pub protected: u64,
+    /// Selected blocks this step writes that have no slot and are already in device memory: a
+    /// local read, so it belongs in `selected()` but never on the miss side.
+    pub protected_local: u64,
     pub evictions: u64,
     pub overflow: u64,
     pub drops: u64,
@@ -613,27 +616,27 @@ pub(crate) fn read_counters() -> SlotCounters {
     if !ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         return SlotCounters::default();
     }
-    let mut out = [0u64; 13];
-    let mut sum = [0u64; 6];
+    let mut out = [0u64; 14];
+    let mut sum = [0u64; 7];
     let mut bad = SlotBad::default();
     let mut devs: Vec<usize> = pools().lock().unwrap().iter().map(|&(_, d)| d).collect();
     devs.sort_unstable();
     devs.dedup();
     for &dev in devs.iter() {
-        // SAFETY: plain C, `out` is 6 counters plus the invariant report.
+        // SAFETY: plain C, `out` is the counters plus the invariant report.
         if unsafe { legion_kv_slots_read(dev as i32, out.as_mut_ptr()) } == 0 {
             for (a, b) in sum.iter_mut().zip(out.iter()) {
                 *a += *b;
             }
-            if out[6] != 0 {
+            if out[7] != 0 {
                 // How often adds across devices; whose bytes were wrong stays the first one.
                 let seen = SlotBad {
-                    kind: out[6],
-                    block: out[7],
-                    slot: out[8],
-                    count: out[9],
-                    segment: out[10],
-                    age: out[11],
+                    kind: out[7],
+                    block: out[8],
+                    slot: out[9],
+                    count: out[10],
+                    segment: out[11],
+                    age: out[12],
                 };
                 bad.count += seen.count;
                 if bad.kind == 0 {
@@ -649,7 +652,25 @@ pub(crate) fn read_counters() -> SlotCounters {
         evictions: sum[3],
         overflow: sum[4],
         drops: sum[5],
+        protected_local: sum[6],
         bad,
+    }
+}
+
+impl SlotCounters {
+    /// Every selected block the window was asked about. The panel's ratio used to be
+    /// `hits / (hits + misses)`, whose denominator counted neither a block already in device
+    /// memory, nor one the step was writing, nor one the window had no room for - so it sat
+    /// near 100% whatever the traffic actually did, and could not answer the only question
+    /// that matters: how much of the selection avoided the link.
+    pub fn selected(&self) -> u64 {
+        self.hits + self.misses + self.protected + self.protected_local + self.overflow
+    }
+
+    /// Of those, the ones whose bytes still crossed the link: a written block in the host
+    /// range, a miss being pulled in, and a miss the window could not take.
+    pub fn crossing_link(&self) -> u64 {
+        self.misses + self.protected + self.overflow
     }
 }
 

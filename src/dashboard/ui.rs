@@ -1400,31 +1400,46 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         )),
     ];
     if e.kv_slot_window > 0 {
-        // The KV slot cache (docs/kv-streaming-porting-notes.md §4.7): the window's token
-        // span (1 block = 64 positions) and the share of selections it served from VRAM.
-        let asked = e.kv_slot_hits + e.kv_slot_misses;
-        let slot_hit = (asked > 0).then(|| e.kv_slot_hits as f64 * 100.0 / asked as f64);
+        // The KV slot cache (docs/kv-streaming-porting-notes.md §4.7). `served` is the share
+        // of *every* selected block the window answered from VRAM. The ratio here used to
+        // divide by `hits + misses` alone, which left out blocks already in device memory,
+        // the step's own writes, and selections the window had no room for - so it read
+        // ~100% on traffic that was mostly crossing the link. `link` is the part the window
+        // could not serve; it is the number the feature has to make small.
+        let sel = e.kv_slot_hits
+            + e.kv_slot_misses
+            + e.kv_slot_protected
+            + e.kv_slot_protected_local
+            + e.kv_slot_overflow;
+        let link = e.kv_slot_misses + e.kv_slot_protected + e.kv_slot_overflow;
         lines.push(Line::raw(format!(
-            "slot win {} tok  hits {} ({}/{})",
+            "slot win {} tok  served {}  link {} ({} of {} sel)",
             tokens(e.kv_slot_window as u64 * 64),
-            pct(slot_hit),
+            pct((sel > 0).then(|| e.kv_slot_hits as f64 * 100.0 / sel as f64)),
+            pct((sel > 0).then(|| link as f64 * 100.0 / sel as f64)),
             e.kv_slot_hits,
-            asked
+            sel
         )));
-        // What the miss side is made of, since "slow" reads differently for each: overflow
-        // is a window too small for the step's working set, protected is the newest block
-        // with no slot yet, and any drop means a full release ring flushed the window.
-        lines.push(Line::raw(format!(
-            "slot evict {}  prot {}  ovf {}{}",
-            e.kv_slot_evictions,
-            e.kv_slot_protected,
-            e.kv_slot_overflow,
-            if e.kv_slot_drops > 0 {
-                format!("  drops {}", e.kv_slot_drops)
-            } else {
-                String::new()
-            }
-        )));
+        // What the unserved side is made of, since "slow" reads differently for each:
+        // `prot` is a block the step is writing that has no slot yet and sits in the host
+        // range, `ovf` is a window too small for the step's working set, `drops` means a full
+        // release ring flushed the window, and `stale` means a sampled hit found its slot
+        // holding someone else's bytes (the window retires it, so reads stay correct).
+        let mut side = vec![
+            format!("evict {}", e.kv_slot_evictions),
+            format!("prot {}", e.kv_slot_protected),
+            format!("ovf {}", e.kv_slot_overflow),
+        ];
+        if e.kv_slot_protected_local > 0 {
+            side.push(format!("local {}", e.kv_slot_protected_local));
+        }
+        if e.kv_slot_drops > 0 {
+            side.push(format!("drops {}", e.kv_slot_drops));
+        }
+        if e.kv_slot_stale > 0 {
+            side.push(format!("stale {}", e.kv_slot_stale));
+        }
+        lines.push(Line::raw(format!("slot {}", side.join("  "))));
     }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }

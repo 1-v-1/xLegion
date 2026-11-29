@@ -49,7 +49,7 @@ struct Seg {
 struct ReleaseRing {
     volatile unsigned long long produce;
     volatile unsigned long long consumed;
-    volatile unsigned long long ctl_mirror[6]; // = N_CTL, mirrored by the resolve kernel
+    volatile unsigned long long ctl_mirror[7]; // = N_CTL, mirrored by the resolve kernel
     volatile unsigned long long drops;         // host-side: a full ring forced a flush
     volatile int flush_all;                    // set by the producer, drained by the resolve
     // The first broken invariant, with the ids, for the reporter to print once. 1: an entry
@@ -66,9 +66,12 @@ struct ReleaseRing {
     volatile int ids[R];
 };
 
-/// The ctl counters.
-enum { C_HITS = 0, C_MISSES = 1, C_PROTECTED = 2, C_EVICTS = 3, C_OVERFLOW = 4, C_DROPS = 5 };
-constexpr int N_CTL = 6;
+/// The ctl counters. `C_PROTECTED` counts only a written block that lives in the host range
+/// (a link read the window could not serve); `C_PROT_LOCAL` is the same situation on a block
+/// already in device memory, which costs nothing and must not be mixed into the miss side.
+enum { C_HITS = 0, C_MISSES = 1, C_PROTECTED = 2, C_EVICTS = 3, C_OVERFLOW = 4, C_DROPS = 5,
+       C_PROT_LOCAL = 6 };
+constexpr int N_CTL = 7;
 
 struct Slots {
     int dev = -1;
@@ -233,15 +236,24 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         if (v >= s.w) bad(s, 3, b, v);
         if (s.protected_mark[b]) {
             // A block this step writes: its slot, if it has one, was refreshed above, and the
-            // attention reads it through the remap either way.
-            if (v < 0) atomicAdd(&s.ctl[C_PROTECTED], 1ULL);
+            // attention reads it through the remap either way. Where it has no slot, the read
+            // is local only if the block is in the device range - counting both together made
+            // the miss side uninterpretable, since one of them crosses no link at all.
+            if (v < 0) atomicAdd(&s.ctl[b < s.hbm ? C_PROT_LOCAL : C_PROTECTED], 1ULL);
             continue;
         }
         if (v >= 0) {
-            // Served from the slot. It needs no protection from the victim sweep: were the
-            // slot taken below, `residency[b]` would clear in the same breath and every later
-            // reader would fall back to the authority.
+            // Served from the slot. Stamp it like the other two phases do: the second-chance
+            // bit alone is not enough, because the sweep clears it as it passes and the same
+            // slot can come round twice inside one call's `2 * w` tries. Without the epoch it
+            // evicted blocks this very step had just hit - which is why a run reported
+            // thousands of evictions a minute and `age 0` on every stale check: the slot the
+            // sample named had been refilled with someone else's bytes in the same call.
+            // Losing that read is not a wrong read (`residency[b]` clears with the handover,
+            // so the attention falls back to the authority), but it is a link read thrown
+            // away and a slot the next step has to pull again.
             s.slot_ref[v] = 1;
+            s.ref_epoch[v] = epoch;
             atomicAdd(&s.ctl[C_HITS], 1ULL);
             // Sample a fraction of the hits for the check in the copy kernel. This is the
             // one property the whole design rests on - a slot's bytes are its block's bytes
@@ -409,6 +421,10 @@ __global__ void copy_kernel(Slots s) {
     if (vi >= *s.verify_count || blockIdx.x != 0) return;
     int3 p = s.verify_list[vi];
     if (p.z < 0 || p.z >= s.n_segs) return;
+    // The sample was taken during the walk. If that mapping is not there any more, the slot
+    // changed hands after the sample, and comparing would compare the wrong pair. The assert
+    // is about a mapping that still stands.
+    if (s.residency[p.x] != p.y) return;
     __shared__ int sh_diff;
     if (threadIdx.x == 0) sh_diff = 0;
     __syncthreads();
@@ -572,8 +588,8 @@ int legion_kv_slots_read(int dev, unsigned long long* ctl) {
     for (int i = 0; i < N_CTL; i++) ctl[i] = m[i];
     ctl[C_DROPS] = it->second.ring->drops;  // counted host-side, so read it from the ring
     const volatile ReleaseRing* r = it->second.ring;
-    ctl[6] = (unsigned long long)r->bad_kind;  // the first broken invariant, if any
-    for (int i = 0; i < 6; i++) ctl[7 + i] = (unsigned long long)r->bad[i];
+    ctl[7] = (unsigned long long)r->bad_kind;  // the first broken invariant, if any
+    for (int i = 0; i < 6; i++) ctl[8 + i] = (unsigned long long)r->bad[i];
     return 0;
 }
 

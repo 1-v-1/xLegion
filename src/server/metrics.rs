@@ -79,6 +79,8 @@ pub struct Metrics {
     kv_slot_protected: Gauge,
     kv_slot_overflow: Gauge,
     kv_slot_drops: Gauge,
+    kv_slot_protected_local: Gauge,
+    kv_slot_stale: Gauge,
     kv_blocks_total: Gauge,
     prefix_cache_hit_tokens: Gauge,
     kv_preemptions: Gauge,
@@ -216,6 +218,16 @@ impl Metrics {
             &mut registry,
             "legion_engine_kv_slot_drops",
             "Releases a full ring could not queue; each one flushed the whole window",
+        );
+        let kv_slot_protected_local = gauge(
+            &mut registry,
+            "legion_engine_kv_slot_protected_local",
+            "Selections of a block this step writes that were already in device memory (cumulative)",
+        );
+        let kv_slot_stale = gauge(
+            &mut registry,
+            "legion_engine_kv_slot_stale",
+            "Sampled hits whose slot did not hold the block's bytes; each mapping was retired",
         );
         let kv_blocks_total = gauge(
             &mut registry,
@@ -375,6 +387,8 @@ impl Metrics {
             kv_slot_protected,
             kv_slot_overflow,
             kv_slot_drops,
+            kv_slot_protected_local,
+            kv_slot_stale,
             prefix_cache_hit_tokens,
             kv_preemptions,
             spec_draft_tokens,
@@ -458,6 +472,8 @@ impl Metrics {
         self.kv_slot_protected.set(stats.kv_slot_protected as i64);
         self.kv_slot_overflow.set(stats.kv_slot_overflow as i64);
         self.kv_slot_drops.set(stats.kv_slot_drops as i64);
+        self.kv_slot_protected_local.set(stats.kv_slot_protected_local as i64);
+        self.kv_slot_stale.set(stats.kv_slot_stale as i64);
         self.kv_blocks_total.set(stats.kv_blocks_total.into());
         self.prefix_cache_hit_tokens
             .set(stats.prefix_cache_hit_tokens as i64);

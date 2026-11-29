@@ -76,6 +76,11 @@ pub struct EngineSnap {
     pub kv_slot_misses: u64,
     pub kv_slot_evictions: u64,
     pub kv_slot_protected: u64,
+    /// Selected blocks this step writes that have no slot and already sit in device memory:
+    /// counted so the denominator is honest, never as a link read.
+    pub kv_slot_protected_local: u64,
+    /// Times a sampled hit found its slot holding someone else's bytes.
+    pub kv_slot_stale: u64,
     pub kv_slot_overflow: u64,
     pub kv_slot_drops: u64,
     pub prefix_cache_hit_tokens: u64,

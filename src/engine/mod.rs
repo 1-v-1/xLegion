@@ -319,6 +319,12 @@ pub struct EngineStats {
     pub kv_slot_protected: u64,
     pub kv_slot_overflow: u64,
     pub kv_slot_drops: u64,
+    /// Selected blocks this step writes that already sit in device memory: a local read, so it
+    /// belongs in the denominator and never on the link side.
+    pub kv_slot_protected_local: u64,
+    /// Sampled hits that found their slot holding another block's bytes. Each was retired on
+    /// the spot, so reads fall back to the authority; a growing count is a real defect.
+    pub kv_slot_stale: u64,
     /// Routed expert selections served by resident slots or the host tier.
     pub expert_cache_hits: u64,
     pub expert_cache_misses: u64,

@@ -362,6 +362,8 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         kv_slot_protected: s.kv_slot_protected,
         kv_slot_overflow: s.kv_slot_overflow,
         kv_slot_drops: s.kv_slot_drops,
+        kv_slot_protected_local: s.kv_slot_protected_local,
+        kv_slot_stale: s.kv_slot_stale,
         prefix_cache_hit_tokens: s.prefix_cache_hit_tokens,
         expert_cache_hits: s.expert_cache_hits,
         expert_cache_misses: s.expert_cache_misses,

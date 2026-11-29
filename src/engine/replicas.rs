@@ -332,6 +332,8 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.kv_slot_protected += s.kv_slot_protected;
         out.kv_slot_overflow += s.kv_slot_overflow;
         out.kv_slot_drops += s.kv_slot_drops;
+        out.kv_slot_protected_local += s.kv_slot_protected_local;
+        out.kv_slot_stale += s.kv_slot_stale;
         out.kv_slot_window = out.kv_slot_window.max(s.kv_slot_window);
         out.expert_cache_hits += s.expert_cache_hits;
         out.expert_cache_misses += s.expert_cache_misses;
