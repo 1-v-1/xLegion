@@ -159,6 +159,7 @@ mod sys {
         ) -> CUresult;
 
         pub fn cudaGetErrorString(e: cudaError_t) -> *const c_char;
+        pub fn cudaGetLastError() -> cudaError_t;
         pub fn cudaSetDevice(d: c_int) -> cudaError_t;
         pub fn cudaGetDevice(d: *mut c_int) -> cudaError_t;
         pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> cudaError_t;
@@ -249,6 +250,11 @@ fn cu(r: CUresult, what: &str) -> Result<(), String> {
     if r == 0 {
         return Ok(());
     }
+    // The caller gets the failure as `Err`, so it must not also stay in the thread's CUDA
+    // last-error slot: ggml checks `cudaGetLastError` after every op and aborts the process
+    // over whatever it finds there (a handled failure once killed the server a minute later,
+    // blamed on the next request's first op). Clearing returns the same code, dropped here.
+    unsafe { cudaGetLastError() };
     let mut s: *const c_char = std::ptr::null();
     // SAFETY: writes a pointer to a static string (or leaves it null).
     unsafe { cuGetErrorString(r, &mut s) };
@@ -265,6 +271,9 @@ fn rt(e: cudaError_t, what: &str) -> Result<(), String> {
     if e == 0 {
         return Ok(());
     }
+    // Clear the thread's last-error slot as [`cu`] does: the failure is reported to the
+    // caller, and a left-over one stops the next ggml op with a misplaced CUDA error.
+    unsafe { cudaGetLastError() };
     // SAFETY: a static NUL-terminated string.
     let msg = unsafe { CStr::from_ptr(cudaGetErrorString(e)) }.to_string_lossy();
     Err(format!("{what}: {msg}"))
@@ -1305,6 +1314,24 @@ pub unsafe fn copy_now(dst: usize, src: usize, bytes: usize) -> Result<(), Strin
         )?;
         rt(cudaStreamSynchronize(null_mut()), "cudaStreamSynchronize")
     }
+}
+
+/// [`copy_now`] run with `device` current first, so both addresses are local to it. A dataflow
+/// take copies a stage's own two buffers but runs on the engine thread, whose current device is
+/// the first stage's GPU: a cross-device copy of a step buffer mapped from the lent slots' VRAM
+/// then needs the peer access granted on that range (#814), and on its own GPU needs none.
+///
+/// # Safety
+/// Both ranges are the caller's, as in [`copy_now`], and on `device`.
+pub unsafe fn copy_now_on(
+    device: usize,
+    dst: usize,
+    src: usize,
+    bytes: usize,
+) -> Result<(), String> {
+    use_device(device)?;
+    // SAFETY: the caller's ranges, as [`copy_now`].
+    unsafe { copy_now(dst, src, bytes) }
 }
 
 /// `(free, total)` VRAM of `device`, as the driver reports it, with the lent slots' VRAM
