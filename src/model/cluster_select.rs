@@ -119,11 +119,22 @@ pub(crate) fn on_cuda() -> bool {
 
 /// Whether the ops are on, the engine on CUDA, and the current GPU runs them
 /// ([`device_supported`]).
-fn active() -> bool {
-    cfg!(feature = "cuda")
-        && ON.load(Ordering::Relaxed)
-        && CUDA.load(Ordering::Relaxed)
-        && device_supported()
+fn active(n: i64, rows: i64) -> bool {
+    if !ON.load(Ordering::Relaxed) || !CUDA.load(Ordering::Relaxed) {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    {
+        // Graph construction has no error return. A broken CUDA context must stop construction,
+        // rather than permanently cache a capability refusal and silently select another op.
+        cuda::admitted(topk_index(n as usize), rows as u32)
+            .unwrap_or_else(|e| panic!("cluster top-k admission: {e}"))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (n, rows);
+        false
+    }
 }
 
 /// Whether [`argmax`] may take its op: on, and the engine on CUDA (any GPU: without clusters
@@ -136,7 +147,7 @@ fn argmax_active() -> bool {
 /// <= n`, [`MIN_TOPK_COLS`] or more scores a row, at most 4 rows ([`MAX_TOPK_ROWS`] from
 /// [`MIN_TOPK_COLS_8`] scores), and the ops active.
 pub fn takes_top_k(score: Tensor<'_>, k: i64) -> bool {
-    topk_fits(score.ty(), score.ne(), score.nb(), k) && active()
+    topk_fits(score.ty(), score.ne(), score.nb(), k) && active(score.ne()[0], score.ne()[1])
 }
 
 /// The shape test of [`takes_top_k`].
@@ -363,19 +374,37 @@ unsafe fn cpu_argmax_best(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
 
 /// Whether the current GPU runs the ops: compute capability 9.0 or newer, cluster launch, and
 /// code for the kernels in this build (checked once per device).
-pub fn device_supported() -> bool {
+pub fn device_supported() -> Result<bool, String> {
     #[cfg(feature = "cuda")]
     {
         cuda::supported()
     }
     #[cfg(not(feature = "cuda"))]
-    false
+    Ok(false)
+}
+
+/// Kernel table index, including the global-memory reread variant after 64 entries a thread.
+#[cfg(any(feature = "cuda", test))]
+fn topk_index(n: usize) -> usize {
+    match n.div_ceil(CLUSTER as usize).div_ceil(512) {
+        0..=4 => 0,
+        5..=8 => 1,
+        9..=16 => 2,
+        17..=32 => 3,
+        33..=64 => 4,
+        _ => 5,
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn cluster_fits(binary: i32, ptx: i32, size: i32, active: i32) -> bool {
+    binary >= 90 && ptx >= 90 && size >= CLUSTER as i32 && active > 0
 }
 
 /// The current GPU's cluster limits for the kernels, for the record (#554): the largest
 /// cluster the top-k kernel can launch, and how many clusters of [`CLUSTER`] CTAs fit at once.
 #[cfg(feature = "cuda")]
-pub fn cluster_limits() -> Option<(i32, i32)> {
+pub fn cluster_limits() -> Result<Option<(i32, i32)>, String> {
     cuda::limits()
 }
 
@@ -388,6 +417,7 @@ mod cuda {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::{CLUSTER, ffi};
+    use crate::hw::cuda_probe;
 
     /// `legion_topk_cluster` (`src/cuda/sm90/cluster_select.cu`).
     #[repr(C)]
@@ -498,78 +528,49 @@ mod cuda {
     /// Threads per CTA of both kernels.
     const THREADS: u32 = 512;
 
-    /// Devices checked by [`supported`]: 0 unknown, 1 yes, 2 no.
-    static CHECKED: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
+    #[cfg(test)]
+    thread_local! {
+        static LAUNCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static REFUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
-    pub(super) fn supported() -> bool {
-        let mut dev = 0;
-        // SAFETY: plain queries of the current device.
+    #[cfg(test)]
+    pub(super) fn launches() -> u64 {
+        LAUNCHES.with(|n| n.get())
+    }
+
+    #[cfg(test)]
+    pub(super) fn refuse_here(refuse: bool) {
+        REFUSE.with(|r| r.set(refuse));
+    }
+
+    /// Per device, kernel and row count (1..=32): 0 unknown, 1 admitted, 2 refused.
+    static CHECKED: [[[AtomicU8; 32]; 7]; 64] =
+        [const { [const { [const { AtomicU8::new(0) }; 32] }; 7] }; 64];
+
+    fn kernel(i: usize) -> *const c_void {
+        // SAFETY: statics of the CUDA object, six top-k variants then argmax.
         unsafe {
-            if cudaGetDevice(&mut dev) != 0 || !(0..64).contains(&dev) {
-                return false;
+            if i < 6 {
+                legion_topk_cluster_kernels[i]
+            } else {
+                legion_argmax_cluster_kernel
             }
-            let slot = &CHECKED[dev as usize];
-            match slot.load(Ordering::Relaxed) {
-                1 => return true,
-                2 => return false,
-                _ => {}
-            }
-            let (mut major, mut cluster) = (0, 0);
-            let mut ok = cudaDeviceGetAttribute(&mut major, DEV_ATTR_CC_MAJOR, dev) == 0
-                && cudaDeviceGetAttribute(&mut cluster, DEV_ATTR_CLUSTER_LAUNCH, dev) == 0
-                && major >= 9
-                && cluster != 0;
-            // Code for this device's architecture (an sm_90+ binary) for every kernel.
-            let kernels = legion_topk_cluster_kernels
-                .iter()
-                .chain(std::iter::once(&legion_argmax_cluster_kernel));
-            for &f in kernels {
-                if !ok {
-                    break;
-                }
-                let mut a: FuncAttributes = std::mem::zeroed();
-                ok = cudaFuncGetAttributes(&mut a, f) == 0 && a.binary_version >= 90;
-            }
-            slot.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
-            ok
         }
     }
 
-    /// The top-k kernel for `per` entries a thread.
-    fn topk_kernel(per: usize) -> *const c_void {
-        let i = match per {
-            0..=4 => 0,
-            5..=8 => 1,
-            9..=16 => 2,
-            17..=32 => 3,
-            33..=64 => 4,
-            _ => 5,
-        };
-        // SAFETY: a static of the CUDA object.
-        unsafe { legion_topk_cluster_kernels[i] }
-    }
-
-    /// Entries per thread of the top-k kernel for rows of `n`.
-    pub(super) fn topk_per(n: usize) -> usize {
-        let slice = n.div_ceil(CLUSTER as usize);
-        slice.div_ceil(THREADS as usize)
-    }
-
-    /// Launches `func` on `rows` clusters of [`CLUSTER`] CTAs of [`THREADS`] threads with `p`.
-    unsafe fn launch<P>(
-        name: &str,
-        func: *const c_void,
-        rows: u32,
-        p: &mut P,
-        stream: *mut c_void,
-    ) -> Result<(), String> {
+    fn cluster_attr() -> LaunchAttribute {
         let mut attr = LaunchAttribute {
             id: ATTR_CLUSTER_DIMENSION,
             pad: [0; 4],
             val: [0; 16],
         };
         attr.val[..3].copy_from_slice(&[CLUSTER, 1, 1]);
-        let config = LaunchConfig {
+        attr
+    }
+
+    fn config(rows: u32, attr: &mut LaunchAttribute, stream: *mut c_void) -> LaunchConfig {
+        LaunchConfig {
             grid: Dim3 {
                 x: CLUSTER * rows,
                 y: 1,
@@ -582,13 +583,122 @@ mod cuda {
             },
             dynamic_smem: 0,
             stream,
-            attrs: &mut attr,
+            attrs: attr,
             num_attrs: 1,
-        };
+        }
+    }
+
+    /// Occupancy of the exact kernel, block size, dynamic shared memory and cluster dimensions
+    /// used by launch. A refused query is a fallback; execution errors remain errors.
+    fn occupancy(f: *const c_void, rows: u32) -> Result<(i32, i32), String> {
+        let mut attr = cluster_attr();
+        let mut config = config(rows, &mut attr, std::ptr::null_mut());
+        let (mut size, mut active) = (0, 0);
+        // SAFETY: queries only, with a kernel of this build and its launch configuration.
+        unsafe {
+            config.num_attrs = 0;
+            if !cuda_probe::check("cluster maximum size", &[1, 98, 209, 801, 912], || {
+                cudaOccupancyMaxPotentialClusterSize(&mut size, f, &config)
+            })? || size < CLUSTER as i32
+            {
+                return Ok((size, 0));
+            }
+            config.num_attrs = 1;
+            if !cuda_probe::check("cluster active occupancy", &[1, 98, 209, 801, 912], || {
+                cudaOccupancyMaxActiveClusters(&mut active, f, &config)
+            })? {
+                return Ok((size, 0));
+            }
+        }
+        Ok((size, active))
+    }
+
+    pub(super) fn admitted(i: usize, rows: u32) -> Result<bool, String> {
+        let mut dev = 0;
+        // SAFETY: plain queries, no launches or allocations.
+        unsafe {
+            cuda_probe::required("cluster current device", || cudaGetDevice(&mut dev))?;
+            #[cfg(test)]
+            if REFUSE.with(|r| r.get()) {
+                return Ok(false);
+            }
+            if !(0..64).contains(&dev) || rows == 0 || rows > u32::MAX / CLUSTER {
+                return Ok(false);
+            }
+            let slot = CHECKED[dev as usize][i].get(rows as usize - 1);
+            match slot.map(|s| s.load(Ordering::Relaxed)) {
+                Some(1) => return Ok(true),
+                Some(2) => return Ok(false),
+                _ => {}
+            }
+            let (mut major, mut cluster) = (0, 0);
+            cuda_probe::required("cluster compute capability", || {
+                cudaDeviceGetAttribute(&mut major, DEV_ATTR_CC_MAJOR, dev)
+            })?;
+            let mut ok = major >= 9;
+            if ok {
+                ok = cuda_probe::check("cluster launch attribute", &[1, 801], || {
+                    cudaDeviceGetAttribute(&mut cluster, DEV_ATTR_CLUSTER_LAUNCH, dev)
+                })? && cluster != 0;
+            }
+            if ok {
+                let f = kernel(i);
+                let mut a: FuncAttributes = std::mem::zeroed();
+                ok = cuda_probe::check("cluster kernel image", &[98, 209], || {
+                    cudaFuncGetAttributes(&mut a, f)
+                })?;
+                if ok {
+                    // A newer JIT binary can still contain the older PTX target's trap stub.
+                    if a.binary_version < 90 || a.ptx_version < 90 {
+                        ok = false;
+                    } else {
+                        let (size, active) = occupancy(f, rows)?;
+                        ok = super::cluster_fits(a.binary_version, a.ptx_version, size, active);
+                    }
+                }
+            }
+            if !ok && major >= 9 {
+                tracing::warn!(
+                    dev,
+                    kernel = i,
+                    rows,
+                    "cluster selection unavailable for this configuration; using fallback"
+                );
+            }
+            if let Some(slot) = slot {
+                slot.store(if ok { 1 } else { 2 }, Ordering::Relaxed);
+            }
+            Ok(ok)
+        }
+    }
+
+    pub(super) fn supported() -> Result<bool, String> {
+        for i in 0..7 {
+            if !admitted(i, 1)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Launches `func` on `rows` clusters of [`CLUSTER`] CTAs of [`THREADS`] threads with `p`.
+    unsafe fn launch<P>(
+        name: &str,
+        func: *const c_void,
+        rows: u32,
+        p: &mut P,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let mut attr = cluster_attr();
+        let config = config(rows, &mut attr, stream);
         let mut args = [(p as *mut P).cast::<c_void>()];
         // SAFETY: `func` takes one argument of type `P`; the launch copies it.
         match unsafe { cudaLaunchKernelExC(&config, func, args.as_mut_ptr()) } {
-            0 => Ok(()),
+            0 => {
+                #[cfg(test)]
+                LAUNCHES.with(|n| n.set(n.get() + 1));
+                Ok(())
+            }
             e => Err(format!("{name}: CUDA error {e}")),
         }
     }
@@ -672,7 +782,11 @@ mod cuda {
                 k: k as i32,
                 rows: rows as i32,
             };
-            let f = topk_kernel(topk_per(n as usize));
+            let i = super::topk_index(n as usize);
+            if !admitted(i, rows as u32)? {
+                return crate::model::qwen4::qsa_attn::cuda_topk(dst, stream);
+            }
+            let f = kernel(i);
             launch("cluster_topk", f, rows as u32, &mut p, stream)
         }
     }
@@ -685,7 +799,7 @@ mod cuda {
             if x.nb[0] != 4 || n < super::MIN_ARGMAX_COLS || n > i32::MAX as i64 || rows <= 0 {
                 return Err("cluster_argmax: unsupported shape".into());
             }
-            if !supported() {
+            if !admitted(6, rows as u32)? {
                 if rows > super::MAX_ARGMAX_ROWS {
                     return Err("cluster_argmax: too many rows".into());
                 }
@@ -787,46 +901,11 @@ mod cuda {
         }
     }
 
-    pub(super) fn limits() -> Option<(i32, i32)> {
-        if !supported() {
-            return None;
+    pub(super) fn limits() -> Result<Option<(i32, i32)>, String> {
+        if !supported()? {
+            return Ok(None);
         }
-        let mut attr = LaunchAttribute {
-            id: ATTR_CLUSTER_DIMENSION,
-            pad: [0; 4],
-            val: [0; 16],
-        };
-        attr.val[..3].copy_from_slice(&[CLUSTER, 1, 1]);
-        let mut config = LaunchConfig {
-            grid: Dim3 {
-                x: CLUSTER * 64,
-                y: 1,
-                z: 1,
-            },
-            block: Dim3 {
-                x: THREADS,
-                y: 1,
-                z: 1,
-            },
-            dynamic_smem: 0,
-            stream: std::ptr::null_mut(),
-            attrs: &mut attr,
-            num_attrs: 1,
-        };
-        let f = topk_kernel(1);
-        let (mut size, mut active) = (0, 0);
-        // SAFETY: occupancy queries of a kernel of this build.
-        unsafe {
-            config.num_attrs = 0;
-            if cudaOccupancyMaxPotentialClusterSize(&mut size, f, &config) != 0 {
-                return None;
-            }
-            config.num_attrs = 1;
-            if cudaOccupancyMaxActiveClusters(&mut active, f, &config) != 0 {
-                return None;
-            }
-        }
-        Some((size, active))
+        occupancy(kernel(0), 64).map(Some)
     }
 }
 

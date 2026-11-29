@@ -50,3 +50,17 @@ pub fn archs_from_compute_caps(out: &str) -> Vec<String> {
     }
     archs
 }
+
+/// A build targeting Hopper (or letting nvcc discover targets) without an explicit 90a image.
+pub fn hopper_image_warning(archs: &str) -> bool {
+    let targets: Vec<&str> = archs.split([';', ',']).map(str::trim).collect();
+    !targets
+        .iter()
+        .any(|a| matches!(*a, "90a" | "90a-real" | "90a-virtual"))
+        && targets.iter().any(|a| {
+            matches!(
+                *a,
+                "90" | "90-real" | "90-virtual" | "native" | "all" | "all-major"
+            )
+        })
+}

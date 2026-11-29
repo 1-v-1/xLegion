@@ -172,7 +172,9 @@ __global__ void __launch_bounds__(TKC_T) topk_cluster_kernel(legion_topk_cluster
         if constexpr (PER > 0) {
             return reg[j];
         } else {
-            return tkc_key(src[i0 + j]);
+            // Padded lanes still participate in every ballot, but must not read another row
+            // (or beyond the allocation for the final row) in the reread variant.
+            return i0 + j < i1 ? tkc_key(src[i0 + j]) : 0;
         }
     };
     constexpr int UNROLL = PER > 0 ? PER : 1;

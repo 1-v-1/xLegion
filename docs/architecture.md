@@ -102,6 +102,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/hw/numa.rs` | Linux NUMA discovery and CPU affinity for node-local first-touch work; a CPU-less node (GPU or CXL memory) maps to its nearest CPU node for arenas and the host tier. |
 | `src/hw/host_core.rs` | #250: threads the placed engine thread starts (stage launches, n-gram/row gathers, PLE gather, expert cache refill) pin to their CPU set minus the engine's current core and its SMT siblings; no-op where the load placed nothing. |
 | `src/hw/numa_bind.rs` | `legion serve --numa` (#422): at startup, before the runtime's threads exist, binds the process's CPUs and memory (`MPOL_BIND`) to the GPUs' NUMA node (GPUs on several nodes: per-GPU threads and pinned buffers on each GPU's node); keeps an outer numactl/taskset/cpuset; no-op on one-node machines. |
+| `src/hw/cuda_probe.rs` | CUDA capability queries (#1215) that keep an earlier pending CUDA error instead of clearing it, and tell an expected refusal (a fallback) from an execution failure (an error). |
 | `src/hw/roofline.rs` | Measured device-memory and host-link bandwidth per device (V100, GB10), the model bytes' yardstick. |
 | `src/kv/` | Fixed-size KV block ownership and per-sequence block tables. |
 | `src/kv/blocks.rs` | Pure bookkeeping for paged KV storage; no token data is stored or copied here. |

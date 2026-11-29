@@ -3,6 +3,8 @@
 pub mod comm_bench;
 pub mod counters;
 pub mod cuda_arch;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) mod cuda_probe;
 pub mod gpu;
 pub mod host_core;
 pub mod numa;

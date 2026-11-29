@@ -261,6 +261,11 @@ fn build_cuda_kernels(ggml: &Path) {
             archs = caps.join(";");
         }
     }
+    if cmake_env::hopper_image_warning(&archs) {
+        println!(
+            "cargo:warning=Hopper WGMMA is unavailable unless this build includes sm_90a: use CMAKE_CUDA_ARCHITECTURES=90a (or include 90a-real in a portable list). Plain 90 and unresolved native/all targets can leave --hopper-gemm and --hopper-attn on fallback kernels."
+        );
+    }
     let mut b = cuda_build(ggml, &archs);
     // The slowest translation units first, so the parallel build starts them first (#955:
     // expert_mv and paged_attn are split by weight type and head size, nvfp4_mm by kernel and

@@ -124,6 +124,28 @@ GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURE
   cargo build --release --features cuda
 ```
 
+## Hopper (H100, H200, GH200: sm_90a), not run on hardware yet
+
+- `CMAKE_CUDA_ARCHITECTURES=90a`. The wgmma kernels behind `--hopper-gemm` and `--hopper-attn`
+  are `sm_90a` code: a plain `90` build (what `native` gives on a Hopper) has trap stubs there,
+  so both flags fall back to the default kernels, with a warning. The build warns
+  when the list can reach a Hopper without `90a` (`90`, `native`, `all`); a portable list can
+  add `90a-real`.
+- The cluster top-k and argmax (on by default on compute capability 9.0+) launch only when the
+  GPU admits an eight-CTA cluster of their kernel (an occupancy query, cached per device), else
+  they take their one-CTA and split forms, with the same bits.
+- `--numa <node>` on a machine with one CPU node and a separate memory node (a GH200's HBM
+  exposed to Linux) binds memory to that CPU node; `auto` leaves such machines alone.
+- First checks on a Hopper: the ignored GPU tests of `wgmma_gemm`, `core::paged::hopper` and
+  `cluster_select` (the long-row top-k under `compute-sanitizer --tool memcheck`), and
+  `dense_mv`'s `cuda_matches_ggml_bits`: the default 16- and 48-row chains replay an order
+  matched on the GPUs above, so the bits on a Hopper's cuBLAS are not known yet. The GPU
+  tests skip on GPUs they do not cover: check their output for `skipped`.
+
+```sh
+CMAKE_CUDA_ARCHITECTURES=90a cargo build --release --features cuda
+```
+
 ## Status
 
 The AC922 and DGX Spark profiles are the ones the project builds and benchmarks on; fix this page

@@ -1226,7 +1226,9 @@ struct EngineArgs {
     /// and pinned host buffers on its own node, the rest unbound, never interleaved); `<node>`
     /// or `<node>,<node>` binds to those nodes; `off` leaves placement to the OS. A process
     /// already restricted by numactl, taskset or a cpuset is kept as it is. One-node machines
-    /// (desktops, GB10, GH200) are left alone. Turn it off to place the process yourself, or to
+    /// (desktops, GB10) are left alone. On one-CPU-node machines with separate HBM nodes,
+    /// `auto` keeps placement unchanged; an explicit CPU node also binds memory there.
+    /// Turn it off to place the process yourself, or to
     /// let a model whose host memory outgrows the GPUs' node spill to another node.
     #[arg(long, default_value = "auto", value_name = "auto|off|NODE[,NODE...]")]
     numa: NumaMode,

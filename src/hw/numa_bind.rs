@@ -203,7 +203,10 @@ pub fn plan(
             }
         }
     }
-    if cpu_nodes.len() < 2 {
+    let memory_nodes = topo.nodes.iter().filter(|n| n.mem_total > 0).count();
+    // Preserve automatic placement on one-CPU-node machines, but an explicit CPU-node
+    // memory bind still matters when a second memory domain (such as HBM) is online.
+    if cpu_nodes.len() < 2 && (*mode == NumaMode::Auto || memory_nodes < 2) {
         return Ok(Plan::Skip("one NUMA node".into()));
     }
     if let Some(outer) = outer(topo, inherited) {

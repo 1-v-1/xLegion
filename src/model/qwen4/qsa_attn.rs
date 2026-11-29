@@ -1317,7 +1317,7 @@ unsafe fn cpu_topk(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
 }
 
 #[cfg(feature = "cuda")]
-unsafe fn cuda_topk(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+pub(crate) unsafe fn cuda_topk(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     // SAFETY: a node made by `top_k`, device tensors of the stream's device.
     unsafe {
         let score = &*dst.src[0];
