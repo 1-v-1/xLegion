@@ -105,6 +105,29 @@ fn one_node_machines_are_left_alone() {
     );
     assert_eq!(
         plan(&NumaMode::Nodes(vec![0]), &gh200, &[Some(0)], &free(&gh200)),
+        Ok(Plan::Bind {
+            nodes: vec![0],
+            cpus: (0..72).collect(),
+        })
+    );
+    let inherited = Inherited {
+        policy: MemPolicy {
+            mode: MPOL_BIND,
+            nodes: vec![1],
+        },
+        ..free(&gh200)
+    };
+    assert!(matches!(
+        plan(&NumaMode::Nodes(vec![0]), &gh200, &[Some(0)], &inherited),
+        Ok(Plan::Outer { .. })
+    ));
+    assert_eq!(
+        plan(
+            &NumaMode::Nodes(vec![0]),
+            &desktop,
+            &[Some(0)],
+            &free(&desktop)
+        ),
         Ok(Plan::Skip("one NUMA node".into()))
     );
 }

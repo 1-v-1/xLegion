@@ -1,6 +1,7 @@
 // Parses a server-sent-events stream into the JSON payloads of its `data:` lines.
 // Input: an async iterable of text chunks (chunks may split lines and events anywhere).
-// Output: async generator of parsed JSON values; stops at `data: [DONE]`.
+// Output: async generator of parsed JSON values; stops at `data: [DONE]` (it then stops reading
+// `chunks`), throws an Error naming the problem for a payload that is not JSON.
 export async function* parseSse(chunks) {
   let buffer = "";
   let data = []; // data lines of the event being read
@@ -9,7 +10,13 @@ export async function* parseSse(chunks) {
     const payload = data.join("\n");
     data = [];
     if (payload === "[DONE]") return true;
-    yield JSON.parse(payload);
+    let value;
+    try {
+      value = JSON.parse(payload);
+    } catch (err) {
+      throw new Error(`The server sent a malformed stream event (${err.message}).`);
+    }
+    yield value;
     return false;
   };
   for await (const chunk of chunks) {

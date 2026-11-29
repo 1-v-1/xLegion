@@ -118,7 +118,7 @@ fn shapes_that_fit() {
 #[cfg(not(feature = "cuda"))]
 #[test]
 fn unsupported_without_cuda() {
-    assert!(!supported());
+    assert!(!supported().unwrap());
 }
 
 /// Deterministic values in [-1, 1).
@@ -259,7 +259,7 @@ fn check(
 /// Whether this device and binary run the kernels; why not on stderr.
 #[cfg(feature = "cuda")]
 fn hopper() -> bool {
-    if !supported() {
+    if !supported().expect("Hopper capability query failed") {
         eprintln!(
             "wgmma_gemm: needs a GPU of compute capability 9.0 (H100, H200, GH200) and a build \
              with CMAKE_CUDA_ARCHITECTURES=90a; skipped"

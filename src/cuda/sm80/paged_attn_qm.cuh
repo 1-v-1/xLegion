@@ -115,7 +115,7 @@ __global__ void __launch_bounds__(Shape<D, PP>::NW * 32, 1) paged_prefill_qm(con
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int gq = lane / 4, tq = lane % 4;  // fragment row group, thread in quad
     const int grp = warp / (NW / 2);         // PP: 0 the group that fills the ring, 1 the other
-    const int n_past = p.n_past[seq];
+    const int n_past = p.n_past[seq] + p.q_off;  // a later part's tokens from q_off on
 
     // Row r's token. Rows past n_tok, and past QT * G when G does not divide 128, repeat the
     // tile's last token and are not written.
@@ -392,6 +392,52 @@ __global__ void __launch_bounds__(Shape<D, PP>::NW * 32, 1) paged_prefill_qm(con
         lr += __shfl_xor_sync(0xffffffff, lr, 2);
         const int row = r0 + gq + 8 * r;
         const int t = t0 + row / G;
+        if (p.oq) {
+            // The output's quantization (p.oq) in place of dst: a 32-value block of the row is
+            // the quad's (dims 8n + 2tq + {0, 1}, n = 4b .. 4b + 3), word 2m + tq / 2 of it the
+            // values of n = 4b + m of tq and its neighbour tq ^ 1. Every lane shuffles.
+            const bool valid = w_rows && row < QT * G && t < p.n_tok;
+            const float inv = 1.0f / lr;
+            const int64_t col = (int64_t) seq * p.n_tok + t;
+            const int kb0 = (kvh * G + row % G) * (D / 32);
+#pragma unroll
+            for (int b = 0; b < D / 32; b++) {
+                float x[8];
+#pragma unroll
+                for (int m = 0; m < 4; m++) {
+                    x[2 * m]     = o[4 * b + m][2 * r] * inv;
+                    x[2 * m + 1] = o[4 * b + m][2 * r + 1] * inv;
+                }
+                float amax = fabsf(x[0]);
+#pragma unroll
+                for (int i = 1; i < 8; i++) {
+                    amax = fmaxf(amax, fabsf(x[i]));
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 2));
+                const float d_inv = oq_dinv(amax);
+                uint32_t half16[4], other[4];
+#pragma unroll
+                for (int m = 0; m < 4; m++) {
+                    half16[m] = oq_byte(x[2 * m], d_inv) | oq_byte(x[2 * m + 1], d_inv) << 8;
+                    other[m]  = __shfl_xor_sync(0xffffffff, half16[m], 1);
+                }
+                if (valid) {
+                    const int odd = tq & 1;
+#pragma unroll
+                    for (int m = 0; m < 4; m++) {
+                        if ((m >> 1) == odd) {
+                            const uint32_t word = odd ? other[m] | half16[m] << 16 : half16[m] | other[m] << 16;
+                            oq_word(p, col, kb0 + b, 2 * m + tq / 2, word);
+                        }
+                    }
+                    if (tq == 0) {
+                        oq_scale(p, col, kb0 + b, d_inv);
+                    }
+                }
+            }
+            continue;
+        }
         if (w_rows && row < QT * G && t < p.n_tok) {
             const int64_t orow = ((int64_t) seq * p.n_tok + t) * p.n_head + kvh * G + row % G;
             const float inv = 1.0f / lr;
@@ -417,17 +463,28 @@ bool takes(const legion_paged_attn & p) {
            legion_device::sm12x_device(paged_prefill_qm<D, G>) && (mode >= 2 || pays<D, G>(p));
 }
 
+// Whether the device runs paged_prefill_qm<D, G, PP> (its shared memory opted into once per
+// device; the attribute is per function and device).
 template <int D, int G, bool PP>
-int launch_as(const legion_paged_attn & p, cudaStream_t st) {
-    using SH = Shape<D, PP>;
+bool ready() {
     static std::atomic<int8_t> opted_in[GGML_CUDA_MAX_DEVICES];
-    if (!legion_device::smem_opt_in(opted_in, paged_prefill_qm<D, G, PP>, (int) SH::SMEM)) {
-        return -1;
-    }
+    return legion_device::smem_opt_in(opted_in, paged_prefill_qm<D, G, PP>, (int) Shape<D, PP>::SMEM);
+}
+
+// The launch of a group the device runs it for (ready).
+template <int D, int G, bool PP>
+int run(const legion_paged_attn & p, cudaStream_t st) {
+    using SH = Shape<D, PP>;
     constexpr int QT = SH::ROWS / G;
     paged_prefill_qm<D, G, PP><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), SH::NW * 32, SH::SMEM, st>>>(p);
     t_qm_launches++;
+    t_oq_launches += p.oq != nullptr;
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+template <int D, int G, bool PP>
+int launch_as(const legion_paged_attn & p, cudaStream_t st) {
+    return ready<D, G, PP>() ? run<D, G, PP>(p, st) : -1;
 }
 
 // Prompt chunks (64 tokens a sequence or more) at 6 query heads a kv head (Qwen3.8-27B) take the
@@ -436,10 +493,18 @@ int launch_as(const legion_paged_attn & p, cudaStream_t st) {
 // kv head it is built but taken only in variant 2 (benches: paged-qm-bench mode + 512). The same
 // bits.
 template <int D, int G>
-int launch(const legion_paged_attn & p, cudaStream_t st) {
+bool pingpong(const legion_paged_attn & p) {
     if constexpr (G == 4 || G == 6 || G == 8) {
         const int v = qm_variant();
-        if (p.n_tok >= 64 && (G == 6 ? v != 1 : v == 2)) {
+        return p.n_tok >= 64 && (G == 6 ? v != 1 : v == 2);
+    }
+    return false;
+}
+
+template <int D, int G>
+int launch(const legion_paged_attn & p, cudaStream_t st) {
+    if constexpr (G == 4 || G == 6 || G == 8) {
+        if (pingpong<D, G>(p)) {
             return launch_as<D, G, true>(p, st);
         }
     }

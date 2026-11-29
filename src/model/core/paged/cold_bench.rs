@@ -18,7 +18,7 @@
 //! without the calls (the flushes alone), over the calls; the flushes are ggml's `sum_rows` /
 //! `cont`. Nothing here changes a kernel.
 //!
-//! The kernels (#689 r20, [`pick`]): at heads of 256 those of [`grid_bench::KERNELS`] but `split`,
+//! The kernels (#689 r20, [`pick`]): at heads of 256 those of [`grid_bench::KERNELS`] but the splits,
 //! plus `mma` (`paged_prefill_mma` without the queries-as-M kernel); at heads of 512 `main` /
 //! `mma` (`paged_prefill_mma`), `pair` (the warp-pair kernel), `auto` (the default's pick). A
 //! group of one token a sequence is a decode step whatever the kernel (`paged_decode`, split
@@ -127,7 +127,7 @@ fn flush_nodes<'a>(
 /// The kernels a cold run takes at heads of `d` ([`pick`]).
 pub fn kernels(d: usize) -> &'static [&'static str] {
     if d == 512 {
-        &["main", "mma", "auto", "pair"]
+        &["main", "mma", "auto", "pair", "pair2", "pair1"]
     } else {
         &["main", "mma", "auto", "pair", "quad", "quad0"]
     }
@@ -148,11 +148,7 @@ pub fn pick(d: usize, kernel: &str) {
         kernels(d)
     );
     if d == 512 {
-        set_d512_pair_here(Some(match kernel {
-            "pair" => 1,
-            "auto" => -1,
-            _ => 0,
-        }));
+        set_d512_pair_here(Some(super::d512_bench::mode(kernel).unwrap_or(0)));
     } else if kernel == "mma" {
         grid_bench::set_here("main");
         set_qm_prefill_here(Some(false));

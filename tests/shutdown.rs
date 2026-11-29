@@ -1,5 +1,5 @@
-//! SIGTERM on `legion serve`: in-flight streams finish (or are cut at the timeout) and the
-//! process exits 0.
+//! SIGTERM on `legion serve`: in-flight streams finish (or are cut cleanly at the timeout) and
+//! the process exits 0.
 
 mod common;
 
@@ -84,4 +84,10 @@ fn sigterm_cuts_a_stream_at_the_timeout() {
     let mut rest = Vec::new();
     let _ = stream.read_to_end(&mut rest);
     assert!(!String::from_utf8_lossy(&rest).contains("[DONE]"));
+    // The cut ends the chunked body properly instead of dropping the connection mid-body
+    // (browsers report that as an incomplete chunked encoding error).
+    assert!(
+        rest.ends_with(b"\r\n0\r\n\r\n"),
+        "the cut stream has no chunked terminator"
+    );
 }

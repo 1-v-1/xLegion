@@ -213,7 +213,7 @@ pub(super) unsafe fn run(
 
     use crate::model::wgmma_gemm::launch::{
         Dim3, FUNC_ATTR_MAX_DYNAMIC_SHARED, TENSOR_MAP_F16, TensorMap, cudaFuncSetAttribute,
-        cudaGetLastError, cudaLaunchKernel, current, map_2d,
+        cudaLaunchKernel, current, map_2d,
     };
 
     /// `legion_hopper_attn_maps`: the K and V pools' tensor maps.
@@ -232,12 +232,13 @@ pub(super) unsafe fn run(
     /// Per device and kernel: the shared-memory opt-in, 0 not yet, 1 done, -1 refused.
     static SMEM: [[AtomicI8; 2]; DEVICES] = [const { [const { AtomicI8::new(0) }; 2] }; DEVICES];
 
-    if !enabled() || !covers(shape) || !crate::model::wgmma_gemm::supported() {
+    if !enabled() || !covers(shape) || !crate::model::wgmma_gemm::supported()? {
         return Ok(false);
     }
-    let (Some(i), Some(dev)) = (kernel_index(shape.d), current()) else {
+    let Some(i) = kernel_index(shape.d) else {
         return Ok(false);
     };
+    let dev = current()?;
     let d = shape.d;
     if smem_bytes(d) > SMEM_LIMIT {
         return Ok(false);
@@ -247,15 +248,19 @@ pub(super) unsafe fn run(
     if s == 0 {
         // SAFETY: a kernel of the table and its shared memory size.
         s = unsafe {
-            if cudaFuncSetAttribute(
-                legion_hopper_attn_kernels[i],
-                FUNC_ATTR_MAX_DYNAMIC_SHARED,
-                smem_bytes(d) as c_int,
-            ) == 0
-            {
+            if crate::hw::cuda_probe::check(
+                "Hopper attention shared memory",
+                &[1, 98, 209, 801],
+                || {
+                    cudaFuncSetAttribute(
+                        legion_hopper_attn_kernels[i],
+                        FUNC_ATTR_MAX_DYNAMIC_SHARED,
+                        smem_bytes(d) as c_int,
+                    )
+                },
+            )? {
                 1
             } else {
-                cudaGetLastError();
                 -1
             }
         };
@@ -276,7 +281,7 @@ pub(super) unsafe fn run(
             shape.k_cell as u64,
             box_inner,
             KV_BLOCK as u32,
-        ),
+        )?,
         map_2d(
             TENSOR_MAP_F16,
             p.v.cast(),
@@ -285,7 +290,7 @@ pub(super) unsafe fn run(
             shape.v_cell as u64,
             box_inner,
             KV_BLOCK as u32,
-        ),
+        )?,
     ) else {
         return Ok(false);
     };

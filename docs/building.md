@@ -112,13 +112,38 @@ CMAKE_CUDA_ARCHITECTURES="120;121" cargo build --release --features cuda
   (`--tu-mmq-ggml` keeps ggml's MMQ). `--tu-attn-ffma` runs prompt attention on FP32 FMAs
   instead of the WMMA kernel (3.3x faster attention there, an 8K-token Qwen3.5-4B prompt
   15.3 -> 10.7 s; not the default's bits, so opt-in).
-- Quantized KV caches need compute capability 8.0+, as on the V100.
+- Quantized KV caches (q8_0, q4_0) take the gather path, as on the V100: the paged prompt kernels
+  read them on compute capability 8.0+ only. `--paged-quant-decode` reads them in place for decode
+  steps (a GTX 1660 Ti, Qwen3.5-4B, q8_0: 40.4 -> 62.1 tok/s at an 8K context; not the default's
+  bits, so opt-in).
 
 ```sh
 CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda
 # a binary for an AVX-only host CPU (Ivy Bridge; on Sandy Bridge, which has no F16C, add GGML_F16C=OFF):
 GGML_NATIVE=OFF GGML_AVX2=OFF GGML_FMA=OFF GGML_BMI2=OFF CMAKE_CUDA_ARCHITECTURES=75 \
   cargo build --release --features cuda
+```
+
+## Hopper (H100, H200, GH200: sm_90a), not run on hardware yet
+
+- `CMAKE_CUDA_ARCHITECTURES=90a`. The wgmma kernels behind `--hopper-gemm` and `--hopper-attn`
+  are `sm_90a` code: a plain `90` build (what `native` gives on a Hopper) has trap stubs there,
+  so both flags fall back to the default kernels, with a warning. The build warns
+  when the list can reach a Hopper without `90a` (`90`, `native`, `all`); a portable list can
+  add `90a-real`.
+- The cluster top-k and argmax (on by default on compute capability 9.0+) launch only when the
+  GPU admits an eight-CTA cluster of their kernel (an occupancy query, cached per device), else
+  they take their one-CTA and split forms, with the same bits.
+- `--numa <node>` on a machine with one CPU node and a separate memory node (a GH200's HBM
+  exposed to Linux) binds memory to that CPU node; `auto` leaves such machines alone.
+- First checks on a Hopper: the ignored GPU tests of `wgmma_gemm`, `core::paged::hopper` and
+  `cluster_select` (the long-row top-k under `compute-sanitizer --tool memcheck`), and
+  `dense_mv`'s `cuda_matches_ggml_bits`: the default 16- and 48-row chains replay an order
+  matched on the GPUs above, so the bits on a Hopper's cuBLAS are not known yet. The GPU
+  tests skip on GPUs they do not cover: check their output for `skipped`.
+
+```sh
+CMAKE_CUDA_ARCHITECTURES=90a cargo build --release --features cuda
 ```
 
 ## Status

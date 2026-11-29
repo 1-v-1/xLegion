@@ -3,6 +3,7 @@
 #[derive(clap::Args)]
 pub(super) struct DraftSettings {
     /// DFlash/DSpark draft temperature, at least 0 (0: greedy point-mass drafts).
+    /// Must be 0 with --deterministic: stochastic draft randomness is shared across requests.
     #[arg(
         long,
         env = "LEGION_SPEC_DRAFT_TEMPERATURE",
@@ -25,7 +26,10 @@ pub(super) struct DraftSettings {
     /// `q8_0`: Q8_0 copies of a Hugging Face checkpoint's 16- and 32-bit matrices, made at load
     /// (z-lab's Qwen3.8-27B-DFlash2: 3.3 -> 1.75 GB a draft pass reads). `q4`: 4-bit copies of
     /// the same matrices (Q4_K; Q4_0 for rows not a multiple of 256 wide). Drafts only: every
-    /// token is verified by the target, so the output does not change; only acceptance can.
+    /// token is verified by the target. Greedy output is unchanged only if target logits and
+    /// token selection at every committed position stay identical; acceptance can change
+    /// target step shapes and their numerics. Exact stochastic acceptance preserves the target
+    /// distribution, not the plain decoder's seeded sample path.
     /// A GGUF drafter is read as stored. An FP8 Hugging Face drafter's block-scaled matrices
     /// are read as Q8_0 with every value.
     #[arg(long, value_enum, default_value_t = legion::spec::DraftWeights::Model)]
@@ -40,9 +44,11 @@ pub(super) struct DraftSettings {
     /// less a step on a GB10 but lower acceptance on some chats).
     /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) when the
     /// target's head is 16- or 32-bit (Qwen3.8-Flash-Next-NVFP4's BF16 head), else `model`
-    /// (always `model` for DFlash). Drafts only: every token is verified by the target, so the
-    /// output does not change; only acceptance can. Ignored for a DFlash drafter with its own
-    /// head.
+    /// (always `model` for DFlash). Drafts only: every token is verified by the target. Unchanged
+    /// greedy output requires identical target logits and token selection at every committed position;
+    /// changed acceptance can change target step shapes. Exact stochastic acceptance preserves
+    /// the target distribution, not the plain decoder's seeded sample path. Ignored for a
+    /// DFlash drafter with its own head.
     #[arg(long, value_enum, default_value_t = legion::spec::DraftLmHead::Auto)]
     pub spec_draft_lm_head: legion::spec::DraftLmHead,
     /// DFlash 2 (opt-in): the draft pass over several sequences attends all of them in one

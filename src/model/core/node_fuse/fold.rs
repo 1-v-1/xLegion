@@ -54,9 +54,15 @@
 //! because the graph as built must stay as it is: its layout decides which tails round as
 //! ggml-cuda's fused sum (a graph built with one cast fewer moved two of them).
 //!
-//! Early casts (#1183, after the folds; `--dense-fp8-prompt`): a BF16 FFN mixer's values are
-//! cast to BF16 for the routed experts' NVFP4 GEMM and read as F32 by the router and the shared
-//! expert's gate. The node fusion lets the mixer write that cast itself
+//! A tail no such norm reads whose sum ggml-cuda does not fuse (#1183; the last layer's on one
+//! GPU, read by the output's hyper-connection mix) becomes one [`MOE_SUM_GATE`] in its plain
+//! form at the gate's add ([`Graph::plain_tail`]): the `mul` and the adds go (with BF16 expert
+//! rows, `--nvfp4-expert-rows-bf16`, their cast to F32 too), each value rounded as ggml's nodes
+//! round it, and the tail is no longer left to the layout of the graph planned again.
+//!
+//! Early casts (#1183, after the folds; on by default, `LEGION_DEBUG_EARLY_CAST=0` off): a BF16
+//! FFN mixer's values are cast to BF16 for the routed experts' NVFP4 GEMM and read as F32 by the
+//! router and the shared expert's gate. The node fusion lets the mixer write that cast itself
 //! ([`Graph::mix_cast`]) only where the allocator put the cast clear of what the mixer reads
 //! and of the nodes in between, which in a prompt step held for about half of the layers (the
 //! cast often lands in the mixer's freed inputs). Here the mixer gets the cast as a source
@@ -74,7 +80,7 @@
 //! ([`Graph::conv_codes`]), so they stay alive until it runs.
 
 use std::collections::hash_map::Entry;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     AddrMap, FMA_SKIP, Gate, Graph, MOE_SUM_GATE, Node, ON, Sum, f32_contiguous, is_view_op, root,
@@ -109,6 +115,9 @@ const CONV_CODES: usize = 4;
 /// Relayouts undone (logged the first time).
 static UNDONE: AtomicUsize = AtomicUsize::new(0);
 
+/// Tails left as built so far (the first few logged with why).
+static LEFT_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
 /// Grouped NVFP4 nodes left without their skipped pairs' zeros so far (#1176; logged with the
 /// first relayouts).
 static UNREAD: AtomicUsize = AtomicUsize::new(0);
@@ -117,19 +126,29 @@ static UNREAD: AtomicUsize = AtomicUsize::new(0);
 /// relayouts).
 static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether folded graphs get early casts (see the module doc): set with `--dense-fp8-prompt`
-/// ([`set_early_cast`]).
-static EARLY_CAST: AtomicBool = AtomicBool::new(false);
-
 /// Early casts undone because a new layout put a cast over what its mixer reads (logged the
 /// first time).
 static EARLY_UNDONE: AtomicUsize = AtomicUsize::new(0);
 
-/// Sets whether graphs the fold takes from now on have their BF16 FFN mixers write their
-/// routed experts' BF16 cast, planned as a source of the mixer (see the module doc); on with
-/// `--dense-fp8-prompt` ([`crate::model::core::Model::set_dense_fp8_prompt`]).
-pub(crate) fn set_early_cast(on: bool) {
-    EARLY_CAST.store(on, Ordering::Relaxed);
+/// Whether graphs the fold takes have their BF16 FFN mixers write their routed experts' BF16
+/// cast, planned as a source of the mixer (see the module doc): on by default since #1183 (it
+/// was `--dense-fp8-prompt`'s); `LEGION_DEBUG_EARLY_CAST=0` turns it off, for A/B runs. Unit
+/// tests take it only from [`EARLY_CAST_RELAYOUT`], so their graphs fold as before.
+fn early_cast() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEGION_DEBUG_EARLY_CAST").is_none_or(|v| v != "0"))
+}
+
+/// `LEGION_DEBUG_PLAIN_TAIL=0`: a tail no norm reads whose sum ggml-cuda does not fuse stays
+/// ggml's nodes (with BF16 expert rows their cast to F32, the `mul`, the adds) with the node
+/// fusion's op for the adds and the gate, the way before #1183's [`Graph::plain_tail`], for
+/// A/B runs (the same bits either way).
+fn plain_tail_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEGION_DEBUG_PLAIN_TAIL").is_none_or(|v| v != "0"))
 }
 
 /// [`Relayout::wants`].
@@ -242,11 +261,24 @@ pub(crate) unsafe fn fold_graph(graph: *mut ffi::ggml_cgraph, cuda: bool) -> (Un
                 continue;
             };
             let fused = cuda && g.ggml_fuses_sum(&s);
-            if g.fold_tail(&s, fused, cuda, &mut undo.saved) {
-                folded += 1;
-                fma += usize::from(fused);
-            } else {
-                undo.left.push((i, fused));
+            match g.fold_tail(&s, fused, cuda, &mut undo.saved) {
+                Ok(()) => {
+                    folded += 1;
+                    fma += usize::from(fused);
+                }
+                Err(why) => {
+                    if LEFT_LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                        let name = std::ffi::CStr::from_ptr((*g.nodes[i]).name.as_ptr());
+                        tracing::info!(
+                            mul = %name.to_string_lossy(),
+                            nodes = n,
+                            fused,
+                            why,
+                            "hc moe fold: a MoE tail left as built (the first few)"
+                        );
+                    }
+                    undo.left.push((i, fused));
+                }
             }
         }
         if folded > 0 && lazy_streams() {
@@ -256,7 +288,7 @@ pub(crate) unsafe fn fold_graph(graph: *mut ffi::ggml_cgraph, cuda: bool) -> (Un
         // only where the graph is planned again (some tail folded).
         if folded > 0 {
             undo.one_cast = g.one_cast(&mut undo.saved);
-            if EARLY_CAST.load(Ordering::Relaxed) {
+            if early_cast() {
                 undo.early = g.early_casts(&mut undo.saved);
             }
             if cuda {
@@ -386,17 +418,23 @@ impl Relaid for Undo {
             let n = ffi::ggml_graph_n_nodes(graph) as usize;
             let nodes = std::slice::from_raw_parts(ffi::ggml_graph_nodes(graph), n).to_vec();
             let g = Graph::new(graph, nodes);
-            let held = self.left.iter().all(|&(at, fused)| {
-                g.match_sum(at)
+            let flipped = self.left.iter().find(|&&(at, fused)| {
+                !g.match_sum(at)
                     .is_some_and(|s| g.ggml_fuses_sum(&s) == fused)
             });
-            if !held && UNDONE.fetch_add(1, Ordering::Relaxed) == 0 {
+            if let Some(&(at, fused)) = flipped
+                && UNDONE.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                let name = std::ffi::CStr::from_ptr((*g.nodes[at]).name.as_ptr());
                 tracing::info!(
+                    mul = %name.to_string_lossy(),
+                    nodes = n,
+                    fused_as_built = fused,
                     "hc moe fold: a tail left unfolded would round differently in the folded \
                      graph's layout; that graph is left as built (logged once)"
                 );
             }
-            held
+            flipped.is_none()
         }
     }
 
@@ -417,7 +455,7 @@ impl Graph {
     /// Folds the tail of the sum `s` (ggml-cuda fusing it in the graph as built: `fused`) into
     /// the norm reading it, where its gate's add is read only by that norm (directly or through
     /// a view of all of it) and only the tail reads its other nodes. Saves the nodes it changes
-    /// first. Whether it did.
+    /// first. Why it did not, where it did not.
     ///
     /// # Safety
     /// `s` is a match of this graph, whose nodes are valid tensors.
@@ -427,11 +465,11 @@ impl Graph {
         fused: bool,
         cuda: bool,
         saved: &mut Vec<(Node, ffi::ggml_tensor)>,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         // SAFETY: the caller's; nodes and their sources are valid tensors.
         unsafe {
             let Some(gt) = self.match_gate(s.last) else {
-                return false;
+                return Err("no shared expert's gate after the sum");
             };
             let m = self.nodes[s.at];
             let adds: Vec<usize> = (s.at + 1..=s.last)
@@ -442,7 +480,7 @@ impl Graph {
                 .all(|&i| self.only_read_by(self.nodes[i], &adds))
                 || !self.only_read_by(m, &adds)
             {
-                return false;
+                return Err("the sum's nodes have readers outside it");
             }
             let a = self.nodes[gt.add];
             let reader = match *self.users(a) {
@@ -465,7 +503,7 @@ impl Graph {
             let [e, n, _, _] = (*a).ne;
             let x = s.experts;
             if !f32_contiguous(x) || (*x).ne != [e, s.k as i64, n, 1] || s.k > i32::MAX as usize {
-                return false;
+                return Err("the experts' rows are not contiguous F32 [e, k, n]");
             }
             let into_norm = reader.filter(|&(ni, view)| {
                 let norm = self.nodes[ni];
@@ -476,17 +514,27 @@ impl Graph {
             });
             let Some((ni, view)) = into_norm else {
                 // No norm to fold into (under tensor parallelism the rank exchange reads the
-                // tail, #1176): a sum ggml-cuda fuses and its gate as one op at the gate's add.
-                return fused && self.fuse_tail(s, &gt, saved);
+                // tail, #1176): a sum ggml-cuda fuses and its gate as one op at the gate's add;
+                // one it does not in the op's plain form (#1183).
+                if fused {
+                    self.fuse_tail(s, &gt, saved);
+                    return Ok(());
+                }
+                if !cuda {
+                    return Err("no norm reads it (off CUDA)");
+                }
+                return self.plain_tail(s, &gt, saved);
             };
             let norm = self.nodes[ni];
+            let pins = self.pins(s);
             let mut dead: Vec<usize> = (s.at..=s.last).collect();
             dead.extend(&gt.chain);
             dead.push(gt.add);
             dead.extend(view);
+            dead.extend(&pins);
             // BF16 rows read back as F32 (`--nvfp4-expert-rows-bf16`, #1183): the norm reads
             // the BF16 rows (the cast is exact) and the cast goes too.
-            let (x, cast) = match self.bf16_rows(x, s.at) {
+            let (x, cast) = match self.bf16_rows(x, s.at, &pins) {
                 Some((rows, i)) => (rows, Some(i)),
                 None => (x, None),
             };
@@ -499,29 +547,112 @@ impl Graph {
             let sum = if fused { FoldSum::Fma } else { FoldSum::Plain };
             fold_moe(norm, x, s.weights, s.k, sum, gt.sh, gt.g);
             self.retire(&dead, root(x));
-            true
+            Ok(())
         }
     }
 
     /// Where `x` is a cast to F32 of contiguous BF16 rows of its shape (a node), read only by the
-    /// node `at`: those rows and the cast's index.
+    /// node `at` and the sum's `pins` ([`Self::pins`], retired with the tail): those rows and
+    /// the cast's index.
     ///
     /// # Safety
     /// `x` is a valid tensor of the graph.
-    unsafe fn bf16_rows(&self, x: Node, at: usize) -> Option<(Node, usize)> {
+    unsafe fn bf16_rows(&self, x: Node, at: usize, pins: &[usize]) -> Option<(Node, usize)> {
         // SAFETY: the caller's; sources are valid tensors.
         unsafe {
             let src = (*x).src[0];
             let i = *self.index.get(&(x as usize))?;
+            // ggml's cast lists itself as its second source.
+            let mut allowed = vec![at, i];
+            allowed.extend(pins);
             ((*x).op == ffi::ggml_op_GGML_OP_CPY
                 && !self.none[i]
                 && !src.is_null()
                 && (*src).type_ == ffi::ggml_type_GGML_TYPE_BF16
                 && ffi::ggml_is_contiguous(src)
                 && (*src).ne == (*x).ne
-                // ggml's cast lists itself as its second source.
-                && self.only_read_by(x, &[at, i]))
+                && self.only_read_by(x, &allowed))
             .then_some((src, i))
+        }
+    }
+
+    /// The dependency nodes that keep the sum `s`'s inputs allocated until its last add (stable
+    /// fusions, `crate::model::core::stable_fusions`, on by default): nodes after the sum,
+    /// `GGML_OP_NONE` views that read nothing but its experts' rows and weights. They only make
+    /// the graph as built fuse the sum whatever the layout; once the tail is made by one op,
+    /// they go with its nodes, so they keep neither the rows nor their BF16 cast alive (with
+    /// them the cast stayed and every prompt step's compute buffer grew by a layer's F32 rows).
+    ///
+    /// # Safety
+    /// `s` is a match of this graph, whose nodes are valid tensors.
+    unsafe fn pins(&self, s: &Sum) -> Vec<usize> {
+        // SAFETY: the caller's; nodes and their sources are valid tensors.
+        unsafe {
+            let mut pins: Vec<usize> = Vec::new();
+            for &u in self.users(s.experts).iter().chain(self.users(s.weights)) {
+                let t = self.nodes[u];
+                let pin = u > s.last
+                    && !self.none[u]
+                    && (*t).op == ffi::ggml_op_GGML_OP_NONE
+                    && !(*t).view_src.is_null()
+                    && (*t)
+                        .src
+                        .iter()
+                        .all(|&x| x.is_null() || x == s.experts || x == s.weights);
+                if pin && !pins.contains(&u) {
+                    pins.push(u);
+                }
+            }
+            pins
+        }
+    }
+
+    /// The tail of the sum `s`, which ggml-cuda does not fuse, with its gate `gt` as one
+    /// [`MOE_SUM_GATE`] in its plain form at the gate's add (#1183): each product rounded, the
+    /// adds in expert order, then the gate, as ggml's nodes round them, so the `mul` and the
+    /// adds go. Over BF16 rows read back as F32 (`--nvfp4-expert-rows-bf16`) it reads the BF16
+    /// rows (the cast is exact) and the cast goes too. Taken, the tail no longer depends on
+    /// where the graph planned again puts its nodes (a tail left as built that would round
+    /// otherwise there undoes the whole graph's fold). Not under `--tp-moe-ep` (its rows are
+    /// marked from the F32 rows' node), nor with `LEGION_DEBUG_PLAIN_TAIL=0`: there the tail is
+    /// left to the node fusion as before. Saves the nodes it changes first. Why it did not,
+    /// where it did not.
+    ///
+    /// # Safety
+    /// As [`Self::fuse_tail`]; `s`'s experts are `[e, k, n]` contiguous F32.
+    unsafe fn plain_tail(
+        &mut self,
+        s: &Sum,
+        gt: &Gate,
+        saved: &mut Vec<(Node, ffi::ggml_tensor)>,
+    ) -> Result<(), &'static str> {
+        if !plain_tail_on() {
+            return Err("no norm reads it, and LEGION_DEBUG_PLAIN_TAIL=0");
+        }
+        if crate::model::core::tp_ep::active() {
+            return Err("no norm reads it, and --tp-moe-ep");
+        }
+        // SAFETY: the caller's; nodes and their sources are valid tensors.
+        unsafe {
+            let pins = self.pins(s);
+            let (rows, cast) = match self.bf16_rows(s.experts, s.at, &pins) {
+                Some((rows, i)) => (rows, Some(i)),
+                None => (s.experts, None),
+            };
+            let a = self.nodes[gt.add];
+            let mut dead: Vec<usize> = (s.at..=s.last).collect();
+            dead.extend(&gt.chain);
+            dead.extend(&pins);
+            dead.extend(cast);
+            saved.push((a, std::ptr::read(a)));
+            saved.extend(
+                dead.iter()
+                    .map(|&i| (self.nodes[i], std::ptr::read(self.nodes[i]))),
+            );
+            let srcs = [rows, s.weights, gt.sh, gt.g];
+            make_external(a, &MOE_SUM_GATE, &srcs, &[1, 1, s.k as i32, 0]);
+            self.retire(&dead, root(rows));
+            Ok(())
         }
     }
 
@@ -542,15 +673,20 @@ impl Graph {
         // SAFETY: the caller's; nodes and their sources are valid tensors.
         unsafe {
             let a = self.nodes[gt.add];
+            let pins = self.pins(s);
             let mut dead: Vec<usize> = (s.at..=s.last).collect();
             dead.extend(&gt.chain);
+            dead.extend(&pins);
             // Rows of zero weights skipped only under --tp-moe-ep, where they hold +0.0.
             let ep = crate::model::core::tp_ep::active() && crate::model::core::tp_ep::skip();
             let fma = if ep { FMA_SKIP } else { 1 };
             // BF16 rows read back as F32 (`--nvfp4-expert-rows-bf16`, #1183): the op reads the
             // BF16 rows (the cast is exact) and the cast goes too, as in `fold_tail` (not under
             // --tp-moe-ep, whose unread rows are marked from the F32 rows' node below).
-            let (x, cast) = match (!ep).then(|| self.bf16_rows(s.experts, s.at)).flatten() {
+            let (x, cast) = match (!ep)
+                .then(|| self.bf16_rows(s.experts, s.at, &pins))
+                .flatten()
+            {
                 Some((rows, i)) => (rows, Some(i)),
                 None => (s.experts, None),
             };
@@ -566,7 +702,9 @@ impl Graph {
                 // their zeros (the experts' rows read by the tail's `mul` alone, so by the new
                 // op alone).
                 let down = root(s.experts);
-                if self.only_read_by(down, &[s.at]) {
+                let mut readers = vec![s.at];
+                readers.extend(&pins);
+                if self.only_read_by(down, &readers) {
                     let at = |t: Node| self.index.get(&(t as usize)).copied();
                     let di = at(down);
                     let marks = nvfp4_mm::unread_nodes(down, |g| {

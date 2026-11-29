@@ -273,6 +273,9 @@ pub fn chain_count(ws: &[Tensor<'_>], x: Tensor<'_>) -> Option<usize> {
 /// but not of 32, so that ggml's `mul_mat_f` does not take it, with an F32 `x` of
 /// [`CHAIN_MIN_TOKENS`] to [`MAX_TOKENS`] tokens; layout as in [`fits`]. Only beside weights
 /// that [`fits`] takes ([`chain_count`]).
+/// The cuBLAS order was established on the original devices; Hopper still needs a bitwise
+/// comparison of the 16/48-row weights on the chosen toolkit and driver. Shape eligibility
+/// alone is not evidence of that numerical contract. No default is changed by this caveat.
 pub fn fits_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     let [k, m, w2, w3] = w.ne();
     let [xk, n, x2, x3] = x.ne();

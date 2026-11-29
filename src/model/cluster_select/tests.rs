@@ -195,7 +195,7 @@ fn ops_off_without_cuda() {
     set_cuda(false);
     let ctx = Context::new(8, 0);
     let x = ctx.new_tensor(types::F32, &[4096, 2]);
-    assert!(!active());
+    assert!(!active(8192, 1));
     assert!(!takes_top_k(x, 512));
     assert_eq!(argmax(&ctx, x).ty(), types::I32);
 }
@@ -302,7 +302,7 @@ fn gpu() -> Option<Backend> {
         .expect("no GPU device")
         .init()
         .unwrap();
-    if !device_supported() {
+    if !device_supported().expect("cluster admission query failed") {
         eprintln!("cluster_select: not supported on this GPU, skipped");
         return None;
     }
@@ -357,7 +357,7 @@ fn cuda_matches_one_cta_kernels() {
     let Some(mut gpu) = gpu() else {
         return;
     };
-    if let Some((size, active)) = cluster_limits() {
+    if let Some((size, active)) = cluster_limits().expect("cluster occupancy query failed") {
         eprintln!(
             "cluster limits: max cluster size {size}, active clusters of {CLUSTER}: {active}"
         );
@@ -391,7 +391,13 @@ fn cuda_matches_one_cta_kernels() {
         ctx.alloc_graph(&g, ComputeAllocator::new(gpu.buffer_type()))
             .unwrap();
         s.set_f32(&scores);
+        assert!(cuda::admitted(topk_index(n), rows as u32).unwrap());
+        let before = cuda::launches();
         gpu.compute(&g).unwrap();
+        assert!(
+            cuda::launches() > before,
+            "the cluster top-k kernel did not run"
+        );
         assert_eq!(
             cl.to_i32(),
             own.to_i32(),
@@ -432,7 +438,13 @@ fn cuda_matches_one_cta_kernels() {
             ctx.alloc_graph(&g, ComputeAllocator::new(gpu.buffer_type()))
                 .unwrap();
             l.set_f32(&logits);
+            assert!(cuda::admitted(6, rows as u32).unwrap());
+            let before = cuda::launches();
             gpu.compute(&g).unwrap();
+            assert!(
+                cuda::launches() > before,
+                "the cluster argmax kernel did not run"
+            );
             let want: Vec<i32> = logits.chunks(vocab).map(ggml_cuda_argmax).collect();
             assert_eq!(
                 ggml.to_i32(),
@@ -529,7 +541,7 @@ fn cuda_times() {
     let Some(mut gpu) = gpu() else {
         return;
     };
-    if let Some((size, active)) = cluster_limits() {
+    if let Some((size, active)) = cluster_limits().expect("cluster occupancy query failed") {
         eprintln!(
             "cluster limits: max cluster size {size}, active clusters of {CLUSTER}: {active}"
         );
@@ -575,4 +587,143 @@ fn cuda_times() {
         );
         eprintln!("argmax 248320 rows {rows}: ggml {a:.2} us, cluster {b:.2} us (wall per op)");
     }
+}
+
+#[test]
+fn admission_rejects_old_ptx_and_clusters_without_capacity() {
+    assert!(cluster_fits(90, 90, 8, 1));
+    assert!(cluster_fits(120, 90, 16, 2));
+    for (binary, ptx, size, active) in [
+        (90, 80, 8, 1),
+        (80, 90, 8, 1),
+        (90, 90, 4, 1),
+        (90, 90, 8, 0),
+    ] {
+        assert!(!cluster_fits(binary, ptx, size, active));
+    }
+    assert_eq!(topk_index(262_144), 4);
+    for n in [262_145, 262_151, 300_000] {
+        assert_eq!(topk_index(n), 5);
+    }
+}
+
+/// Exact-sized input allocations, with no padding after the final score. Run under memcheck
+/// on a cluster-capable GPU; graph allocators can otherwise hide the reread overrun.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU with clusters; run it under compute-sanitizer memcheck"]
+fn cuda_topk_reread_allocation_boundary() {
+    let Some(_gpu) = gpu() else {
+        return;
+    };
+    for n in [262_144, 262_145, 262_151, 300_000] {
+        for rows in [1, 3] {
+            for gap in [0, 7] {
+                raw_topk(n, rows, gap, true);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn raw_topk(n: usize, rows: usize, gap: usize, cluster: bool) {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> i32;
+        fn cudaFree(p: *mut c_void) -> i32;
+        fn cudaMemcpy(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32) -> i32;
+        fn cudaDeviceSynchronize() -> i32;
+    }
+    struct Buffer(*mut c_void);
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            // SAFETY: this helper owns the allocation.
+            unsafe {
+                cudaFree(self.0);
+            }
+        }
+    }
+    let k = 512;
+    let stride = n + gap;
+    let len = (rows - 1) * stride + n;
+    let scores = topk_scores(len, 1, 20, 83);
+    let mut want = vec![0; rows * k];
+    for r in 0..rows {
+        top_k_row(
+            &scores[r * stride..r * stride + n],
+            &mut want[r * k..(r + 1) * k],
+        );
+    }
+    // SAFETY: fresh exact-sized device allocations; tensor headers below describe them and
+    // stay alive through the launch. The null stream is synchronized before reading outputs.
+    unsafe {
+        let mut input = Buffer(std::ptr::null_mut());
+        let mut output = Buffer(std::ptr::null_mut());
+        assert_eq!(cudaMalloc(&mut input.0, len * 4), 0);
+        assert_eq!(cudaMalloc(&mut output.0, rows * k * 4), 0);
+        assert_eq!(cudaMemcpy(input.0, scores.as_ptr().cast(), len * 4, 1), 0);
+        let mut score: ffi::ggml_tensor = std::mem::zeroed();
+        score.data = input.0;
+        score.ne = [n as i64, rows as i64, 1, 1];
+        score.nb = [4, stride * 4, len * 4, len * 4];
+        let mut dst: ffi::ggml_tensor = std::mem::zeroed();
+        dst.data = output.0;
+        dst.ne = [k as i64, rows as i64, 1, 1];
+        dst.nb = [4, k * 4, rows * k * 4, rows * k * 4];
+        dst.src[0] = &mut score;
+        if cluster {
+            assert!(cuda::admitted(topk_index(n), rows as u32).unwrap());
+        }
+        let before = cuda::launches();
+        cuda::topk(&dst, std::ptr::null_mut()).unwrap();
+        assert_eq!(cuda::launches() - before, u64::from(cluster));
+        assert_eq!(cudaDeviceSynchronize(), 0, "top-k failed");
+        let mut got = vec![0i32; rows * k];
+        assert_eq!(
+            cudaMemcpy(got.as_mut_ptr().cast(), output.0, rows * k * 4, 2),
+            0
+        );
+        assert_eq!(got, want, "n={n}, rows={rows}, gap={gap}");
+    }
+}
+
+/// Exercise both fallbacks even on a full GPU where the occupancy queries normally succeed.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA; forces cluster admission refusal"]
+fn cuda_refused_clusters_use_bitwise_fallbacks() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    struct Refused;
+    impl Drop for Refused {
+        fn drop(&mut self) {
+            cuda::refuse_here(false);
+        }
+    }
+    cuda::refuse_here(true);
+    let _refused = Refused;
+    raw_topk(262_145, 3, 7, false);
+    let (n, rows) = (5003, 3);
+    let values = tie_rows(n, rows, 91);
+    let ctx = Context::new(8, 8);
+    let x = ctx
+        .new_tensor(types::F32, &[n as i64, rows as i64])
+        .as_input();
+    let out = ctx
+        .external(&ARGMAX, types::I32, [rows as i64, 1, 1, 1], &[x])
+        .as_output();
+    let mut graph = ctx.new_graph(8);
+    graph.expand(out);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+        .unwrap();
+    x.set_f32(&values);
+    let before = cuda::launches();
+    gpu.compute(&graph).unwrap();
+    assert_eq!(cuda::launches(), before);
+    let want: Vec<i32> = values.chunks(n).map(ggml_cuda_argmax).collect();
+    assert_eq!(out.to_i32(), want);
 }

@@ -1,7 +1,8 @@
 //! Inkling-2's own ops ([`crate::ggml::ExternalOp`]): the steps of the `inkling2_loop` graph
 //! that GLM-5.3-Flash's ops ([`crate::model::glm5next::ops`]: linear, RMS norm, the router,
-//! the weighted expert sum, ...) and DeepSeek-V4.1's cache writes do not cover. ggml only holds
-//! the tensors, views and reshapes; nothing here is a ggml compute op.
+//! the weighted expert sum, ...) and DeepSeek-V4.1's cache writes do not cover, and an RMS norm
+//! with `glm_rms_norm`'s bits ([`rms`]). ggml only holds the tensors, views and reshapes;
+//! nothing here is a ggml compute op.
 //!
 //! The CPU implementations are plain references (F32 math, sums in order, norms' sums in f64),
 //! for tests and the CPU backend; the CUDA kernels are `src/cuda/inkling2.cu` ([`cuda`]),
@@ -9,6 +10,8 @@
 //! `inkling2-loop.cpp` (MIT, ggml-org/llama.cpp PRs #32694 and #32704).
 
 use crate::ggml::{Context, ExternalOp, Tensor, external_params, ffi, types};
+use crate::model::deepseek41::ops as ds41_ops;
+use crate::model::glm5next::ops::{self as glm_ops, cpu_rms_norm};
 
 #[cfg(feature = "cuda")]
 mod cuda;
@@ -27,8 +30,10 @@ macro_rules! external_op {
 }
 
 external_op!(MIX, "ink_mix", cpu_mix, mix);
+external_op!(RMS, "ink_rms", cpu_rms_norm, rms);
 external_op!(CTRL_IN, "ink_ctrl_in", cpu_ctrl_in, ctrl_in);
 external_op!(CTRL_OUT, "ink_ctrl_out", cpu_ctrl_out, ctrl_out);
+external_op!(CTRL_GATE, "ink_ctrl_gate", cpu_ctrl_gate, ctrl_gate);
 external_op!(CONV, "ink_conv", cpu_conv, conv);
 external_op!(CLIP, "ink_clip", cpu_clip, clip);
 external_op!(ATTN, "ink_attn", cpu_attn, attn);
@@ -36,6 +41,8 @@ external_op!(SIGMUL, "ink_sigmul", cpu_sigmul, sigmul);
 external_op!(SITU, "ink_situ", cpu_situ, situ);
 external_op!(MM_ID, "ink_mm_id", cpu_mm_id, mm_id);
 external_op!(SOFTCAP, "ink_softcap", cpu_softcap, softcap);
+external_op!(KV, "ink_kv", cpu_kv, kv);
+external_op!(CLIP2, "ink_clip2", cpu_clip2, clip2);
 
 /// The most states [`mix`] takes (the depth blocks and the current residual): with its query,
 /// the 9 sources ggml takes.
@@ -75,6 +82,44 @@ pub fn mix<'a>(ctx: &'a Context, states: &[Tensor<'a>], query: Tensor<'a>, eps: 
     )
 }
 
+/// Whether `t` is a leaf with data of its own (no view): in Inkling-2's graphs, an RMS norm's
+/// weight, never a cache or a state, so [`rms`]'s kernel reads it before waiting for the kernel
+/// ahead (#1221 r6). A computed or viewed weight waits.
+fn weight(t: Tensor<'_>) -> bool {
+    // SAFETY: a tensor of a live context.
+    unsafe {
+        let r = &*t.raw();
+        r.op == ffi::ggml_op_GGML_OP_NONE && r.view_src.is_null()
+    }
+}
+
+/// The widest rows [`rms`] takes as its own op; wider ones are `glm_rms_norm`.
+pub const RMS_MAX: i64 = 4096;
+
+/// RMS norm over dim 0 of `x` (F32, contiguous), times the weight `w` (F32 `[ne0]`) if given:
+/// `glm_rms_norm`'s ([`glm_ops::rms_norm`]) math and, on CUDA, its sums in its order (the same
+/// bits), with a thread's elements loaded at once and a weight read before the kernel ahead
+/// completes (#1221 r6). Rows wider than [`RMS_MAX`], and rows or a weight of another type or
+/// width, are `glm_rms_norm` nodes.
+pub fn rms<'a>(ctx: &'a Context, x: Tensor<'a>, w: Option<Tensor<'a>>, eps: f32) -> Tensor<'a> {
+    let row = x.ne()[0];
+    let odd_w = w.is_some_and(|w| w.ty() != types::F32 || w.ne() != [row, 1, 1, 1]);
+    if row > RMS_MAX || row <= 0 || x.ty() != types::F32 || odd_w {
+        return glm_ops::rms_norm(ctx, x, w, eps);
+    }
+    let x = contiguous(x);
+    let early = w.is_some_and(weight);
+    let mut args = vec![x];
+    args.extend(w.map(contiguous));
+    ctx.external_with(
+        &RMS,
+        types::F32,
+        x.ne(),
+        &args,
+        &[eps.to_bits() as i32, i32::from(early)],
+    )
+}
+
 /// A loop controller's input: `[rms(cur) | rms(msg)]` (no weight, `eps`), F32 `[2e, n]` from
 /// F32 `[e, n]` each (contiguous).
 pub fn ctrl_in<'a>(ctx: &'a Context, cur: Tensor<'a>, msg: Tensor<'a>, eps: f32) -> Tensor<'a> {
@@ -106,6 +151,61 @@ pub fn ctrl_out<'a>(
     ctx.external(&CTRL_OUT, types::F32, cur.ne(), &args)
 }
 
+/// Most tokens [`ctrl_gate`] takes: small steps.
+pub const CTRL_TOKENS: i64 = 8;
+/// The widest rank (gain and forget rows) [`ctrl_gate`] takes.
+pub const CTRL_RANK_MAX: i64 = 512;
+
+/// Whether [`ctrl_gate`] takes the F32 weights `gain` and `forget` (`[rank, e]`, no scales) over
+/// `n` tokens: up to [`CTRL_TOKENS`], the rank a multiple of 32 up to [`CTRL_RANK_MAX`], rows
+/// contiguous and 16-byte strided. Prompt steps keep `glm_linear` and [`ctrl_out`]
+/// (`glm_linear`'s prompt kernels sum in another order).
+pub fn ctrl_gate_takes(gain: Tensor<'_>, forget: Tensor<'_>, n: i64) -> bool {
+    let [rank, e, _, _] = gain.ne();
+    let rows = |w: Tensor<'_>| {
+        w.ty() == types::F32 && w.ne() == [rank, e, 1, 1] && w.nb()[0] == 4 && w.nb()[1] % 16 == 0
+    };
+    (1..=CTRL_TOKENS).contains(&n)
+        && e > 0
+        && rank % 32 == 0
+        && (32..=CTRL_RANK_MAX).contains(&rank)
+        && rows(gain)
+        && rows(forget)
+}
+
+/// A controller's output from its down projection `d` (F32 `[rank, n]`): [`ctrl_out`] of
+/// `gain @ d` and `forget @ d` in one node, the bits of two `glm_linear`s (scale 1) then
+/// [`ctrl_out`] at the small steps [`ctrl_gate_takes`] takes (#1221 r5).
+pub fn ctrl_gate<'a>(
+    ctx: &'a Context,
+    cur: Tensor<'a>,
+    msg: Tensor<'a>,
+    d: Tensor<'a>,
+    gain: Tensor<'a>,
+    forget: Tensor<'a>,
+) -> Tensor<'a> {
+    let (cur, msg, d) = (contiguous(cur), contiguous(msg), contiguous(d));
+    let [e, n, n2, n3] = cur.ne();
+    // The callbacks walk `ne[1]` tokens of one plane.
+    assert_eq!([n2, n3], [1, 1], "ink_ctrl_gate: two-dimensional rows");
+    assert_eq!(msg.ne(), [e, n, 1, 1], "ink_ctrl_gate: shapes");
+    assert_eq!(d.ne()[1..], [n, 1, 1], "ink_ctrl_gate: tokens");
+    for w in [gain, forget] {
+        assert_eq!(w.ne()[..2], [d.ne()[0], e], "ink_ctrl_gate: weights");
+    }
+    ctx.external_with(
+        &CTRL_GATE,
+        types::F32,
+        cur.ne(),
+        &[cur, msg, d, gain, forget],
+        &[
+            1f32.to_bits() as i32,
+            1f32.to_bits() as i32,
+            0f32.to_bits() as i32,
+        ],
+    )
+}
+
 /// The causal short conv with its residual of a group of `n_seqs · n_tok` tokens (`x` F32
 /// `[c, ng]`, contiguous, sequence-major): per sequence `X` = its `K - 1` kept inputs (oldest
 /// first) then its tokens' rows, `out[c, t] = Σ_j w[j, c] · X[t + j]` (`w` F32 `[K, c]`); with
@@ -123,6 +223,23 @@ pub fn conv<'a>(
     n_tok: i64,
     off: i64,
     scale: f32,
+) -> Tensor<'a> {
+    conv_add(ctx, x, w, state, dynamic, n_tok, off, scale, None)
+}
+
+/// [`conv`], plus the residual `res` (F32 `[c, ng]`, contiguous) when given: `res + conv(..)`,
+/// the bits of `glm_add(res, conv(..))` in one node (#1221 r6).
+#[allow(clippy::too_many_arguments)]
+pub fn conv_add<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    w: Tensor<'a>,
+    state: Tensor<'a>,
+    dynamic: Option<Tensor<'a>>,
+    n_tok: i64,
+    off: i64,
+    scale: f32,
+    res: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let x = contiguous(x);
     let [c, ng, _, _] = x.ne();
@@ -150,6 +267,10 @@ pub fn conv<'a>(
         );
         args.push(d);
     }
+    if let Some(r) = res {
+        assert_eq!((r.ty(), r.ne()), (types::F32, x.ne()), "ink_conv: residual");
+        args.push(contiguous(r));
+    }
     ctx.external_with(
         &CONV,
         types::F32,
@@ -160,6 +281,7 @@ pub fn conv<'a>(
             off as i32,
             dynamic.is_some() as i32,
             scale.to_bits() as i32,
+            res.is_some() as i32,
         ],
     )
 }
@@ -177,6 +299,160 @@ impl LogScale {
         let v = ((p as f32 + 1.0) * (1.0 / self.floor)).max(1.0);
         v.ln() * self.alpha + 1.0
     }
+}
+
+/// [`clip`] of two tensors in one node (#1221 r6), each `(x, scale, thr)` with its scale and
+/// threshold and both with `tau` when given: the same bits, as views of one F32 output.
+pub fn clip2<'a>(
+    ctx: &'a Context,
+    parts: [(Tensor<'a>, Tensor<'a>, f32); 2],
+    tau: Option<(Tensor<'a>, LogScale)>,
+) -> [Tensor<'a>; 2] {
+    let mut args = Vec::new();
+    for (x, s, _) in parts {
+        let x = contiguous(x);
+        let [d, h, n, _] = x.ne();
+        assert!(d <= 128, "ink_clip2: rows of {d}");
+        assert_eq!(n, contiguous(parts[0].0).ne()[2], "ink_clip2: tokens");
+        assert_eq!(
+            (s.ty(), s.ne()[..2].to_vec()),
+            (types::F32, vec![d, h]),
+            "ink_clip2: F32 [d, h] scale"
+        );
+        args.extend([x, contiguous(s)]);
+    }
+    let (floor, alpha) = match tau {
+        Some((pos, ls)) => {
+            assert_eq!(
+                (pos.ty(), pos.ne()[0]),
+                (types::I32, args[0].ne()[2]),
+                "ink_clip2: positions"
+            );
+            args.push(contiguous(pos));
+            (ls.floor, ls.alpha)
+        }
+        None => (0.0, 0.0),
+    };
+    let len = |x: Tensor<'a>| x.ne()[..3].iter().product::<i64>();
+    let (a, b) = (len(args[0]), len(args[2]));
+    let out = ctx.external_with(
+        &CLIP2,
+        types::F32,
+        [a + b, 1, 1, 1],
+        &args,
+        &[
+            parts[0].2.to_bits() as i32,
+            parts[1].2.to_bits() as i32,
+            tau.is_some() as i32,
+            floor.to_bits() as i32,
+            alpha.to_bits() as i32,
+        ],
+    );
+    let view = |x: Tensor<'a>, off: i64| {
+        let [d, h, n, _] = x.ne();
+        ctx.view_3d(
+            out,
+            [d, h, n],
+            [d as usize * 4, (d * h) as usize * 4],
+            off as usize * 4,
+        )
+    };
+    [view(args[0], 0), view(args[2], a)]
+}
+
+/// A decode step's K and V (#1221 r6): [`conv`] of `kp` and `vp` (F32 `[kvw, n]`, one token a
+/// sequence) with the taps `kw`, `vw` (F32 `[K, kvw]`) and the dynamic ones `dynamic` (F32
+/// `[K * heads, n]` each), K's history at channels `base ..` of `state` and V's after it, then
+/// [`clip`] of K's rows of `d` (no scale or tau, `thr`) and [`rms`] of V's (no weight, `eps`),
+/// written as `ds41_ops::cache_write` (ratio 1) writes them into rows `cells` (I32 `[n]`) of
+/// `kc` and `vc` (F16). One node of those nodes' bits, F32 `[kvw, n, 2]` (K then V), and the
+/// node the caches' readers wait on. With dynamic taps the node would take 10 sources (ggml
+/// takes 9), so there the two cache writes stay nodes of their own, after it (`pos` I32 `[n]`).
+#[allow(clippy::too_many_arguments)]
+pub fn kv<'a>(
+    ctx: &'a Context,
+    kp: Tensor<'a>,
+    vp: Tensor<'a>,
+    kw: Tensor<'a>,
+    vw: Tensor<'a>,
+    state: Tensor<'a>,
+    caches: [Tensor<'a>; 2],
+    cells: Tensor<'a>,
+    pos: Tensor<'a>,
+    dynamic: Option<[Tensor<'a>; 2]>,
+    base: i64,
+    d: i64,
+    scale: f32,
+    thr: f32,
+    eps: f32,
+) -> (Tensor<'a>, Tensor<'a>) {
+    let (kp, vp) = (contiguous(kp), contiguous(vp));
+    let [kvw, n, _, _] = kp.ne();
+    assert_eq!(vp.ne(), kp.ne(), "ink_kv: K and V shapes");
+    assert!(
+        (1..=128).contains(&d) && kvw % d == 0,
+        "ink_kv: {kvw} channels in heads of {d}"
+    );
+    let k = kw.ne()[0];
+    assert!((2..=MAX_TAPS as i64).contains(&k), "ink_kv: {k} taps");
+    for w in [kw, vw] {
+        assert_eq!(
+            (w.ty(), w.ne()[0], w.ne()[1], w.nb()[1]),
+            (types::F32, k, kvw, k as usize * 4),
+            "ink_kv: F32 [K, kvw] taps, contiguous"
+        );
+    }
+    assert_eq!(state.ty(), types::F32);
+    assert_eq!(state.ne()[0], k - 1, "ink_kv: K - 1 kept inputs");
+    assert!(base + 2 * kvw <= state.ne()[1], "ink_kv: state width");
+    assert_eq!(state.ne()[2], n, "ink_kv: a state per sequence");
+    for c in caches {
+        assert_eq!(c.ty(), types::F16, "ink_kv: F16 caches");
+        assert!(kvw <= c.ne()[0], "ink_kv: cache row width");
+    }
+    assert_eq!(
+        (cells.ty(), cells.ne()[0]),
+        (types::I32, n),
+        "ink_kv: cells"
+    );
+    // kp, vp, kw, vw, state, then kc, vc, cells or the dynamic taps
+    let mut args = vec![kp, vp, kw, vw, state];
+    if dynamic.is_none() {
+        args.extend([caches[0], caches[1], contiguous(cells)]);
+    }
+    if let Some(dy) = dynamic {
+        for t in dy {
+            let t = contiguous(t);
+            let heads = t.ne()[0] / k;
+            assert!(
+                t.ne()[0] == k * heads && heads > 0 && kvw % heads == 0 && t.ne()[1] == n,
+                "ink_kv: dynamic taps {:?} for {kvw} channels",
+                t.ne()
+            );
+            args.push(t);
+        }
+    }
+    let out = ctx.external_with(
+        &KV,
+        types::F32,
+        [kvw, n, 2, 1],
+        &args,
+        &[
+            base as i32,
+            dynamic.is_some() as i32,
+            scale.to_bits() as i32,
+            thr.to_bits() as i32,
+            eps.to_bits() as i32,
+            d as i32,
+        ],
+    );
+    if dynamic.is_none() {
+        return (out, out);
+    }
+    let half = |j: usize| ctx.view_2d(out, [kvw, n], kvw as usize * 4, j * (kvw * n) as usize * 4);
+    let k_written = ds41_ops::cache_write(ctx, caches[0], half(0), cells, pos, 0, 1, &[]);
+    let v_written = ds41_ops::cache_write(ctx, caches[1], half(1), cells, pos, 0, 1, &[k_written]);
+    (out, v_written)
 }
 
 /// Each row (`[d]` of `x` F32 `[d, h, n]`, contiguous) times `scale` (F32 `[d, h]`) if given,
@@ -314,17 +590,19 @@ pub fn sigmul<'a>(ctx: &'a Context, x: Tensor<'a>, g: Tensor<'a>) -> Tensor<'a> 
 
 /// The experts' SITU activation of the gate | up rows `y` (F32 `[2f, k, n]`, contiguous; gate
 /// the first `f` values of a row): `beta · tanh(g / beta) · sigmoid(g) · lb · tanh(u / lb)`
-/// (`lb` 0: `u` as it is). F32 `[f, k, n]`.
-pub fn situ<'a>(ctx: &'a Context, y: Tensor<'a>, beta: f32, lb: f32) -> Tensor<'a> {
+/// (`lb` 0: `u` as it is). F32 `[f, k, n]`, or with `bf16` those values rounded to BF16 (to
+/// nearest even, as ggml's cast to BF16 rounds them): the input of an NVFP4 down projection,
+/// which would cast it so.
+pub fn situ<'a>(ctx: &'a Context, y: Tensor<'a>, beta: f32, lb: f32, bf16: bool) -> Tensor<'a> {
     let y = contiguous(y);
     let [f2, k, n, _] = y.ne();
     assert_eq!(f2 % 2, 0, "ink_situ: gate | up rows");
     ctx.external_with(
         &SITU,
-        types::F32,
+        if bf16 { types::BF16 } else { types::F32 },
         [f2 / 2, k, n, 1],
         &[y],
-        &[beta.to_bits() as i32, lb.to_bits() as i32],
+        &[beta.to_bits() as i32, lb.to_bits() as i32, bf16 as i32],
     )
 }
 
@@ -531,6 +809,38 @@ unsafe fn cpu_ctrl_out(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
+/// Row `r` of the F32 matrix `w` (`k` values).
+unsafe fn f32_row(w: &ffi::ggml_tensor, r: usize, k: usize) -> &[f32] {
+    unsafe { f32s(w, r * w.nb[1], k) }
+}
+
+/// `glm_linear`'s CPU reference for one row and input: the dot in order, times the scale.
+fn linear_row(w: &[f32], x: &[f32], scale: f32) -> f32 {
+    dot(w, x) * scale
+}
+
+unsafe fn cpu_ctrl_gate(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    unsafe {
+        let p = external_params(dst);
+        let (sg, sf) = (f32_param(p[0]), f32_param(p[1]));
+        let (cur, msg, d) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
+        let (gw, fw) = (&*dst.src[3], &*dst.src[4]);
+        let (e, k) = (dst.ne[0] as usize, d.ne[0] as usize);
+        let n = dst.ne[1] as usize;
+        for r in part(e, ith, nth) {
+            let (wg, wf) = (f32_row(gw, r, k), f32_row(fw, r, k));
+            for t in 0..n {
+                let x = f32s(d, t * d.nb[1], k);
+                let i = t * e + r;
+                let (c, m) = (at::<f32>(cur, i), at::<f32>(msg, i));
+                // cpu_ctrl_out of the two products as cpu_linear stores them
+                let (g, f) = (linear_row(wg, x, sg).tanh(), linear_row(wf, x, sf).tanh());
+                *(dst.data as *mut f32).add(i) = c - f * c + g * m;
+            }
+        }
+    }
+}
+
 unsafe fn cpu_conv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let (x, w, state) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
@@ -538,6 +848,8 @@ unsafe fn cpu_conv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (n_tok, off, has_dyn, scale) =
             (p[0] as usize, p[1] as usize, p[2] != 0, f32_param(p[3]));
         let dynamic = has_dyn.then(|| &*dst.src[3]);
+        // glm_add's sum with the residual (its `a + b`, `a` the residual)
+        let res = (p[4] != 0).then(|| &*dst.src[3 + has_dyn as usize]);
         let k = w.ne[0] as usize;
         let (c, ng) = (dst.ne[0] as usize, dst.ne[1] as usize);
         let n_seqs = ng / n_tok;
@@ -553,19 +865,139 @@ unsafe fn cpu_conv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let taps = f32s(w, ch * w.nb[1], k);
             for i in 0..n_tok {
                 let t = s * n_tok + i;
-                let mut out: f32 = (0..k).map(|j| taps[j] * xs[i + j]).sum();
-                if let Some(d) = dynamic {
-                    let dr = f32s(d, t * d.nb[1], d.ne[0] as usize);
-                    let hh = ch / per_head;
-                    for lag in 0..k {
-                        out += dr[lag + k * hh] * xs[i + k - 1 - lag];
-                    }
-                }
-                *(dst.data as *mut f32).add(t * c + ch) = (xs[k - 1 + i] + out) * scale;
+                let dr = dynamic.map(|d| (f32s(d, t * d.nb[1], d.ne[0] as usize), ch / per_head));
+                let y = conv_tok(taps, &xs[i..i + k], dr, scale);
+                *(dst.data as *mut f32).add(t * c + ch) = match res {
+                    Some(r) => at::<f32>(r, t * c + ch) + y,
+                    None => y,
+                };
             }
             for j in 0..k - 1 {
                 *hist.add(j) = xs[n_tok + j];
             }
+        }
+    }
+}
+
+/// One output of ink_conv: `xs` the K inputs up to the token's own (oldest first), `dr` its
+/// dynamic taps and the channel's head in them.
+fn conv_tok(taps: &[f32], xs: &[f32], dr: Option<(&[f32], usize)>, scale: f32) -> f32 {
+    let k = taps.len();
+    let mut out: f32 = (0..k).map(|j| taps[j] * xs[j]).sum();
+    if let Some((dr, hh)) = dr {
+        for lag in 0..k {
+            out += dr[lag + k * hh] * xs[k - 1 - lag];
+        }
+    }
+    (xs[k - 1] + out) * scale
+}
+
+/// ink_clip's factor for a row (after its scale).
+fn clip_factor(v: &[f32], thr: f32) -> f32 {
+    let norm = v.iter().map(|a| a * a).sum::<f32>().sqrt() + 1e-6;
+    (thr / norm).clamp(0.0, 1.0)
+}
+
+unsafe fn cpu_kv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    unsafe {
+        let s = |i: usize| &*dst.src[i];
+        let state = s(4);
+        let p = external_params(dst);
+        let (base, has_dyn, scale) = (p[0] as usize, p[1] != 0, f32_param(p[2]));
+        let (thr, eps, d) = (f32_param(p[3]), f32_param(p[4]), p[5] as usize);
+        let (kvw, n) = (dst.ne[0] as usize, dst.ne[1] as usize);
+        let k = s(2).ne[0] as usize;
+        let nr = kvw / d;
+        for row in part(2 * nr * n, ith, nth) {
+            let (t, hr) = (row / (2 * nr), row % (2 * nr));
+            let (vv, head) = (hr / nr, hr % nr);
+            let (x, w) = (s(vv), s(2 + vv));
+            let dynamic = has_dyn.then(|| s(5 + vv));
+            let per_head = dynamic.map_or(1, |dy| kvw / (dy.ne[0] as usize / k));
+            let mut y = vec![0f32; d];
+            for (i, yi) in y.iter_mut().enumerate() {
+                let ch = head * d + i;
+                let hist = (state.data as *mut u8)
+                    .add(t * state.nb[2] + (base + vv * kvw + ch) * state.nb[1])
+                    as *mut f32;
+                let mut xs: Vec<f32> = (0..k - 1).map(|j| *hist.add(j)).collect();
+                xs.push(at::<f32>(x, t * kvw + ch));
+                let dr =
+                    dynamic.map(|dy| (f32s(dy, t * dy.nb[1], dy.ne[0] as usize), ch / per_head));
+                *yi = conv_tok(f32s(w, ch * w.nb[1], k), &xs, dr, scale);
+                for j in 0..k - 1 {
+                    *hist.add(j) = xs[1 + j];
+                }
+            }
+            // ink_clip's K (no scale, no tau), ink_rms's V (no weight)
+            let o: Vec<f32> = if vv == 0 {
+                let f = clip_factor(&y, thr);
+                y.iter().map(|v| v * f).collect()
+            } else {
+                let sc = rms_scale(&y, eps);
+                y.iter().map(|v| v * sc * 1.0).collect()
+            };
+            f32s_mut(dst, ((vv * n + t) * kvw + head * d) * 4, d).copy_from_slice(&o);
+            if has_dyn {
+                // ds4_cache_write nodes write the caches
+                continue;
+            }
+            let cache = s(5 + vv);
+            let dp =
+                (cache.data as *mut u8).add(at::<i32>(s(7), t) as usize * cache.nb[1]) as *mut u16;
+            for (i, v) in o.iter().enumerate() {
+                *dp.add(head * d + i) = ffi::ggml_fp32_to_fp16(*v);
+            }
+        }
+    }
+}
+
+/// ink_clip of one row `x` (scale `sc`, the token's log-length factor `tau`) into `o`.
+fn clip_row(x: &[f32], sc: Option<&[f32]>, thr: f32, tau: Option<f32>, o: &mut [f32]) {
+    let mut v = x.to_vec();
+    if let Some(sr) = sc {
+        for i in 0..v.len() {
+            v[i] *= sr[i];
+        }
+    }
+    let mut f = clip_factor(&v, thr);
+    if let Some(t) = tau {
+        f *= t;
+    }
+    for i in 0..v.len() {
+        o[i] = v[i] * f;
+    }
+}
+
+unsafe fn cpu_clip2(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    unsafe {
+        let s = |i: usize| &*dst.src[i];
+        let p = external_params(dst);
+        let thr = [f32_param(p[0]), f32_param(p[1])];
+        let ls = LogScale {
+            floor: f32_param(p[3]),
+            alpha: f32_param(p[4]),
+        };
+        let pos = (p[2] != 0).then(|| s(4));
+        let (q, r) = (s(0), s(2));
+        let rows_q = (q.ne[1] * q.ne[2]) as usize;
+        let rows = rows_q + (r.ne[1] * r.ne[2]) as usize;
+        let len_q = rows_q * q.ne[0] as usize;
+        for row in part(rows, ith, nth) {
+            let j = (row >= rows_q) as usize;
+            let (x, sc) = (s(2 * j), s(2 * j + 1));
+            let row = row - j * rows_q;
+            let (d, h) = (x.ne[0] as usize, x.ne[1] as usize);
+            let (hd, t) = (row % h, row / h);
+            let o = f32s_mut(dst, (j * len_q + row * d) * 4, d);
+            let tau = pos.map(|pos| ls.at(at::<i32>(pos, t)));
+            clip_row(
+                f32s(x, row * d * 4, d),
+                Some(f32s(sc, hd * d * 4, d)),
+                thr[j],
+                tau,
+                o,
+            );
         }
     }
 }
@@ -585,22 +1017,15 @@ unsafe fn cpu_clip(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let rows = h * dst.ne[2] as usize;
         for row in part(rows, ith, nth) {
             let (hd, t) = (row % h, row / h);
-            let mut v = f32s(x, row * d * 4, d).to_vec();
-            if let Some(s) = scale {
-                let sr = f32s(s, hd * d * 4, d);
-                for i in 0..d {
-                    v[i] *= sr[i];
-                }
-            }
-            let norm = v.iter().map(|a| a * a).sum::<f32>().sqrt() + 1e-6;
-            let mut f = (thr / norm).clamp(0.0, 1.0);
-            if let Some(pos) = pos {
-                f *= ls.at(at::<i32>(pos, t));
-            }
-            let o = f32s_mut(dst, row * d * 4, d);
-            for i in 0..d {
-                o[i] = v[i] * f;
-            }
+            let sc = scale.map(|s| f32s(s, hd * d * 4, d));
+            let tau = pos.map(|pos| ls.at(at::<i32>(pos, t)));
+            clip_row(
+                f32s(x, row * d * 4, d),
+                sc,
+                thr,
+                tau,
+                f32s_mut(dst, row * d * 4, d),
+            );
         }
     }
 }
@@ -689,6 +1114,14 @@ unsafe fn cpu_situ(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let rows = (dst.ne[1] * dst.ne[2]) as usize;
         for row in part(rows, ith, nth) {
             let src = f32s(y, row * 2 * f * 4, 2 * f);
+            if p[2] != 0 {
+                let o = (dst.data as *mut u16).add(row * f);
+                for i in 0..f {
+                    let v = situ_one(src[i], src[f + i], beta, lb);
+                    *o.add(i) = crate::model::nvfp4_mm::bf16_bits(v);
+                }
+                continue;
+            }
             let o = f32s_mut(dst, row * f * 4, f);
             for i in 0..f {
                 o[i] = situ_one(src[i], src[f + i], beta, lb);

@@ -570,7 +570,12 @@ impl Follower {
                     kv_cache_tokens = n * crate::model::core::KV_BLOCK,
                     "node rank 0 says hello"
                 );
-                Reply::Hello { n_blocks: n as u32 }
+                // Rank 0 sees only its own layers' routers: it folds a prompt's last part into
+                // the grid's step only where this rank's take Legion's kernel too (#1183).
+                Reply::Hello {
+                    n_blocks: n as u32,
+                    router_miss: exec.model().legion_router_miss(),
+                }
             }
             Request::Resize { n_blocks } => {
                 exec.resize_kv(n_blocks as usize)

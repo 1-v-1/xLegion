@@ -298,7 +298,19 @@ fn tp_hello_checks_the_rings_hold_whole_images() {
 #[test]
 fn replies_round_trip() {
     for r in [
-        Reply::Hello { n_blocks: 10 },
+        Reply::Hello {
+            n_blocks: 10,
+            router_miss: None,
+        },
+        Reply::Hello {
+            n_blocks: 7,
+            router_miss: Some("layer 30: the router has no BF16 copy".into()),
+        },
+        // An empty reason is still a miss.
+        Reply::Hello {
+            n_blocks: 7,
+            router_miss: Some(String::new()),
+        },
         Reply::Done,
         Reply::Step {
             argmax: vec![4, 5],

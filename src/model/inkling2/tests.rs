@@ -652,7 +652,7 @@ fn a_decode_step_is_captured_whole() {
         .unwrap();
         let total: usize = counts.values().sum();
         eprintln!("{} tokens: {total} external ops {counts:?}", tokens.len());
-        assert!(counts.contains_key("ink_attn") && counts.contains_key("glm_rms_norm"));
+        assert!(counts.contains_key("ink_attn") && counts.contains_key("ink_rms"));
         for name in counts.keys() {
             assert!(listed_as(name, true, true), "`{name}` cuts the capture");
             if INKLING.contains(name) || INKLING_SHARED.contains(name) {
@@ -1121,6 +1121,72 @@ fn cuda_expert_matmul_keeps_its_lane_sums() {
     }
 }
 
+/// #1221 r8: the GPU expert matmul decodes each of the 256 E4M3 codes (NaN, subnormals and
+/// negative zero too) to the floats of the ldexpf code before round 8: `(8 + m) 2^(e - 10)`,
+/// `m 2^-9` when e is 0, 0 for NaN. Row r of an MXFP8 stack holds code r at lane r % 32 (the
+/// rest 0), so with x 1 at that lane alone the row's sum is that float (+0 for a zero), in the
+/// decode (1, 2 tokens: two experts of the same rows) and prompt (64) kernels.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_mxfp8_codes_decode_as_before() {
+    use crate::ggml::ComputeAllocator;
+    let old = |b: u8| -> f32 {
+        let (e, m) = (((b >> 3) & 15) as i32, (b & 7) as f32);
+        let v = match (e, b & 7) {
+            (0, _) => m * 2f32.powi(-9),
+            (15, 7) => 0.0,
+            _ => (8.0 + m) * 2f32.powi(e - 10),
+        };
+        if b & 0x80 != 0 { -v } else { v }
+    };
+    let mut gpu = gpu_backend();
+    let (k, m) = (32usize, 256usize);
+    let wb: Vec<u8> = (0..2 * m)
+        .flat_map(|r| (0..k).map(move |l| if l == r % 32 { (r % m) as u8 } else { 0 }))
+        .collect();
+    // A graph per lane l: x is 1 at lane l only, so rows r with r % 32 == l give their code's
+    // float and the others 0.
+    for n_tok in [1usize, 2, 64] {
+        for l in 0..k {
+            let ctx = Context::new(16, 16);
+            let w = ctx
+                .new_tensor(types::I8, &[k as i64, m as i64, 2])
+                .as_input();
+            let scale = ctx.new_tensor(types::F32, &[1, m as i64, 2]).as_input();
+            let x = ctx
+                .new_tensor(types::F32, &[k as i64, 1, n_tok as i64])
+                .as_input();
+            let id = ctx.new_tensor(types::I32, &[1, n_tok as i64]).as_input();
+            let y = ops::mm_id(&ctx, w, Some(scale), x, id).as_output();
+            let mut graph = ctx.new_graph(16);
+            graph.expand(y);
+            ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+                .unwrap();
+            w.set_bytes(&wb);
+            scale.set_f32(&vec![1.0; 2 * m]);
+            let xv: Vec<f32> = (0..k * n_tok)
+                .map(|i| if i % k == l { 1.0 } else { 0.0 })
+                .collect();
+            x.set_f32(&xv);
+            let ids: Vec<i32> = (0..n_tok as i32).map(|t| t % 2).collect();
+            id.set_i32(&ids);
+            gpu.compute(&graph).unwrap();
+            let y = y.to_f32();
+            for t in 0..n_tok {
+                for r in 0..m {
+                    let want = if r % 32 == l { old(r as u8) + 0.0 } else { 0.0 };
+                    assert_eq!(
+                        y[t * m + r].to_bits(),
+                        want.to_bits(),
+                        "{n_tok} tokens, code {r:#04x} at lane {l}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `t`'s per-expert entries of each token in the order of the experts' ids `ids` (`[k, n]`):
 /// `t` `[k, n]` (the ids, the weights) or `[w, k, n]` (the experts' rows).
 #[cfg(feature = "cuda")]
@@ -1577,4 +1643,907 @@ fn real_checkpoint_parses_like_the_gguf() {
             (hp.n_embd, hp.n_head, hp.n_head_kv, hp.head_dim, hp.n_vocab)
         );
     }
+}
+
+/// One small step of a controller both ways on `b`: its gain and forget products through
+/// `glm_linear` (as `glm_mm` makes them) then `ink_ctrl_out`, and `ink_ctrl_gate`, from the same
+/// down projection (`ink_ctrl_in` then `glm_linear`); the outputs must match bit for bit
+/// (#1221 r5). Rows of `e` values, controllers of rank `rank`, up to 8 tokens. Every case runs;
+/// the panic names each one that does not match, with its first differing output.
+fn fused_controller_keeps_the_bits(b: &mut Backend) {
+    use crate::ggml::ComputeAllocator;
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut vals = move |n: usize, amp: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp
+            })
+            .collect()
+    };
+    let mut bad = Vec::new();
+    for (e, rank) in [(2304i64, 64i64), (256, 32), (128, 512), (96, 160)] {
+        for n in [1i64, 2, 3, 4, 5, 8] {
+            let ctx = Context::new(64, 64);
+            let new = |ne: &[i64]| ctx.new_tensor(types::F32, ne).as_input();
+            let (cur, msg) = (new(&[e, n]), new(&[e, n]));
+            let dw = new(&[2 * e, rank]);
+            let (gw, fw) = (new(&[rank, e]), new(&[rank, e]));
+            assert!(ops::ctrl_gate_takes(gw, fw, n), "e {e} rank {rank} n {n}");
+            let g = ops::ctrl_in(&ctx, cur, msg, MIX_EPS);
+            let d = glm_ops::linear_h(&ctx, dw, g, None, 1.0, None);
+            let gain = glm_ops::linear_h(&ctx, gw, d, None, 1.0, None);
+            let forget = glm_ops::linear_h(&ctx, fw, d, None, 1.0, None);
+            let five = ops::ctrl_out(&ctx, cur, msg, gain, forget).as_output();
+            let one = ops::ctrl_gate(&ctx, cur, msg, d, gw, fw).as_output();
+            let mut graph = ctx.new_graph(64);
+            for t in [five, one] {
+                graph.expand(t);
+            }
+            ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                .unwrap();
+            cur.set_f32(&vals((e * n) as usize, 4.0));
+            msg.set_f32(&vals((e * n) as usize, 1.0));
+            dw.set_f32(&vals((2 * e * rank) as usize, 0.05));
+            gw.set_f32(&vals((rank * e) as usize, 0.5));
+            fw.set_f32(&vals((rank * e) as usize, 0.5));
+            b.compute(&graph).unwrap();
+            let (x, y) = (five.to_f32(), one.to_f32());
+            assert_eq!(x.len(), y.len());
+            assert!(
+                y.iter().any(|&v| v != 0.0),
+                "e {e}, rank {rank}, {n} tokens: an output"
+            );
+            let diff = x
+                .iter()
+                .zip(&y)
+                .filter(|(p, q)| p.to_bits() != q.to_bits())
+                .count();
+            if let Some(i) = (0..x.len()).find(|&i| x[i].to_bits() != y[i].to_bits()) {
+                let line = format!(
+                    "e {e}, rank {rank}, {n} tokens: {diff} of {} differ, first [{}, {}] {:e} vs {:e}",
+                    x.len(),
+                    i as i64 % e,
+                    i as i64 / e,
+                    x[i],
+                    y[i]
+                );
+                eprintln!("ink_ctrl_gate first mismatch: {line}");
+                bad.push(line);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "ink_ctrl_gate:\n{}", bad.join("\n"));
+}
+
+/// [`fused_controller_keeps_the_bits`] on the CPU references.
+#[test]
+fn fused_controller_keeps_the_cpu_bits() {
+    fused_controller_keeps_the_bits(&mut backend());
+}
+
+/// [`fused_controller_keeps_the_bits`] on the GPU: the fused kernels against `glm_linear`'s F32
+/// kernels (the split and shared-input ones, by token count).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_fused_controller_keeps_the_bits() {
+    fused_controller_keeps_the_bits(&mut gpu_backend());
+}
+
+/// The first bitwise difference of two outputs of `rows` rows of `d`, for a test's report.
+fn first_diff(what: &str, x: &[f32], y: &[f32], d: usize) -> Option<String> {
+    assert_eq!(x.len(), y.len());
+    let diff = x
+        .iter()
+        .zip(y)
+        .filter(|(p, q)| p.to_bits() != q.to_bits())
+        .count();
+    let i = (0..x.len()).find(|&i| x[i].to_bits() != y[i].to_bits())?;
+    Some(format!(
+        "{what}: {diff} of {} differ, first [{}, {}] {:e} vs {:e}",
+        x.len(),
+        i % d,
+        i / d,
+        x[i],
+        y[i]
+    ))
+}
+
+/// #1221 r6: `ink_rms` gives `glm_rms_norm`'s bits, with no weight, a weight that is a view
+/// (its kernel reads it after the wait) and a leaf weight (read before it), over widths and
+/// row counts around Inkling-2's.
+fn rms_keeps_the_bits(b: &mut Backend) {
+    use crate::ggml::ComputeAllocator;
+    let mut s = 0x2545_f491_4f6c_dd1du64;
+    let mut vals = move |n: usize, amp: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp
+            })
+            .collect()
+    };
+    let mut bad = Vec::new();
+    for d in [2304i64, 128, 96, 257, 600, 1000, 4096] {
+        for rows in [1i64, 3, 8, 24] {
+            for wk in 0..3 {
+                let ctx = Context::new(16, 16);
+                let x = ctx.new_tensor(types::F32, &[d, rows]).as_input();
+                // Only tensors the graph reads get memory: the weight's own one per case.
+                let wsrc = match wk {
+                    0 => None,
+                    1 => Some(ctx.new_tensor(types::F32, &[d + 32]).as_input()),
+                    _ => Some(ctx.new_tensor(types::F32, &[d]).as_input()),
+                };
+                let w = match wk {
+                    1 => wsrc.map(|t| ctx.view_1d(t, d, 0)),
+                    _ => wsrc,
+                };
+                let old = glm_ops::rms_norm(&ctx, x, w, 1e-6).as_output();
+                let new = ops::rms(&ctx, x, w, 1e-6).as_output();
+                let mut graph = ctx.new_graph(16);
+                for t in [old, new] {
+                    graph.expand(t);
+                }
+                ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                    .unwrap();
+                x.set_f32(&vals((d * rows) as usize, 3.0));
+                if let Some(t) = wsrc {
+                    t.set_f32(&vals(t.ne()[0] as usize, 1.5));
+                }
+                b.compute(&graph).unwrap();
+                let (p, q) = (old.to_f32(), new.to_f32());
+                assert!(q.iter().any(|&v| v != 0.0), "ink_rms d {d}: an output");
+                let what = format!("ink_rms d {d}, {rows} rows, weight {wk}");
+                if let Some(line) = first_diff(&what, &p, &q, d as usize) {
+                    eprintln!("first mismatch: {line}");
+                    bad.push(line);
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+/// [`rms_keeps_the_bits`] on the CPU references.
+#[test]
+fn rms_keeps_the_cpu_bits() {
+    rms_keeps_the_bits(&mut backend());
+}
+
+/// [`rms_keeps_the_bits`] on the GPU: `rms_kernel` against glm5next.cu's `rms_norm_kernel`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rms_keeps_the_bits() {
+    rms_keeps_the_bits(&mut gpu_backend());
+}
+
+/// #1221 r10: `LEGION_DEBUG_INK_Q8_DEEP`'s values.
+#[test]
+fn q8_deep_layouts() {
+    let d = |rows, loads| Some(glm_ops::DeepQ8 { rows, loads });
+    assert_eq!(q8_deep_of(None), d(1, 4));
+    assert_eq!(q8_deep_of(Some("x")), d(1, 4));
+    assert_eq!(q8_deep_of(Some(" 0 ")), None);
+    assert_eq!(q8_deep_of(Some("r1u2")), d(1, 2));
+    assert_eq!(q8_deep_of(Some("r1u4")), d(1, 4));
+    assert_eq!(q8_deep_of(Some("r2u2")), d(2, 2));
+    assert_eq!(q8_deep_of(Some("r2u4")), d(2, 4));
+}
+
+/// #1221 r6: `ink_conv` with the residual gives `glm_add(res, ink_conv(..))`'s bits and leaves
+/// the same history, at decode steps (one token, 1-4 sequences) and prompt steps, with and
+/// without dynamic taps.
+fn conv_add_keeps_the_bits(b: &mut Backend) {
+    use crate::ggml::ComputeAllocator;
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut vals = move |n: usize, amp: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp
+            })
+            .collect()
+    };
+    let (k, heads, off, scale) = (4i64, 4i64, 32i64, 1.0 / 5f32.sqrt());
+    let mut bad = Vec::new();
+    for c in [2304i64, 96, 200] {
+        for (n_tok, n_seqs) in [(1i64, 1i64), (1, 4), (2, 3), (37, 2)] {
+            for dynamic in [false, true] {
+                let ng = n_tok * n_seqs;
+                let width = c + 2 * off;
+                let ctx = Context::new(32, 32);
+                let x = ctx.new_tensor(types::F32, &[c, ng]).as_input();
+                let w = ctx.new_tensor(types::F32, &[k, c]).as_input();
+                let r = ctx.new_tensor(types::F32, &[c, ng]).as_input();
+                let d = dynamic.then(|| ctx.new_tensor(types::F32, &[k * heads, ng]).as_input());
+                let st = [0, 1].map(|_| {
+                    ctx.new_tensor(types::F32, &[k - 1, width, n_seqs])
+                        .as_input()
+                        .as_output()
+                });
+                let conv = ops::conv(&ctx, x, w, st[0], d, n_tok, off, scale);
+                let old = glm_ops::add(&ctx, r, conv).as_output();
+                let new = ops::conv_add(&ctx, x, w, st[1], d, n_tok, off, scale, Some(r));
+                let new = new.as_output();
+                let mut graph = ctx.new_graph(16);
+                for t in [old, new] {
+                    graph.expand(t);
+                }
+                ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                    .unwrap();
+                x.set_f32(&vals((c * ng) as usize, 2.0));
+                w.set_f32(&vals((k * c) as usize, 1.0));
+                r.set_f32(&vals((c * ng) as usize, 4.0));
+                if let Some(d) = d {
+                    d.set_f32(&vals((k * heads * ng) as usize, 1.0));
+                }
+                let hist = vals(((k - 1) * width * n_seqs) as usize, 2.0);
+                for t in st {
+                    t.set_f32(&hist);
+                }
+                b.compute(&graph).unwrap();
+                let (p, q) = (old.to_f32(), new.to_f32());
+                assert!(q.iter().any(|&v| v != 0.0), "ink_conv c {c}: an output");
+                let what = format!("ink_conv c {c}, {n_tok} x {n_seqs} tokens, dynamic {dynamic}");
+                if let Some(line) = first_diff(&what, &p, &q, c as usize) {
+                    eprintln!("first mismatch: {line}");
+                    bad.push(line);
+                }
+                let (h0, h1) = (st[0].to_f32(), st[1].to_f32());
+                if let Some(line) = first_diff(&format!("{what}, history"), &h0, &h1, 3) {
+                    eprintln!("first mismatch: {line}");
+                    bad.push(line);
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+/// [`conv_add_keeps_the_bits`] on the CPU references.
+#[test]
+fn conv_add_keeps_the_cpu_bits() {
+    conv_add_keeps_the_bits(&mut backend());
+}
+
+/// [`conv_add_keeps_the_bits`] on the GPU: `conv_kernel` and `conv_prompt_kernel` with the
+/// residual against them plus glm5next.cu's `add_kernel`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_conv_add_keeps_the_bits() {
+    conv_add_keeps_the_bits(&mut gpu_backend());
+}
+
+/// #1221 r6: `ink_kv` gives the bits of the nodes it replaces at a decode step: `ink_conv` of K
+/// and V, `ink_clip` of K, `ink_rms` of V and their two `ds4_cache_write`s. It checks K, V, the
+/// conv history and both caches, at Inkling-2-Mini's heads and smaller ones, with and without
+/// dynamic taps, for 1 and 4 sequences.
+fn kv_keeps_the_bits(b: &mut Backend) {
+    use crate::ggml::ComputeAllocator;
+    use crate::model::deepseek41::ops as ds41_ops;
+    let mut s = 0x2545_f491_4f6c_dd1du64;
+    let mut vals = move |n: usize, amp: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp
+            })
+            .collect()
+    };
+    let f16s = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect()
+    };
+    let (k, base, n_cells, thr, eps) = (4i64, 48i64, 8i64, 3.0f32, 1e-6f32);
+    let mut bad = Vec::new();
+    let mut report = |line: Option<String>| {
+        if let Some(line) = line {
+            eprintln!("first mismatch: {line}");
+            bad.push(line);
+        }
+    };
+    for (kvw, d) in [(1024i64, 128i64), (64, 32), (256, 64)] {
+        for n in [1i64, 4] {
+            for dynamic in [false, true] {
+                let heads = kvw / d;
+                let width = base + 2 * kvw + 16;
+                let scale = 1.0 / ((if dynamic { 2 * k } else { k } + 1) as f32).sqrt();
+                let ctx = Context::new(64, 64);
+                let kp = ctx.new_tensor(types::F32, &[kvw, n]).as_input();
+                let vp = ctx.new_tensor(types::F32, &[kvw, n]).as_input();
+                let kw = ctx.new_tensor(types::F32, &[k, kvw]).as_input();
+                let vw = ctx.new_tensor(types::F32, &[k, kvw]).as_input();
+                let dy = dynamic.then(|| {
+                    [0, 1].map(|_| ctx.new_tensor(types::F32, &[k * heads, n]).as_input())
+                });
+                let cells = ctx.new_tensor(types::I32, &[n]).as_input();
+                let pos = ctx.new_tensor(types::I32, &[n]).as_input();
+                let io = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+                let st = [0, 1].map(|_| io(types::F32, &[k - 1, width, n]));
+                let kc = [0, 1].map(|_| io(types::F16, &[kvw, n_cells]));
+                let vc = [0, 1].map(|_| io(types::F16, &[kvw, n_cells]));
+                // The nodes ink_kv replaces, as ink_attn builds them.
+                let kd = dy.map(|t| t[0]);
+                let vd = dy.map(|t| t[1]);
+                let kconv = ops::conv(&ctx, kp, kw, st[0], kd, 1, base, scale);
+                let vconv = ops::conv(&ctx, vp, vw, st[0], vd, 1, base + kvw, scale);
+                let ko = ops::clip(&ctx, ctx.reshape_3d(kconv, d, heads, n), None, thr, None);
+                let vo = ops::rms(&ctx, ctx.reshape_3d(vconv, d, heads, n), None, eps);
+                let (ko, vo) = (ko.as_output(), vo.as_output());
+                let kwr = ds41_ops::cache_write(
+                    &ctx,
+                    kc[0],
+                    ctx.reshape_2d(ko, kvw, n),
+                    cells,
+                    pos,
+                    0,
+                    1,
+                    &[],
+                );
+                let vwr = ds41_ops::cache_write(
+                    &ctx,
+                    vc[0],
+                    ctx.reshape_2d(vo, kvw, n),
+                    cells,
+                    pos,
+                    0,
+                    1,
+                    &[kwr],
+                );
+                let (new, written) = ops::kv(
+                    &ctx,
+                    kp,
+                    vp,
+                    kw,
+                    vw,
+                    st[1],
+                    [kc[1], vc[1]],
+                    cells,
+                    pos,
+                    dy,
+                    base,
+                    d,
+                    scale,
+                    thr,
+                    eps,
+                );
+                let new = new.as_output();
+                let mut graph = ctx.new_graph(32);
+                for t in [ko, vo, vwr, new, written] {
+                    graph.expand(t);
+                }
+                ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                    .unwrap();
+                kp.set_f32(&vals((kvw * n) as usize, 2.0));
+                vp.set_f32(&vals((kvw * n) as usize, 2.0));
+                kw.set_f32(&vals((k * kvw) as usize, 1.0));
+                vw.set_f32(&vals((k * kvw) as usize, 1.0));
+                if let Some(dy) = dy {
+                    for t in dy {
+                        t.set_f32(&vals((k * heads * n) as usize, 1.0));
+                    }
+                }
+                cells.set_i32(&[5, 2, 7, 0][..n as usize]);
+                pos.set_i32(&[9, 3, 40, 1][..n as usize]);
+                let hist = vals(((k - 1) * width * n) as usize, 2.0);
+                let cache: Vec<u8> = vals((kvw * n_cells) as usize, 1.0)
+                    .iter()
+                    .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+                    .collect();
+                for i in 0..2 {
+                    st[i].set_f32(&hist);
+                    kc[i].set_bytes(&cache);
+                    vc[i].set_bytes(&cache);
+                }
+                b.compute(&graph).unwrap();
+                let q = new.to_f32();
+                assert!(q.iter().any(|&v| v != 0.0), "ink_kv: an output");
+                let what = format!("ink_kv {kvw} in heads of {d}, {n} tokens, dynamic {dynamic}");
+                let half = (kvw * n) as usize;
+                let w = d as usize;
+                report(first_diff(
+                    &format!("{what}, K"),
+                    &ko.to_f32(),
+                    &q[..half],
+                    w,
+                ));
+                report(first_diff(
+                    &format!("{what}, V"),
+                    &vo.to_f32(),
+                    &q[half..],
+                    w,
+                ));
+                let (h0, h1) = (st[0].to_f32(), st[1].to_f32());
+                report(first_diff(&format!("{what}, history"), &h0, &h1, 3));
+                for (name, c) in [("K cache", kc), ("V cache", vc)] {
+                    let (c0, c1) = (f16s(&c[0].bytes()), f16s(&c[1].bytes()));
+                    report(first_diff(
+                        &format!("{what}, {name}"),
+                        &c0,
+                        &c1,
+                        kvw as usize,
+                    ));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+/// [`kv_keeps_the_bits`] on the CPU references.
+#[test]
+fn kv_keeps_the_cpu_bits() {
+    kv_keeps_the_bits(&mut backend());
+}
+
+/// [`kv_keeps_the_bits`] on the GPU: `kv_kernel` against `conv_kernel`, `clip_kernel`,
+/// `rms_kernel<1>` and deepseek41.cu's `cache_write_kernel`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_kv_keeps_the_bits() {
+    kv_keeps_the_bits(&mut gpu_backend());
+}
+
+/// #1221 r6: `ink_clip2` gives two `ink_clip`s' bits: Q's rows and the relative weights' at
+/// Inkling-2-Mini's sizes and the tiny model's, with and without the log-length scale.
+fn clip2_keeps_the_bits(b: &mut Backend) {
+    use crate::ggml::ComputeAllocator;
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut vals = move |n: usize, amp: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp
+            })
+            .collect()
+    };
+    let ls = ops::LogScale {
+        floor: 4.0,
+        alpha: 0.3,
+    };
+    let mut bad = Vec::new();
+    for (dq, dr, h) in [(128i64, 16i64, 24i64), (32, 4, 4), (96, 40, 3)] {
+        for n in [1i64, 3, 37] {
+            for tau in [false, true] {
+                let ctx = Context::new(32, 32);
+                let q = ctx.new_tensor(types::F32, &[dq, h, n]).as_input();
+                let qs = ctx.new_tensor(types::F32, &[dq, h]).as_input();
+                let r = ctx.new_tensor(types::F32, &[dr, h, n]).as_input();
+                let rs = ctx.new_tensor(types::F32, &[dr, h]).as_input();
+                let pos = tau.then(|| ctx.new_tensor(types::I32, &[n]).as_input());
+                let tau_of = pos.map(|p| (p, ls));
+                let old = [(q, qs, 3.0f32), (r, rs, 1.5)]
+                    .map(|(x, s, thr)| ops::clip(&ctx, x, Some(s), thr, tau_of).as_output());
+                let new = ops::clip2(&ctx, [(q, qs, 3.0), (r, rs, 1.5)], tau_of);
+                let new = new.map(|t| ctx.cont(t).as_output());
+                let mut graph = ctx.new_graph(16);
+                for t in old.iter().chain(&new) {
+                    graph.expand(*t);
+                }
+                ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                    .unwrap();
+                q.set_f32(&vals((dq * h * n) as usize, 4.0));
+                qs.set_f32(&vals((dq * h) as usize, 1.5));
+                r.set_f32(&vals((dr * h * n) as usize, 4.0));
+                rs.set_f32(&vals((dr * h) as usize, 1.5));
+                if let Some(p) = pos {
+                    let v: Vec<i32> = (0..n as i32).map(|i| i * 97 % 5000).collect();
+                    p.set_i32(&v);
+                }
+                b.compute(&graph).unwrap();
+                for (j, d) in [dq, dr].into_iter().enumerate() {
+                    let (p, q) = (old[j].to_f32(), new[j].to_f32());
+                    assert!(q.iter().any(|&v| v != 0.0), "ink_clip2: an output");
+                    let what = format!("ink_clip2 part {j}, rows of {d}, {h} x {n}, tau {tau}");
+                    if let Some(line) = first_diff(&what, &p, &q, d as usize) {
+                        eprintln!("first mismatch: {line}");
+                        bad.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+/// [`clip2_keeps_the_bits`] on the CPU references.
+#[test]
+fn clip2_keeps_the_cpu_bits() {
+    clip2_keeps_the_bits(&mut backend());
+}
+
+/// [`clip2_keeps_the_bits`] on the GPU: `clip2_kernel` against `clip_kernel`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_clip2_keeps_the_bits() {
+    clip2_keeps_the_bits(&mut gpu_backend());
+}
+
+/// `Model::ink_mm_set`'s one glm_linear_set node (`glm_ops::linear_set`) for the products of
+/// one input against the node a product it replaces (`glm_ops::linear_h`, what `glm_mm`
+/// builds for Q8_0 and BF16 weights): Q, the relative weights and the gate, then K and V, at
+/// Inkling-2's shapes and a small one, `ty` weights over the token counts `toks`.
+fn linear_set_keeps_the_bits(b: &mut Backend, ty: crate::ggml::ffi::ggml_type, toks: &[i64]) {
+    use crate::ggml::ComputeAllocator;
+    let mut s = 0x2545_f491_4f6c_dd1du64;
+    let mut vals = move |n: usize, amp: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * amp
+            })
+            .collect()
+    };
+    let mut bad = Vec::new();
+    let mut shapes: Vec<(i64, &[i64])> = vec![
+        (2304, &[3072, 384, 3072]),
+        (2304, &[1024, 1024]),
+        (64, &[8, 36, 4]),
+    ];
+    if ty == types::Q8_0 {
+        // Odd row counts and short rows for the deeper-load kernel's last rows and blocks (r10).
+        shapes.extend([(96, &[7, 1, 9][..]), (1536, &[33, 2304][..])]);
+    }
+    for (k, ms) in shapes {
+        for &n in toks {
+            let ctx = Context::new(256, 256);
+            let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+            let ws: Vec<_> = ms
+                .iter()
+                .map(|&m| ctx.new_tensor(ty, &[k, m]).as_input())
+                .collect();
+            let old: Vec<_> = ws
+                .iter()
+                .map(|&w| glm_ops::linear_h(&ctx, w, x, None, 1.0, None).as_output())
+                .collect();
+            let set: Vec<_> = ws.iter().map(|&w| (w, x, glm_ops::SetEpi::Plain)).collect();
+            let outs =
+                |v: Vec<_>| -> Vec<_> { v.into_iter().map(|t| ctx.cont(t).as_output()).collect() };
+            // The set; Q8_0 also on each deeper-load layout (#1221 r10), all of it and a
+            // product alone.
+            let mut news = vec![("set".to_string(), outs(glm_ops::linear_set(&ctx, &set)))];
+            if ty == types::Q8_0 {
+                for (rows, loads) in [(1, 2), (1, 4), (2, 2), (2, 4)] {
+                    let d = glm_ops::DeepQ8 { rows, loads };
+                    let all = outs(glm_ops::linear_set_deep(&ctx, &set, d));
+                    news.push((format!("deep r{rows}u{loads}"), all));
+                    let one = set
+                        .iter()
+                        .flat_map(|s| glm_ops::linear_set_deep(&ctx, std::slice::from_ref(s), d))
+                        .collect();
+                    news.push((format!("deep r{rows}u{loads}, one product"), outs(one)));
+                }
+            }
+            let mut graph = ctx.new_graph(256);
+            for t in old.iter().chain(news.iter().flat_map(|n| &n.1)) {
+                graph.expand(*t);
+            }
+            ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                .unwrap();
+            x.set_f32(&vals((k * n) as usize, 3.0));
+            for (&w, &m) in ws.iter().zip(ms) {
+                let v = vals((k * m) as usize, 0.5);
+                if ty == types::BF16 {
+                    let raw: Vec<u8> = v
+                        .iter()
+                        .flat_map(|&f| glm_ops::to_bf16(f).to_le_bytes())
+                        .collect();
+                    w.set_bytes(&raw);
+                } else {
+                    w.set_bytes(&crate::ggml::quantize(ty, &v, k as usize));
+                }
+            }
+            b.compute(&graph).unwrap();
+            for (label, new) in &news {
+                for (j, &m) in ms.iter().enumerate() {
+                    let (p, q) = (old[j].to_f32(), new[j].to_f32());
+                    assert!(q.iter().any(|&v| v != 0.0), "glm_linear_set: an output");
+                    let what = format!("glm_linear_set ({label}) part {j}, {m} x {k}, {n} tokens");
+                    if let Some(line) = first_diff(&what, &p, &q, m as usize) {
+                        eprintln!("first mismatch: {line}");
+                        bad.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+/// [`linear_set_keeps_the_bits`] on the CPU references.
+#[test]
+fn linear_set_keeps_the_cpu_bits() {
+    linear_set_keeps_the_bits(&mut backend(), types::Q8_0, &[1, 2, 3, 5, 8]);
+    linear_set_keeps_the_bits(&mut backend(), types::BF16, &[1, 2, 3, 5, 8]);
+}
+
+/// [`linear_set_keeps_the_bits`] on the GPU: `linear_set_q8` and `linear_set_q8d` (each
+/// deeper-load layout, a set and one product alone; #1221 r10) against `linear_mv_q8`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_linear_set_keeps_the_bits() {
+    linear_set_keeps_the_bits(&mut gpu_backend(), types::Q8_0, &[1, 2, 3, 5, 8]);
+}
+
+/// [`linear_set_keeps_the_bits`] on the GPU for BF16 weights (#1221 r7, r9): `linear_set_bf16`
+/// against `linear_mv_bf16` at one token, `linear_set_bf16x` against `linear_mv_bf16x` (or
+/// `linear_mv_bf16` at 2 tokens of the short rows) at 2-8 (the GB10 kernels' BF16 GEMV, which
+/// `glm_ops::linear_set_bf16_takes` requires). The GB10 kernels and the default BF16 GEMV
+/// ([`glm_ops::BF16_GEMV_DEFAULT`]) are set for the test whatever `LEGION_DEBUG_GLM_BF16_GEMV`
+/// says, and the process's choices put back after it (also when it panics).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_linear_set_bf16_keeps_the_bits() {
+    struct Restore {
+        gb10: bool,
+        gemv: u8,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            glm_ops::set_gb10_linear(self.gb10);
+            glm_ops::set_bf16_gemv(self.gemv);
+        }
+    }
+    let _restore = Restore {
+        gb10: glm_ops::gb10_linear(),
+        gemv: glm_ops::bf16_gemv(),
+    };
+    glm_ops::set_gb10_linear(true);
+    glm_ops::set_bf16_gemv(glm_ops::BF16_GEMV_DEFAULT);
+    linear_set_keeps_the_bits(&mut gpu_backend(), types::BF16, &[1, 2, 3, 5, 8]);
+}
+
+/// #1221 r7, r9: the routed NVFP4 experts as `Model::ink_experts` builds them by default
+/// ([`EXPERTS_DEFAULT`]: the gate and up rows on the plain grouped mv, SITU stored as BF16, the
+/// down projection on the gate and up rows' plan with whole row tiles prefetched one tile
+/// ahead, [`EXPERT_MV_T1`]) against round 6's chain (`nvfp4_mm::mul_mat_id`, F32 SITU, its
+/// cast), over the token counts of decode and verify steps (one past the plan's share too),
+/// each routing over all experts and over a few (more tokens per expert tile): the same bits of
+/// the gate and up rows, the activations and the down rows. Also the A/B chains: both
+/// projections with whole row tiles prefetched two ahead (mask bits 1 and 8), and every
+/// [`EXPERT_MVS`] variant. `shapes`: `(k, f, n_expert, n_used)`, `k` the model's width and `f`
+/// the experts' (the gate and up rows `2f`).
+fn experts_keep_the_bits(b: &mut Backend, shapes: &[(i64, i64, i64, i64)], toks: &[i64]) {
+    use crate::ggml::ComputeAllocator;
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    // NVFP4 blocks: 4 E4M3 scales of 2^-4 to 2^1, then 32 bytes of codes.
+    let mut weights = |bytes: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes);
+        while out.len() < bytes {
+            let r = next();
+            for i in 0..4 {
+                out.push((((3 + (r >> (8 * i)) % 6) << 3) | (r >> (32 + 3 * i)) & 7) as u8);
+            }
+            for _ in 0..4 {
+                out.extend(next().to_le_bytes());
+            }
+        }
+        out.truncate(bytes);
+        out
+    };
+    let mut r = 0x2545_f491_4f6c_dd1du64;
+    let mut rand = move || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        r
+    };
+    let mut bad = Vec::new();
+    for &(k, f, n_expert, n_used) in shapes {
+        // The weights in the backend's memory first (`nvfp4_mm::supports` asks where they are).
+        let held = Context::new(4, 0);
+        let wgu = held.new_tensor(types::NVFP4, &[k, 2 * f, n_expert]);
+        let wd = held.new_tensor(types::NVFP4, &[f, k, n_expert]);
+        let sgu = held.new_tensor(types::F32, &[n_expert]);
+        let sd = held.new_tensor(types::F32, &[n_expert]);
+        held.alloc_tensors(b.buffer_type()).unwrap();
+        wgu.set_bytes(&weights(wgu.nbytes()));
+        wd.set_bytes(&weights(wd.nbytes()));
+        let scales = |rand: &mut dyn FnMut() -> u64| -> Vec<f32> {
+            (0..n_expert)
+                .map(|_| (1 + rand() % 4) as f32 / 128.0)
+                .collect()
+        };
+        sgu.set_f32(&scales(&mut rand));
+        sd.set_f32(&scales(&mut rand));
+        for &n in toks {
+            for pool in [n_expert, 2 * n_used] {
+                let ctx = Context::new(512, 256);
+                let x = ctx.new_tensor(types::F32, &[k, 1, n]).as_input();
+                let ids = ctx.new_tensor(types::I32, &[n_used, n]).as_input();
+                let (beta, lb) = (tiny::SITU_BETA, tiny::SITU_LB);
+                let gu0 = nvfp4_mm::mul_mat_id(&ctx, wgu, x, ids, Some(sgu));
+                let a0 = ops::situ(&ctx, gu0, beta, lb, false);
+                let y0 = nvfp4_mm::mul_mat_id(&ctx, wd, a0, ids, Some(sd));
+                // The default's chain (as `ink_experts` picks it under `EXPERTS_DEFAULT`).
+                let gu1 = nvfp4_mm::mul_mat_id_mv(&ctx, wgu, x, ids, Some(sgu), false, None, None);
+                let a1 = ops::situ(&ctx, gu1, beta, lb, true);
+                let y1 = nvfp4_mm::mul_mat_id_mv(
+                    &ctx,
+                    wd,
+                    a1,
+                    ids,
+                    Some(sd),
+                    false,
+                    Some(gu1),
+                    Some(EXPERT_MV_T1),
+                );
+                // Mask bits 1 and 8: both projections' tiles prefetched two ahead.
+                let gu2 = nvfp4_mm::mul_mat_id_with(&ctx, wgu, x, ids, Some(sgu), true, None);
+                let a2 = ops::situ(&ctx, gu2, beta, lb, true);
+                let y2 = nvfp4_mm::mul_mat_id_with(&ctx, wd, a2, ids, Some(sd), true, Some(gu2));
+                let pairs = [
+                    ("gate and up", 2 * f, gu0, gu1),
+                    (
+                        "SITU",
+                        f,
+                        ctx.cast(ctx.cast(a0, types::BF16), types::F32),
+                        ctx.cast(a1, types::F32),
+                    ),
+                    ("down", k, y0, y1),
+                    ("gate and up (tiles)", 2 * f, gu0, gu2),
+                    ("down (tiles)", k, y0, y2),
+                ]
+                .map(|(what, d, p, q)| {
+                    (
+                        what.to_string(),
+                        d,
+                        ctx.cont(p).as_output(),
+                        ctx.cont(q).as_output(),
+                    )
+                });
+                // Every A/B grouped mv variant (#1221 r9) on the gate and up rows and on the
+                // down projection (of the same activations, on the gate and up rows' plan).
+                let mut pairs = Vec::from(pairs);
+                for (name, g) in EXPERT_MVS {
+                    let gu =
+                        nvfp4_mm::mul_mat_id_mv(&ctx, wgu, x, ids, Some(sgu), true, None, Some(g));
+                    let y = nvfp4_mm::mul_mat_id_mv(
+                        &ctx,
+                        wd,
+                        a1,
+                        ids,
+                        Some(sd),
+                        true,
+                        Some(gu1),
+                        Some(g),
+                    );
+                    for (what, d, p, q) in [
+                        ("gate and up", 2 * f, pairs[0].2, gu),
+                        ("down", k, pairs[2].3, y),
+                    ] {
+                        pairs.push((format!("{what} ({name})"), d, p, ctx.cont(q).as_output()));
+                    }
+                }
+                let mut graph = ctx.new_graph(256);
+                for &(_, _, p, q) in &pairs {
+                    graph.expand(p);
+                    graph.expand(q);
+                }
+                ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+                    .unwrap();
+                let xs: Vec<f32> = (0..k * n)
+                    .map(|_| ((rand() >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * 3.0)
+                    .collect();
+                x.set_f32(&xs);
+                // Each token's `n_used` distinct experts of the first `pool`.
+                let mut route = Vec::new();
+                for _ in 0..n {
+                    let mut chosen: Vec<i32> = Vec::new();
+                    while chosen.len() < n_used as usize {
+                        let e = (rand() % pool as u64) as i32;
+                        if !chosen.contains(&e) {
+                            chosen.push(e);
+                        }
+                    }
+                    route.extend(chosen);
+                }
+                ids.set_i32(&route);
+                b.compute(&graph).unwrap();
+                for (what, d, p, q) in pairs {
+                    let (p, q) = (p.to_f32(), q.to_f32());
+                    assert!(q.iter().any(|&v| v != 0.0), "experts {what}: an output");
+                    let what = format!(
+                        "experts {what}, k {k} f {f}, {n_used} of {n_expert} (pool {pool}), {n} tokens"
+                    );
+                    if let Some(line) = first_diff(&what, &p, &q, d as usize) {
+                        eprintln!("first mismatch: {line}");
+                        bad.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+/// [`experts_keep_the_bits`] on the CPU references, at small shapes.
+#[test]
+fn experts_keep_the_cpu_bits() {
+    let shapes = [(128, 64, 8, 2), (256, 192, 6, 3)];
+    experts_keep_the_bits(&mut backend(), &shapes, &[1, 2, 5, 8]);
+}
+
+/// `LEGION_DEBUG_INK_EXPERTS`: a mask of the four, all of them unset or unparsed.
+#[test]
+fn experts_flags_take_a_mask() {
+    let default = EXPERTS_PLAN | EXPERTS_BF16_ACT | EXPERTS_DOWN_T1;
+    assert_eq!(experts_flags_of(None), default);
+    assert_eq!(experts_flags_of(Some("x")), default);
+    assert_eq!(experts_flags_of(Some("22")), default);
+    assert_eq!(experts_flags_of(Some("31")), 31);
+    assert_eq!(experts_flags_of(Some("0")), 0);
+    assert_eq!(experts_flags_of(Some(" 3 ")), EXPERTS_TILE | EXPERTS_PLAN);
+    assert_eq!(experts_flags_of(Some("36")), EXPERTS_BF16_ACT);
+    assert_eq!(experts_flags_of(Some("8")), EXPERTS_TILE_GU);
+}
+
+/// `LEGION_DEBUG_INK_DOWN_MV` / `_GU_MV` (#1221 r9): an [`EXPERT_MVS`] name, else the default's.
+#[test]
+fn expert_mv_takes_a_name() {
+    assert_eq!(expert_mv_of(None), None);
+    assert_eq!(expert_mv_of(Some("x")), None);
+    assert_eq!(expert_mv_of(Some("")), None);
+    let p4 = nvfp4_mm::GroupedMv {
+        rtw: 1,
+        rpt: 4,
+        sb: 16,
+        pft: 0,
+    };
+    assert_eq!(expert_mv_of(Some(" p4 ")), Some(p4));
+    assert_eq!(expert_mv_of(Some("t2")), Some(nvfp4_mm::DOWN_MV_TILE));
+    assert_eq!(expert_mv_of(Some("t1")), Some(EXPERT_MV_T1));
+    let mut names: Vec<_> = EXPERT_MVS.iter().map(|(n, _)| *n).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), EXPERT_MVS.len(), "distinct names");
+}
+
+/// [`experts_keep_the_bits`] on the GPU at Inkling-2-Mini's shapes (2,304 wide, 1,152 per
+/// expert, 8 of 128) and a small one: `nvfp4_mvs` as the default runs them (the down
+/// projection's tiles prefetched one ahead, on the shared plan), with the A/B prefetches and
+/// variants, against the plain grouped mv, and SITU's BF16 store against ggml's cast. The
+/// NVFP4 kernels run on device-resident weights on sm_80+ only
+/// ([`nvfp4_mm::device_supported`]): elsewhere the test says so and passes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an sm_80+ GPU (NVFP4 experts on the device)"]
+fn cuda_experts_keep_the_bits() {
+    let mut gpu = gpu_backend();
+    if !nvfp4_mm::device_supported() {
+        eprintln!("skipped: NVFP4 experts on the device need sm_80+");
+        return;
+    }
+    experts_keep_the_bits(
+        &mut gpu,
+        &[(2304, 1152, 128, 8), (256, 192, 6, 3)],
+        &[1, 2, 3, 5, 8, 16, 65],
+    );
 }

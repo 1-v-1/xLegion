@@ -9,11 +9,11 @@ use std::os::raw::{c_int, c_uint, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use super::sig;
+use crate::hw::cuda_probe;
 
 unsafe extern "C" {
     fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
-    fn cudaGetLastError() -> c_int;
+    fn cudaGraphGetNodes(graph: *mut c_void, nodes: *mut *mut c_void, num: *mut usize) -> c_int;
 }
 
 /// `cudaDevAttrComputeCapabilityMajor`.
@@ -64,25 +64,24 @@ fn driver() -> Option<&'static Driver> {
 static CLUSTERS: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
 
 /// Whether device `dev` may run kernels on clusters (compute capability 9.0 or newer).
-fn has_clusters(dev: c_int) -> bool {
+fn has_clusters(dev: c_int) -> Result<bool, String> {
     let Some(slot) = usize::try_from(dev).ok().and_then(|d| CLUSTERS.get(d)) else {
-        return false;
+        return Ok(false);
     };
+    cuda_probe::required("cluster graph prior error", || 0)?;
     match slot.load(Ordering::Relaxed) {
-        1 => return true,
-        2 => return false,
+        1 => return Ok(true),
+        2 => return Ok(false),
         _ => {}
     }
     let mut major = 0;
     // SAFETY: a plain query of device `dev`.
-    let ok = unsafe { cudaDeviceGetAttribute(&mut major, ATTR_CC_MAJOR, dev) } == 0;
-    if !ok {
-        // SAFETY: clears the query's error.
-        unsafe { cudaGetLastError() };
-    }
-    let on = ok && major >= 9;
+    cuda_probe::required("cluster graph compute capability", || unsafe {
+        cudaDeviceGetAttribute(&mut major, ATTR_CC_MAJOR, dev)
+    })?;
+    let on = major >= 9;
     slot.store(if on { 1 } else { 2 }, Ordering::Relaxed);
-    on
+    Ok(on)
 }
 
 /// [`super::super::spare::cluster_key`] of `graph`: its kernel nodes' cluster dimensions by
@@ -91,33 +90,45 @@ fn has_clusters(dev: c_int) -> bool {
 ///
 /// # Safety
 /// `graph` is a live graph of device `dev`, captured by this thread and not launched.
-pub(super) unsafe fn key(graph: *mut c_void, dev: c_int) -> u64 {
-    if !has_clusters(dev) {
-        return 0;
+pub(super) unsafe fn key(graph: *mut c_void, dev: c_int) -> Result<u64, String> {
+    if !has_clusters(dev)? {
+        return Ok(0);
     }
     let Some(d) = driver() else {
-        return 0;
+        return Ok(0);
     };
-    // SAFETY: the caller's.
-    let list = unsafe { sig::nodes(graph) };
-    let dims: Vec<(usize, [c_uint; 3])> = list
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &n)| {
-            let mut t = 0;
-            // SAFETY: a node of the caller's graph.
-            if unsafe { (d.node_type)(n, &mut t) } != 0 || t != NODE_KERNEL {
-                return None;
-            }
-            let mut v: [c_uint; 16] = [0; 16];
-            // SAFETY: a kernel node of the caller's graph; the value is written by the driver.
-            let ok = unsafe { (d.attr)(n, ATTR_CLUSTER_DIMENSION, &mut v) } == 0;
-            let dims = [v[0], v[1], v[2]];
-            (ok && dims.iter().map(|&x| x.max(1)).product::<c_uint>() > 1).then_some((i, dims))
-        })
-        .collect();
-    // SAFETY: clears an error a refused driver call may have left for the runtime.
-    unsafe { cudaGetLastError() };
+    let mut count = 0;
+    // SAFETY: a live graph; first query the count, then fill the allocated list.
+    cuda_probe::required("cluster graph node count", || unsafe {
+        cudaGraphGetNodes(graph, std::ptr::null_mut(), &mut count)
+    })?;
+    let mut list = vec![std::ptr::null_mut(); count];
+    cuda_probe::required("cluster graph nodes", || unsafe {
+        cudaGraphGetNodes(graph, list.as_mut_ptr(), &mut count)
+    })?;
+    list.truncate(count);
+    let mut dims = Vec::new();
+    for (i, &n) in list.iter().enumerate() {
+        let mut t = 0;
+        // SAFETY: a node of the caller's graph.
+        let code = unsafe { (d.node_type)(n, &mut t) };
+        if code != 0 {
+            return Err(format!("cluster graph node type: CUDA driver error {code}"));
+        }
+        if t != NODE_KERNEL {
+            continue;
+        }
+        let mut v: [c_uint; 16] = [0; 16];
+        // SAFETY: a kernel node of the caller's graph; the value is written by the driver.
+        let code = unsafe { (d.attr)(n, ATTR_CLUSTER_DIMENSION, &mut v) };
+        if code != 0 {
+            return Err(format!("cluster graph dimension: CUDA driver error {code}"));
+        }
+        let dim = [v[0], v[1], v[2]];
+        if dim.iter().map(|&x| x.max(1)).product::<c_uint>() > 1 {
+            dims.push((i, dim));
+        }
+    }
     let k = super::super::spare::cluster_key(dims.iter().copied());
     tracing::debug!(
         nodes = list.len(),
@@ -125,5 +136,5 @@ pub(super) unsafe fn key(graph: *mut c_void, dev: c_int) -> u64 {
         key = k,
         "stage graph capture: kernels on clusters"
     );
-    k
+    Ok(k)
 }

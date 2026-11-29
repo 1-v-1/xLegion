@@ -475,6 +475,23 @@
 
   #messages.busy .message.assistant:last-child .thinking summary::before { animation: pulse 0.9s infinite; }
 
+  /* Why a reply ended early (chat.js, finish.js): token limit and stream end in amber,
+     Stop in muted text, errors like the error bubble. */
+  .message .notice {
+    margin-top: 10px;
+    padding: 6px 12px;
+    font: 0.8rem/1.5 var(--mono);
+    color: var(--amber);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--amber);
+    border-radius: 6px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+
+    &.info { color: var(--muted); border-left-color: var(--border-strong); }
+    &.error { color: var(--error-text); background: var(--error-bg); border-color: var(--error-border); }
+  }
+
   /* Generation stats under the answer: tokens, time to first token, tokens/s. */
   .message .stats {
     margin-top: 12px;
