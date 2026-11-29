@@ -3128,9 +3128,12 @@ impl Executor {
                 .filter_map(|s| s.backend.device().discrete_cuda())
                 .collect();
             d.dedup();
-            let pairs: Vec<(usize, usize)> = (0..d.len())
-                .flat_map(|a| ((a + 1)..d.len()).map(move |b| (d[a], d[b])))
-                .collect();
+            let mut pairs = Vec::new();
+            for (i, &a) in d.iter().enumerate() {
+                for &b in &d[i + 1..] {
+                    pairs.push((a, b));
+                }
+            }
             crate::residency::cuda::share_lent_steps(&pairs);
         }
     }

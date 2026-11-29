@@ -918,10 +918,12 @@ impl Executor {
             // the first stage's GPU, and a cross-device copy of a step buffer mapped from the
             // lent slots' VRAM fails without that range's peer grant (#814).
             match self.stages[s].backend.device().discrete_cuda() {
-                Some(d) => {
+                Some(d) => unsafe {
                     crate::residency::cuda::copy_now_on(d, to, mail.entry(s, m), dst.nbytes())
-                }
-                None => crate::residency::cuda::copy_now(to, mail.entry(s, m), dst.nbytes()),
+                },
+                None => unsafe {
+                    crate::residency::cuda::copy_now(to, mail.entry(s, m), dst.nbytes())
+                },
             }
             .map_err(ext)
         }
