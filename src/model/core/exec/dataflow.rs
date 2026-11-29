@@ -913,9 +913,17 @@ impl Executor {
                     .map_err(ext);
             }
             // SAFETY: the stage's graph input (the stage is idle) and the entry stage `s - 1`'s
-            // thread filled before it reported micro-chunk `m` done.
-            unsafe { crate::residency::cuda::copy_now(to, mail.entry(s, m), dst.nbytes()) }
-                .map_err(ext)
+            // thread filled before it reported micro-chunk `m` done. Both sit on the stage's
+            // GPU, so run the copy on it: this is the engine thread, whose current device is
+            // the first stage's GPU, and a cross-device copy of a step buffer mapped from the
+            // lent slots' VRAM fails without that range's peer grant (#814).
+            match self.stages[s].backend.device().discrete_cuda() {
+                Some(d) => {
+                    crate::residency::cuda::copy_now_on(d, to, mail.entry(s, m), dst.nbytes())
+                }
+                None => crate::residency::cuda::copy_now(to, mail.entry(s, m), dst.nbytes()),
+            }
+            .map_err(ext)
         }
         #[cfg(not(feature = "cuda"))]
         {

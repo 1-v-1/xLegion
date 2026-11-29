@@ -3114,6 +3114,25 @@ impl Executor {
     /// stage starts its next micro-chunk once what it waits on is done ([`dataflow`]).
     pub fn set_dataflow(&mut self, on: bool) {
         self.dataflow = on;
+        // The hand-off copies also read and write step buffers mapped from the lent slots'
+        // VRAM, and not only between neighbours: a take runs with the engine thread's GPU
+        // current, and host-staged producer copies reach the residual with the next stage's.
+        // Every stage GPU's pair is recorded here, at setup, so every later lend maps its
+        // step buffers with the access granted on them (#814; without it the first long
+        // step failed with `cudaMemcpy: invalid argument`).
+        #[cfg(feature = "cuda")]
+        if on {
+            let mut d: Vec<usize> = self
+                .stages
+                .iter()
+                .filter_map(|s| s.backend.device().discrete_cuda())
+                .collect();
+            d.dedup();
+            let pairs: Vec<(usize, usize)> = (0..d.len())
+                .flat_map(|a| ((a + 1)..d.len()).map(move |b| (d[a], d[b])))
+                .collect();
+            crate::residency::cuda::share_lent_steps(&pairs);
+        }
     }
 
     /// With [`Self::set_dataflow`] on CUDA: peer access between neighbouring stages' GPUs, so
