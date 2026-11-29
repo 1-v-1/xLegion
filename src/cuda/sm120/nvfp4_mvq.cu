@@ -476,6 +476,12 @@ __global__ void __launch_bounds__(MV_THREADS, MINB) mv(const legion_nvfp4_mvq p)
             __syncthreads();
             if (threadIdx.x == 0) {
                 const int lim = q0 + rr + ns;
+                if (pq < lim && pj < nreg) {
+                    // The refills write the slots just read through the async proxy: order
+                    // those generic reads (the barrier's) before them, as nvfp4_a4_tma.cuh's
+                    // stage refill does.
+                    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                }
                 while (pq < lim && pj < nreg) {
                     issue_next();
                 }

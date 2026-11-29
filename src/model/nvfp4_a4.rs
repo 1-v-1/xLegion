@@ -1660,6 +1660,19 @@ pub(crate) unsafe fn sendable_shape(t: *const ffi::ggml_tensor) -> (usize, usize
     }
 }
 
+/// CUDA's limit on a grid's y and z dimensions.
+const MAX_GRID_Y: i64 = 65535;
+
+/// The token ranges `(first, count)` of the weighted-expert combine's launches: its grid has one
+/// y row per token, so more than [`MAX_GRID_Y`] tokens go in several launches. Every token is
+/// summed on its own (the slots in order), so the split changes no value.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn combine_chunks(n_tok: i64) -> impl Iterator<Item = (i64, i64)> {
+    (0..n_tok.max(0))
+        .step_by(MAX_GRID_Y as usize)
+        .map(move |t0| (t0, (n_tok - t0).min(MAX_GRID_Y)))
+}
+
 #[cfg(feature = "cuda")]
 pub(crate) use cuda::mul_mat_to;
 #[cfg(feature = "cuda")]
@@ -2550,21 +2563,24 @@ mod cuda {
         let y = unsafe { (dst.data as *mut u8).add(mid) } as *mut c_void;
         let scale = scale_ptr(dst, has_scale, 4);
         grouped(dst, scale, 2, y, out, weights.data as *const f32, stream)?;
-        // SAFETY: device pointers inside the node.
-        let code = unsafe {
-            legion_nvfp4_a4_combine_launch(
-                y as *const u16,
-                m,
-                n_used as i32,
-                n_tok,
-                dst.data as *mut f32,
-                stream,
-            )
-        };
-        match code {
-            0 => Ok(()),
-            e => Err(format!("nvfp4 a4 combine: CUDA error {e}")),
+        for (t0, nt) in combine_chunks(n_tok) {
+            // SAFETY: device pointers inside the node; tokens t0.. of the BF16 outputs
+            // ([n_tok][n_used][m]) and of the F32 output ([n_tok][m]).
+            let code = unsafe {
+                legion_nvfp4_a4_combine_launch(
+                    (y as *const u16).add((t0 * n_used * m) as usize),
+                    m,
+                    n_used as i32,
+                    nt,
+                    (dst.data as *mut f32).add((t0 * m) as usize),
+                    stream,
+                )
+            };
+            if code != 0 {
+                return Err(format!("nvfp4 a4 combine: CUDA error {code}"));
+            }
         }
+        Ok(())
     }
 }
 

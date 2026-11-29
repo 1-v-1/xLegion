@@ -230,3 +230,27 @@ fn sum_quant_packs_a_strided_weight() {
     cpu.compute(&graph).unwrap();
     assert_eq!(plain.bytes(), packed.bytes());
 }
+
+#[test]
+fn combine_chunks_keep_every_launch_inside_grid_y() {
+    let chunks = |n: i64| combine_chunks(n).collect::<Vec<_>>();
+    assert!(chunks(0).is_empty());
+    assert_eq!(chunks(1), [(0, 1)]);
+    assert_eq!(chunks(65535), [(0, 65535)]);
+    assert_eq!(chunks(65536), [(0, 65535), (65535, 1)]);
+    assert_eq!(chunks(65537), [(0, 65535), (65535, 2)]);
+    assert_eq!(chunks(2 * 65535), [(0, 65535), (65535, 65535)]);
+    // The ranges cover every token once, in order, each within the y limit.
+    for n in [3, 65534, 65535, 65536, 65537, 131071, 200_000] {
+        let mut next = 0;
+        for (t0, nt) in combine_chunks(n) {
+            assert_eq!(t0, next);
+            assert!(
+                (1..=MAX_GRID_Y).contains(&nt),
+                "{n} tokens: a launch of {nt}"
+            );
+            next = t0 + nt;
+        }
+        assert_eq!(next, n);
+    }
+}
