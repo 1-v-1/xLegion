@@ -222,7 +222,7 @@ mod gpu {
     struct On;
     impl On {
         fn here() -> Option<On> {
-            if !crate::model::wgmma_gemm::supported() {
+            if !crate::model::wgmma_gemm::supported().expect("Hopper capability query failed") {
                 eprintln!("skipped: needs a GPU of compute capability 9.0 and an sm_90a build");
                 return None;
             }

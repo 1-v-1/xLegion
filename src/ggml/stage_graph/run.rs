@@ -1031,7 +1031,10 @@ impl Run<'_> {
                     super::topo::log_copies(dev, nodes, made, left);
                 }
                 // Updates pair only captures with their cluster kernels at the same nodes.
-                clusters = cluster_nodes::key(graph, dev);
+                // A failed probe must never turn an unknown cluster layout into key zero and
+                // reuse a mismatched graph. Keep the error instead of attempting recovery.
+                clusters = cluster_nodes::key(graph, dev)
+                    .unwrap_or_else(|e| panic!("stage graph cluster query: {e}"));
             }
             if stats::logging() && big {
                 super::topo::note_capture(dev, sig::of(graph));

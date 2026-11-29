@@ -432,21 +432,27 @@ pub(super) fn check_exec(exec: &Executor, host_tier: bool) -> Result<(), LoadErr
 
 /// Rank 0: connects to the other ranks once they have loaded and makes `exec` lead them.
 /// Returns the KV blocks every rank keeps (the fewest of any) and the pinned exchange buffers
-/// made at load ([`tp_net::presize_buffers`]).
+/// made at load ([`tp_net::presize_buffers`]), and each other rank's router miss as its hello
+/// said ([`Reply::Hello`], by rank; #1183).
 pub(super) fn lead(
     exec: &mut Executor,
     start: Start,
     n_blocks: usize,
-) -> Result<(usize, Option<tp_net::Presized>), LoadError> {
+) -> Result<RankHellos, LoadError> {
     let n_layer = exec.model().hp.n_layer;
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
     let image_step = exec.image_step();
     // Every rank's steps must read the `--dense-fp8` copies as rank 0's do (#1183).
     let dense = exec.model().dense_fp8_mode();
     let mut blocks = n_blocks;
-    let hello = |r: Result<Reply, String>, to: usize, blocks: &mut usize| match r {
-        Ok(Reply::Hello { n_blocks }) => {
+    let mut misses = Vec::new();
+    let mut hello = |r: Result<Reply, String>, to: usize, blocks: &mut usize| match r {
+        Ok(Reply::Hello {
+            n_blocks,
+            router_miss,
+        }) => {
             *blocks = (*blocks).min(n_blocks as usize);
+            misses.push((to, router_miss));
             Ok(())
         }
         Ok(r) => Err(device(format!("rank {to} answered hello with {r:?}"))),
@@ -518,8 +524,16 @@ pub(super) fn lead(
         kv_cache_tokens = blocks * crate::model::core::KV_BLOCK,
         "tensor parallelism over machines: rank 0 leads"
     );
-    Ok((blocks, presized))
+    Ok((blocks, presized, misses))
 }
+
+/// What [`lead`] returns: the KV blocks every rank keeps, the pinned exchange buffers and the
+/// other ranks' router misses (by rank).
+pub(super) type RankHellos = (
+    usize,
+    Option<tp_net::Presized>,
+    Vec<(usize, Option<String>)>,
+);
 
 /// This rank's part of [`tp_net::presize_buffers`] (#1133), logged.
 fn presize(comm: &tp_net::Comm) -> Result<Option<tp_net::Presized>, String> {
@@ -873,7 +887,12 @@ fn handle(
                 kv_cache_tokens = n * crate::model::core::KV_BLOCK,
                 "tensor parallelism over machines: rank 0 says hello"
             );
-            Reply::Hello { n_blocks: n as u32 }
+            // Rank 0 folds a prompt's last part into the grid's step only where every rank's
+            // routers take Legion's kernel (#1183).
+            Reply::Hello {
+                n_blocks: n as u32,
+                router_miss: exec.model().legion_router_miss(),
+            }
         }
         Request::TpStep {
             groups,

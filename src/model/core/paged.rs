@@ -14,7 +14,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -73,6 +73,82 @@ fn verify_split(n_tok: usize) -> bool {
     true
 }
 
+/// The fixed split's run in key blocks, 0 off ([`set_verify_split_keys`]).
+static VERIFY_SPLIT_BLOCKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether graphs built from now on run the attention of groups of 2 to
+/// [`VERIFY_SPLIT_TOKENS`] tokens per sequence (speculative verify steps) on sm_80+ GPUs split
+/// over the keys at fixed places: every `keys` keys from position 0 (a multiple of 64; 0 off;
+/// `legion serve --paged-verify-split-keys`, #1133). A verify step of one sequence is a few
+/// CTAs, each walking the whole context; split, a 64K context fills the GPU. Each run's (max,
+/// sum, unnormalized output) is computed by the group's kernel (the quad kernel where
+/// [`verify_grid_kind`] picks a wide-grid kernel, else `paged_prefill_mma`, the same bits) and
+/// the runs are merged in order. A row whose visible keys lie in one run (contexts under `keys`)
+/// gets the default's bits; a longer one other bits, but the same whatever the batch, since its
+/// runs depend on its position only. Not for pools with a host tier; ignored on sm_70 / sm_75.
+pub fn set_verify_split_keys(keys: usize) {
+    VERIFY_SPLIT_BLOCKS.store(keys / KV_BLOCK, Ordering::Relaxed);
+}
+
+/// [`set_verify_split_keys`] for the calling thread's graphs and launches only (benches and
+/// tests); `None` follows the process's switch again.
+pub fn set_verify_split_keys_here(keys: Option<usize>) {
+    SPLIT_KEYS_HERE.with(|c| c.set(keys));
+}
+
+/// The fixed split's run in key blocks for a group of `n_tok` tokens per sequence on the
+/// current device ([`set_verify_split_keys`]); `None` where it does not apply.
+fn fixed_split_blocks(n_tok: usize) -> Option<usize> {
+    let f = SPLIT_KEYS_HERE.with(|c| c.get()).map_or_else(
+        || VERIFY_SPLIT_BLOCKS.load(Ordering::Relaxed),
+        |k| k / KV_BLOCK,
+    );
+    (f > 0 && (2..=VERIFY_SPLIT_TOKENS).contains(&n_tok) && quant_ok()).then_some(f)
+}
+
+/// The scratch of a group under the fixed split ([`set_verify_split_keys`]) over a table of
+/// `table_width` blocks a sequence; `None` where it does not apply ([`fixed_runs_shape`]).
+pub fn fixed_split_shape(
+    d: i64,
+    n_head: i64,
+    n_tok: usize,
+    n_seqs: usize,
+    table_width: usize,
+) -> Option<[i64; 4]> {
+    let f = fixed_split_blocks(n_tok)?;
+    Some(fixed_runs_shape(f, d, n_head, n_tok, n_seqs, table_width))
+}
+
+/// The most blocks a CUDA launch takes on its grid's z axis: the fixed split's launches put
+/// `n_seqs × runs` there.
+const MAX_GRID_Z: usize = 65_535;
+
+/// Whether `n_seqs` sequences of `runs` runs each fit one fixed-split launch's grid
+/// ([`MAX_GRID_Z`]); groups that do not run unsplit (the default's bits).
+fn fixed_runs_fit(runs: usize, n_seqs: usize) -> bool {
+    runs.saturating_mul(n_seqs) <= MAX_GRID_Z
+}
+
+/// The scratch for runs of `f` key blocks over a table of `table_width` blocks a sequence:
+/// `[d + 2, runs, n_head, n_tok × n_seqs]`, a slot per run of the table, or the placeholder
+/// (no split, the default's bits) where the table is one run or the runs of all sequences do
+/// not fit one launch's grid ([`fixed_runs_fit`]).
+fn fixed_runs_shape(
+    f: usize,
+    d: i64,
+    n_head: i64,
+    n_tok: usize,
+    n_seqs: usize,
+    table_width: usize,
+) -> [i64; 4] {
+    match table_width.div_ceil(f.max(1)) {
+        runs @ 2.. if fixed_runs_fit(runs, n_seqs) => {
+            [d + 2, runs as i64, n_head, (n_tok * n_seqs) as i64]
+        }
+        _ => [1, 1, 1, 1],
+    }
+}
+
 /// Whether small groups with heads of 512 at 8 query heads a kv head take the warp-pair kernel
 /// ([`set_d512_pair`]).
 static D512_PAIR: AtomicBool = AtomicBool::new(false);
@@ -95,8 +171,9 @@ pub fn set_d512_pair(on: bool) {
 }
 
 /// [`set_d512_pair`] for the calling thread's launches (benches): `Some(0)` `paged_prefill_mma`,
-/// `Some(1)` the pair kernel for every group it covers, `Some(-1)` [`d512_pair`]'s pick; `None`
-/// follows [`set_d512_pair`] again.
+/// `Some(n)` the pair kernel with `n` tokens a CTA (1, 2 or 4; any other positive `n` 4) for
+/// every group it covers, `Some(-1)` [`d512_pair_tokens`]'s pick; `None` follows
+/// [`set_d512_pair`] again.
 pub fn set_d512_pair_here(mode: Option<i32>) {
     PAIR_HERE.with(|c| c.set(mode));
 }
@@ -109,9 +186,30 @@ pub fn d512_pair(n_tok: usize, n_seqs: usize, n_head_kv: usize, sms: usize) -> b
     n_tok >= 2 && sms > 0 && n_tok.div_ceil(4) * n_head_kv * n_seqs <= sms
 }
 
-/// The launch's `d512_pair` ([`set_d512_pair`]): 0 unless the group has heads of 512 at 8 query
-/// heads a kv head in a cache that is not compact, more than one token per sequence and no
-/// split over the key blocks.
+/// The warp-pair kernel's tokens a CTA for a group ([`d512_pair`]'s arguments), 0 where the group
+/// does not take it (#1161). A CTA has a warp pair per token (a token's 8 query heads), so at 4
+/// tokens a CTA a verify step of one sequence is only `ceil(n_tok / 4) × n_head_kv` CTAs, each
+/// walking the whole context: 8 on a GB10's 48 SMs at 8 tokens and Gemma 4 31B's 4 kv heads.
+/// Two tokens a CTA where that grid still fits one wave, else 4: on a GB10 at one sequence a call
+/// of 2-16 tokens runs 11-14% faster at 8K-64K keys (3.66 -> 3.22 ms at 8 tokens and 64K),
+/// even at 2 tokens, where both grids are 4 CTAs; at 4 sequences of 2-4 tokens both take the
+/// same time. One token a CTA is no faster than 4 at 4-8 tokens (the calls read the cache at
+/// about the same rate) and loses past one wave, so the pick never takes it. A pair's work
+/// depends only on its token's columns, so every choice gives the same bits.
+pub fn d512_pair_tokens(n_tok: usize, n_seqs: usize, n_head_kv: usize, sms: usize) -> usize {
+    if !d512_pair(n_tok, n_seqs, n_head_kv, sms) {
+        return 0;
+    }
+    if n_tok.div_ceil(2) * n_head_kv * n_seqs <= sms {
+        2
+    } else {
+        4
+    }
+}
+
+/// The launch's `d512_pair` ([`set_d512_pair`]), the pair kernel's tokens a CTA (1, 2 or 4): 0
+/// unless the group has heads of 512 at 8 query heads a kv head in a cache that is not compact,
+/// more than one token per sequence and no split over the key blocks.
 #[cfg(feature = "cuda")]
 fn d512_pair_for(
     d: usize,
@@ -132,9 +230,11 @@ fn d512_pair_for(
     {
         -1 => {
             let sms = crate::hw::per_device::current().map_or(0, crate::hw::per_device::sm_count);
-            i32::from(d512_pair(n_tok, n_seqs, n_head_kv, sms.max(0) as usize))
+            d512_pair_tokens(n_tok, n_seqs, n_head_kv, sms.max(0) as usize) as i32
         }
-        m => i32::from(m > 0),
+        m if m <= 0 => 0,
+        m @ (1 | 2) => m,
+        _ => 4,
     }
 }
 
@@ -181,6 +281,8 @@ thread_local! {
     static GRID_HERE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     /// The calling thread's warp-pair prefetch ([`set_d512_prefetch_here`]).
     static PF_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The calling thread's fixed split, in keys ([`set_verify_split_keys_here`]).
+    static SPLIT_KEYS_HERE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the warp-pair kernel prefetches its keys' pages in the calling thread's launches
@@ -190,7 +292,7 @@ pub fn set_d512_prefetch_here(on: Option<bool>) {
 }
 
 /// The launch's `prefetch` (#689 r20): 1 where the group runs on the warp-pair kernel
-/// (`d512_pair` 1) and [`set_d512_prefetch_here`] says so, else by default with at most
+/// (`d512_pair` > 0) and [`set_d512_prefetch_here`] says so, else by default with at most
 /// [`D512_PREFETCH_SEQS`] sequences. On a GB10 a cold call of Gemma 4 31B's global attention at
 /// one sequence runs 8-10% faster with it from 32K keys on, while 4 sequences' pages at once
 /// run up to 8% slower.
@@ -449,6 +551,101 @@ fn build<'a>(
         args.push(s);
     }
     ctx.external_with(&PAGED_ATTN, types::F32, q.ne(), &args, &params)
+}
+
+/// Parameter index of a part's cut ([`attention_parts`]).
+const P_CUT: usize = 8;
+/// Parameter index of the part: 1 or 2 ([`attention_parts`]); 0 for every other node.
+const P_PART: usize = 9;
+
+/// [`attention_tiered`] of a prompt group of one sequence (no window, not a ring, no tier) in
+/// two nodes with the one node's bits (#1133): rows `0..n0` of the first node's output are
+/// written when the first runs, rows `n0..` of the second's (a view of the first's, written in
+/// place) when the second does, so a reader of the first rows runs while the second computes.
+/// Both nodes hold the whole group's query, so every choice the launch makes from the group
+/// (the kernel, its tiles) is the one node's.
+///
+/// On CUDA: the first launch runs the tokens before the first multiple of the
+/// kernel's tokens per CTA from `n0` on, the second the rest, each through the CTAs the one
+/// launch runs for them (`legion_paged_attn_launch_part`); where the group would not take
+/// `paged_prefill_mma` or `paged_prefill_qm` whole, the first is the one launch and the second
+/// nothing. On the CPU each row is its own sum: the first `0..n0`, the second the rest.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_parts<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    table: Tensor<'a>,
+    n_past: Tensor<'a>,
+    scratch: Tensor<'a>,
+    scale: f32,
+    n0: i64,
+) -> [Tensor<'a>; 2] {
+    let args = [q, k, v, table, n_past, scratch];
+    let mut params = [0i32; P_PART + 1];
+    params[0] = scale.to_bits() as i32;
+    params[P_CUT] = n0.clamp(0, i32::MAX as i64) as i32;
+    params[P_PART] = 1;
+    let first = ctx.external_with(&PAGED_ATTN, types::F32, q.ne(), &args, &params);
+    params[P_PART] = 2;
+    let second = ctx.external_inplace(&PAGED_ATTN, first, &args, &params);
+    [first, second]
+}
+
+/// Parameter index of an [`attention_quant`] node's mark (1) on a node of the whole op (part
+/// 0): a part's cut ([`P_CUT`]) otherwise, the op's parameters having no slot to spare.
+const P_QUANT: usize = P_CUT;
+
+/// The attention output `o` (F32 `[d × n_head, n]`) quantized for a Q4_0 prompt matmul of `k =
+/// d × n_head` ([`crate::model::q40_mm::mul_mat_q`] of `n` columns), where `o` is the reshape of
+/// one node of the whole op without image spans, a compact cache or a split scratch: the op's
+/// node again, I8, of [`crate::model::q40_mm::quant_bytes`] bytes of the quantization, then the
+/// F32 output. The prompt kernels that take such a group (`paged_prefill_qm`, and
+/// `paged_prefill_mma` in one launch) write the quantization from their output fragments, the
+/// bytes the matmul's own quantization writes from the F32 output, in place of that output;
+/// after any other launch the op quantizes its F32 output so. `None` for any other `o`.
+pub fn attention_quant<'a>(ctx: &'a Context, o: Tensor<'a>) -> Option<Tensor<'a>> {
+    // SAFETY: a valid node; its sources are null or valid tensors of `ctx`.
+    unsafe {
+        let r = o.raw();
+        let a = (*r).src[0];
+        if (*r).op != ffi::ggml_op_GGML_OP_RESHAPE
+            || a.is_null()
+            || !crate::ggml::op_of(a).is_some_and(|op| std::ptr::eq(op, &PAGED_ATTN))
+        {
+            return None;
+        }
+        let params = crate::ggml::external_params(&*a);
+        // The split scratch, a compact cache's head stride, image spans, a part.
+        if params[5..].iter().any(|&p| p != 0) || o.ty() != types::F32 {
+            return None;
+        }
+        let q = &*(*a).src[0];
+        let (k, n) = (q.ne[0] * q.ne[1], q.ne[2] * q.ne[3]);
+        // The quantization's CTAs take 256 values of a column each.
+        if o.ne() != [k, n, 1, 1] || k % 256 != 0 {
+            return None;
+        }
+        let args: Vec<Tensor<'a>> = (*a)
+            .src
+            .iter()
+            .take_while(|s| !s.is_null())
+            .map(|&s| ctx.wrap(s))
+            .collect();
+        let mut p = params.to_vec();
+        p[P_QUANT] = 1;
+        let bytes = crate::model::q40_mm::quant_bytes(k, n) + (k * n) as usize * 4;
+        Some(ctx.external_with(&PAGED_ATTN, types::I8, [bytes as i64, 1, 1, 1], &args, &p))
+    }
+}
+
+/// The cut of a group of `n_tok` tokens in two launches ([`attention_parts`]) whose kernel
+/// takes `qt` tokens per CTA, asked for at token `n0`: the first multiple of `qt` from `n0` on,
+/// at most `n_tok`: the rule of `launch_part` in `src/cuda/paged_attn/common.cuh`, for tests.
+#[cfg(test)]
+fn cut(n_tok: usize, qt: usize, n0: usize) -> usize {
+    n0.div_ceil(qt.max(1)).saturating_mul(qt.max(1)).min(n_tok)
 }
 
 /// [`attention_tiered`] where image tokens see past their position (Gemma 4's sliding-window
@@ -753,6 +950,13 @@ struct Operands {
     split: Option<(*mut f32, usize)>,
     /// The image spans ([`attention_spans`]): `[n_tok, n_seqs]`.
     span: Option<*const i32>,
+    /// A part of a group in two nodes ([`attention_parts`]): 1 or 2, 0 for the whole op.
+    part: usize,
+    /// The part's cut ([`attention_parts`]'s `n0`).
+    cut: usize,
+    /// An [`attention_quant`] node: its bytes, the output's quantization (`d × n_head` values
+    /// a column, `n_tok × n_seqs` columns) before the F32 output (`dst`).
+    quant: Option<*mut u8>,
 }
 
 impl Operands {
@@ -760,13 +964,21 @@ impl Operands {
     /// `dst` must be a node made by [`attention_tiered`].
     unsafe fn of(dst: &ffi::ggml_tensor) -> Self {
         unsafe {
-            let src = |i: usize| &*dst.src[i];
+            let params = crate::ggml::external_params(dst);
+            // The second part's src 0 is the first part's node it writes in place.
+            let part = params[P_PART].max(0) as usize;
+            let base = usize::from(part == 2);
+            let src = |i: usize| &*dst.src[base + i];
             let (q, k, v, table, n_past, scratch) =
                 (src(0), src(1), src(2), src(3), src(4), src(5));
-            let params = crate::ggml::external_params(dst);
             let d = q.ne[0] as usize;
             let compact = params[6] > 0;
             let head_stride = if compact { params[6] as usize } else { d };
+            let quant = (part == 0 && params[P_QUANT] > 0).then_some(dst.data as *mut u8);
+            let quant_len = match quant {
+                Some(_) => crate::model::q40_mm::quant_bytes(q.ne[0] * q.ne[1], q.ne[2] * q.ne[3]),
+                None => 0,
+            };
             Self {
                 d,
                 n_head: q.ne[1] as usize,
@@ -789,7 +1001,7 @@ impl Operands {
                 n_past: n_past.data as *const i32,
                 scratch: scratch.data as *mut f32,
                 max_split: scratch.ne[1] as usize,
-                dst: dst.data as *mut f32,
+                dst: (dst.data as *mut u8).add(quant_len) as *mut f32,
                 scale: f32::from_bits(params[0] as u32),
                 window: params[1] as usize,
                 ring: params[2] as usize,
@@ -812,6 +1024,13 @@ impl Operands {
                     (t.data as *mut f32, t.ne.iter().product::<i64>() as usize)
                 }),
                 span: (params[7] > 0).then(|| src(params[7] as usize).data as *const i32),
+                part,
+                cut: if part > 0 {
+                    params[P_CUT].max(0) as usize
+                } else {
+                    0
+                },
+                quant,
             }
         }
     }
@@ -842,10 +1061,31 @@ unsafe fn cpu_paged_attn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let mut q = vec![0f32; o.d];
         let mut scores = Vec::new();
         let mut out = vec![0f32; o.d];
-        for row in (ith..rows).step_by(nth) {
+        // A part's tokens ([`attention_parts`]): every row is its own sum, so any cut.
+        let cut = o.cut.min(o.n_tok);
+        let tokens = match o.part {
+            1 => 0..cut,
+            2 => cut..o.n_tok,
+            _ => 0..o.n_tok,
+        };
+        // An [`attention_quant`] node: each thread's columns (tokens) whole, then their
+        // quantization below.
+        let cols = o.n_seqs * o.n_tok;
+        let mine: Box<dyn Iterator<Item = usize>> = match o.quant {
+            Some(_) => Box::new(
+                (ith..cols)
+                    .step_by(nth)
+                    .flat_map(|c| c * o.n_head..(c + 1) * o.n_head),
+            ),
+            None => Box::new((ith..rows).step_by(nth)),
+        };
+        for row in mine {
             let h = row % o.n_head;
             let t = row / o.n_head % o.n_tok;
             let s = row / (o.n_head * o.n_tok);
+            if !tokens.contains(&t) {
+                continue;
+            }
             let kvh = h / g;
             q.copy_from_slice(std::slice::from_raw_parts(
                 o.q.add(s * o.q_nb[3] + t * o.q_nb[2] + h * o.q_nb[1]) as *const f32,
@@ -912,6 +1152,16 @@ unsafe fn cpu_paged_attn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             }
             std::slice::from_raw_parts_mut(o.dst.add(row * o.d), o.d).copy_from_slice(&out);
         }
+        if let Some(buf) = o.quant {
+            use crate::model::q40_mm;
+            let k = o.d * o.n_head;
+            let n_pad = q40_mm::n_padded(cols as i64) as usize;
+            for c in (ith..cols).step_by(nth) {
+                let (q, d) = q40_mm::quantize_col(std::slice::from_raw_parts(o.dst.add(c * k), k));
+                q40_mm::put_col(buf, k, n_pad, c, &q, &d);
+            }
+            q40_mm::zero_pad_cols(buf, k, cols, n_pad, ith, nth);
+        }
     }
 }
 
@@ -960,8 +1210,9 @@ struct LaunchParams {
     /// With `split`: every row of a 2-16-token group split over the key blocks, the weights of
     /// this many blocks at a time ([`wmma_split_plan`]); 0: the last token's rows only.
     vsplit_chunk: i32,
-    /// Heads of 512 at 8 query heads a kv head on sm_80+: 1 runs the group on the warp-pair
-    /// prefill kernel ([`d512_pair_for`]); 0: `paged_prefill_mma`.
+    /// Heads of 512 at 8 query heads a kv head on sm_80+: 1, 2 or 4 runs the group on the
+    /// warp-pair prefill kernel with that many tokens a CTA ([`d512_pair_for`]); 0:
+    /// `paged_prefill_mma`.
     d512_pair: i32,
     /// Heads of 256 at 6 query heads a kv head on sm_80+: 1 runs the group on the pair kernel, 2 on
     /// the quad kernel ([`verify_grid_for`]); 0: `paged_prefill_mma`.
@@ -971,6 +1222,20 @@ struct LaunchParams {
     /// Each token's last visible key past its position ([`attention_spans`], #1217); null:
     /// causal.
     span: *const i32,
+    /// Tokens of the step before this launch's first (a later part of a group in two
+    /// launches, [`attention_parts`]); 0 for every other launch.
+    q_off: i32,
+    /// With `max_split > 1`: the fixed split's run in key blocks ([`set_verify_split_keys`]);
+    /// 0: `max_split` even runs of each tile's blocks.
+    split_fixed: i32,
+    /// Non-null ([`attention_quant`]): the output's [`crate::model::q40_mm`] quantization, its
+    /// blocks, written in place of `dst` by the launches that count in
+    /// `legion_paged_attn_oq_launches`.
+    oq: *mut i32,
+    /// Its scales.
+    od: *mut f32,
+    /// Its padded columns ([`crate::model::q40_mm::n_padded`]).
+    oq_npad: i32,
 }
 
 /// The kernels' code for a cache type (`LEGION_KV_*` in paged_attn.cu), if they read it.
@@ -987,6 +1252,12 @@ pub(crate) fn kernel_type(ty: ffi::ggml_type) -> Option<i32> {
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
     fn legion_paged_attn_launch(p: *const LaunchParams, stream: *mut c_void) -> i32;
+    fn legion_paged_attn_launch_part(
+        p: *const LaunchParams,
+        n0: i32,
+        part: i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn legion_paged_attn_piece(
         p: *const LaunchParams,
         hbm_blocks: i32,
@@ -1005,6 +1276,79 @@ unsafe extern "C" {
     fn legion_paged_attn_vsplit_launches() -> i64;
     fn legion_paged_attn_set_qm(on: i32, this_thread: i32);
     fn legion_paged_attn_qm_launches() -> i64;
+    fn legion_paged_attn_oq_launches() -> i64;
+    #[cfg(test)]
+    fn legion_paged_attn_part_launches() -> i64;
+    fn legion_paged_attn_part_info(out: *mut i32);
+}
+
+/// Why a group of [`attention_parts`] ran as the one launch, where the op decides it (the
+/// launch's own reasons are `LEGION_PART_*` in `src/cuda/paged_attn/common.cuh`, 1-14).
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy)]
+enum PartWhy {
+    Tier = 20,
+    Spans,
+    SplitScratch,
+    Hopper,
+}
+
+/// [`attention_parts`]'s outcome as `legion_paged_attn_part_info` gives it (0 or why it ran
+/// as one launch, the kernel, the cut) in words.
+#[cfg(feature = "cuda")]
+fn part_outcome(n_tok: usize, [why, kernel, cut]: [i32; 3]) -> String {
+    if why == 0 {
+        let kernel = match kernel {
+            2 => "paged_prefill_qm (ping-pong)",
+            1 => "paged_prefill_qm",
+            _ => "paged_prefill_mma",
+        };
+        return format!(
+            "a prompt group of {n_tok} tokens ran as two launches of {kernel}, cut at token {cut}"
+        );
+    }
+    let reason = match why {
+        1 => "a compact cache",
+        2 => "one token",
+        3 => "more than one sequence",
+        4 => "a query offset",
+        5 => "no sm_80+ prefill kernel",
+        6 => "the m8n8k4 kernel",
+        7 => "the FMA kernel",
+        8 => "a split over the key blocks",
+        9 | 21 => "image spans",
+        10 => "host-tier pieces",
+        11 | 22 => "a split scratch",
+        12 => "the wide-grid kernel",
+        13 => "the warp-pair kernel",
+        20 => "a host tier",
+        23 => "--hopper-attn",
+        _ => "unknown",
+    };
+    format!("a prompt group of {n_tok} tokens ran as one launch ({reason})")
+}
+
+/// Logs [`part_outcome`] the first time each outcome (each reason, each kernel) shows up.
+#[cfg(feature = "cuda")]
+fn log_part(n_tok: usize, info: [i32; 3]) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let key = if info[0] == 0 {
+        40 + info[1].clamp(0, 2)
+    } else {
+        info[0].clamp(1, 39)
+    };
+    let bit = 1u64 << key;
+    if SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        tracing::info!("attention parts (#1133): {}", part_outcome(n_tok, info));
+    }
+}
+
+/// Parts of groups in two launches ([`attention_parts`]) launched as parts from the calling
+/// thread so far (tests).
+#[cfg(all(test, feature = "cuda"))]
+fn part_launches() -> i64 {
+    // SAFETY: reads a thread-local counter.
+    unsafe { legion_paged_attn_part_launches() }
 }
 
 /// Prefill groups with heads of 256 on compute capability 12.x devices (a DGX Spark's GB10, RTX
@@ -1102,6 +1446,14 @@ pub fn set_ffma_prefill(on: bool) {
     let _ = on;
 }
 
+/// Launches from the calling thread so far that wrote an [`attention_quant`] node's
+/// quantization (tests).
+#[cfg(all(test, feature = "cuda"))]
+fn oq_launches() -> i64 {
+    // SAFETY: reads a thread-local counter.
+    unsafe { legion_paged_attn_oq_launches() }
+}
+
 /// [`set_ffma_prefill`] for launches from the calling thread only, on any GPU (tests).
 #[cfg(all(test, feature = "cuda"))]
 fn set_ffma_prefill_here(on: bool) {
@@ -1151,6 +1503,35 @@ fn m884_launches() -> i64 {
 
 #[cfg(feature = "cuda")]
 unsafe fn cuda_paged_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `attention`, all tensors in device memory of the stream's device.
+    let o = unsafe { Operands::of(dst) };
+    let Some(buf) = o.quant else {
+        // SAFETY: the caller's.
+        return unsafe { cuda_paged_attn_launches(dst, stream) };
+    };
+    // SAFETY: as above.
+    let before = unsafe { legion_paged_attn_oq_launches() };
+    unsafe { cuda_paged_attn_launches(dst, stream) }?;
+    // SAFETY: as above.
+    if unsafe { legion_paged_attn_oq_launches() } != before {
+        return Ok(());
+    }
+    // No launch wrote the quantization (an [`attention_quant`] node another kernel ran): the
+    // matmul's own quantization of the F32 output after it.
+    let (k, n) = ((o.d * o.n_head) as i64, (o.n_tok * o.n_seqs) as i64);
+    // SAFETY: the node's F32 output and its quantization's bytes before it.
+    unsafe { crate::model::q40_mm::cuda::quantize_f32(o.dst, k, k, n, buf, stream) }
+}
+
+/// [`cuda_paged_attn`]'s launches of the attention.
+///
+/// # Safety
+/// As [`cuda_paged_attn`]'s.
+#[cfg(feature = "cuda")]
+unsafe fn cuda_paged_attn_launches(
+    dst: &ffi::ggml_tensor,
+    stream: *mut c_void,
+) -> Result<(), String> {
     // SAFETY: a node made by `attention`, all tensors in device memory of the stream's device.
     let o = unsafe { Operands::of(dst) };
     if !qm_pingpong() {
@@ -1207,7 +1588,21 @@ unsafe fn cuda_paged_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         verify_grid: 0,
         prefetch: 0,
         span: o.span.unwrap_or(std::ptr::null()),
+        q_off: 0,
+        split_fixed: 0,
+        oq: std::ptr::null_mut(),
+        od: std::ptr::null_mut(),
+        oq_npad: 0,
     };
+    if let Some(buf) = o.quant {
+        // The blocks (32 bytes a block of 32 values), then the scales (4 bytes a block).
+        let (k, n) = ((o.d * o.n_head) as i64, (o.n_tok * o.n_seqs) as i64);
+        let scales = crate::model::q40_mm::quant_bytes(k, n) / 36 * 32;
+        p.oq = buf as *mut i32;
+        // SAFETY: within the node's quantization bytes.
+        p.od = unsafe { buf.add(scales) } as *mut f32;
+        p.oq_npad = crate::model::q40_mm::n_padded(n) as i32;
+    }
     // Image spans (#1217): the plain prefill kernels read them, none of the variants.
     let spans = o.span.is_some() && o.n_tok > 1;
     if spans {
@@ -1217,6 +1612,21 @@ unsafe fn cuda_paged_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     // it (split_scratch_shape); the placeholder and a tier's scratch have one split.
     if o.n_tok > 1 && o.scratch_len < (o.d + 2) * o.max_split * o.n_head * o.n_tok * o.n_seqs {
         p.max_split = 1;
+    }
+    // The fixed split (--paged-verify-split-keys): its scratch has a slot per run of the
+    // table's blocks (fixed_split_shape). A ring table's positions run past its entries, so a
+    // sliding-window layer's group runs unsplit (the default's bits).
+    if p.max_split > 1
+        && let Some(f) = fixed_split_blocks(o.n_tok)
+    {
+        if o.ring == 0
+            && o.table_width.div_ceil(f) == p.max_split as usize
+            && fixed_runs_fit(p.max_split as usize, o.n_seqs)
+        {
+            p.split_fixed = f as i32;
+        } else {
+            p.max_split = 1;
+        }
     }
     p.d512_pair = d512_pair_for(
         o.d,
@@ -1228,6 +1638,8 @@ unsafe fn cuda_paged_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         p.max_split,
     );
     p.prefetch = d512_prefetch_for(p.d512_pair, o.n_seqs);
+    // Under the fixed split, verify_grid > 0 runs the runs on the quad kernel (the same bits as
+    // paged_prefill_mma's split), so the pick is made as for the unsplit group.
     p.verify_grid = verify_grid_for(
         o.d,
         o.n_head,
@@ -1235,7 +1647,7 @@ unsafe fn cuda_paged_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         o.n_tok,
         o.n_seqs,
         o.compact,
-        p.max_split,
+        if p.split_fixed > 0 { 1 } else { p.max_split },
     );
     // A prefill group's last rows split over the key blocks, in runs of as many sequences as
     // the scratch holds (the kernel takes it on sm_70 / sm_75's WMMA path only, and not for
@@ -1289,6 +1701,38 @@ unsafe fn cuda_paged_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             k_cells: unsafe { (*dst.src[1]).ne[1] } as usize,
             v_cells: unsafe { (*dst.src[2]).ne[1] } as usize,
         };
+        // A part of a group in two nodes ([`attention_parts`]): the launch's part where nothing
+        // else takes the group (`--hopper-attn`, a split, spans), else the whole op in part 1.
+        if o.part > 0 {
+            let why = if o.tier.is_some() {
+                Some(PartWhy::Tier)
+            } else if spans {
+                Some(PartWhy::Spans)
+            } else if !p.split.is_null() {
+                Some(PartWhy::SplitScratch)
+            } else if hopper::enabled() {
+                Some(PartWhy::Hopper)
+            } else {
+                None
+            };
+            let Some(why) = why else {
+                // SAFETY: as below.
+                let rc = check(unsafe {
+                    legion_paged_attn_launch_part(&p, o.cut as i32, o.part as i32, stream)
+                });
+                if o.part == 1 && rc.is_ok() {
+                    let mut info = [0i32; 3];
+                    // SAFETY: writes three values the calling thread's launch left.
+                    unsafe { legion_paged_attn_part_info(info.as_mut_ptr()) };
+                    log_part(o.n_tok, info);
+                }
+                return rc;
+            };
+            if o.part == 2 {
+                return Ok(());
+            }
+            log_part(o.n_tok, [why as i32, -1, o.n_tok as i32]);
+        }
         // SAFETY: the op's parameters and pools, on the stream's device.
         if !spans && unsafe { hopper::run(&p, &shape, stream) }? {
             return Ok(());
@@ -1361,6 +1805,26 @@ pub fn reads_types(types: super::KvTypes) -> bool {
         || tq::reads(types)
 }
 
+/// Whether decode steps over a cache of `types` page where [`reads_types`] says the device's
+/// paged kernels do not take it for every step: q8_0 / q4_0 K and V (each, or F16 for one),
+/// with the model's `--paged-quant-decode` on (`on`, [`super::Model::set_quant_decode`]), CUDA.
+///
+/// On GPUs before sm_80 (#1214) decode steps (one token per sequence) then read the cache in
+/// place through the paged decode kernel, which dequantizes q8_0 and q4_0 on every GPU (sm_80+
+/// GPUs run it for their decode steps), instead of gathering every sequence's span to F16 and
+/// transposing V each step. Prompt steps keep the gather path, so prefill is unchanged; decode
+/// is not the default's bits (F32 dot products and an online softmax against the gather
+/// path's F16 matmuls).
+pub fn decode_reads_types(types: super::KvTypes, on: bool) -> bool {
+    use super::KvType::*;
+    cfg!(feature = "cuda")
+        && on
+        && !types.is_f16()
+        && matches!(types.k, F16 | Q8_0 | Q4_0)
+        && matches!(types.v, F16 | Q8_0 | Q4_0)
+        && !reads_types(types)
+}
+
 /// The cache types of an MTP head's own pool (its dense attention layer) next to a target cache
 /// of `types`, on a GPU (`gpu`) for a model with sparse attention (`sparse`, whose kernels read
 /// q8_0 / q4_0 on every GPU, #263): F16 where the paged kernels do not read `types` on this
@@ -1402,6 +1866,8 @@ mod d512_tests;
 #[cfg(all(test, feature = "cuda"))]
 mod ffma_tests;
 #[cfg(test)]
+mod fixed_split_tests;
+#[cfg(test)]
 mod granule_tests;
 pub mod grid_bench;
 #[cfg(test)]
@@ -1409,6 +1875,12 @@ mod grid_tests;
 pub mod hopper;
 #[cfg(all(test, feature = "cuda"))]
 mod m884_tests;
+#[cfg(test)]
+mod oq_tests;
+#[cfg(all(test, feature = "cuda"))]
+mod pair_tests;
+#[cfg(test)]
+mod parts_tests;
 pub mod qm_bench;
 #[cfg(test)]
 mod quant_tests;

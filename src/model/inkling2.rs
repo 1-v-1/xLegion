@@ -71,6 +71,130 @@ fn forced_route() -> Option<Vec<i32>> {
     FORCED_ROUTE.with(|r| r.borrow().clone())
 }
 
+/// [`experts_flags`]: the NVFP4 down projection's decode mv takes whole row tiles into L2
+/// ([`nvfp4_mm::mul_mat_id_with`]'s `tile`).
+const EXPERTS_TILE: u32 = 1;
+/// [`experts_flags`]: the NVFP4 down projection reads the gate and up rows' plan of the pairs
+/// and starts while SITU ends ([`nvfp4_mm::mul_mat_id_with`]'s `plan_of`).
+const EXPERTS_PLAN: u32 = 2;
+/// [`experts_flags`]: SITU stores an NVFP4 down projection's input as BF16 ([`ops::situ`]).
+const EXPERTS_BF16_ACT: u32 = 4;
+/// [`experts_flags`]: [`EXPERTS_TILE`] for the gate and up rows.
+const EXPERTS_TILE_GU: u32 = 8;
+/// [`experts_flags`]: without [`EXPERTS_TILE`], the NVFP4 down projection's decode mv takes
+/// whole row tiles into L2 one tile ahead ([`EXPERT_MV_T1`], #1221 r9).
+const EXPERTS_DOWN_T1: u32 = 16;
+/// [`experts_flags`] by default: the shared plan, the BF16 SITU and the down projection's
+/// one-ahead tile prefetch. On a DGX Spark (GB10) the two-ahead prefetches ([`EXPERTS_TILE`],
+/// [`EXPERTS_TILE_GU`]) gained nothing on Inkling-2-Mini (the down's cost 0.3-0.4 tok/s at
+/// decode); one ahead, the down's calls take 60 us instead of 65 (r9).
+const EXPERTS_DEFAULT: u32 = EXPERTS_PLAN | EXPERTS_BF16_ACT | EXPERTS_DOWN_T1;
+
+/// The down projection's decode mv by default ([`EXPERTS_DOWN_T1`], `t1` of [`EXPERT_MVS`]):
+/// 8 row tiles of 16 rows a CTA, as the plain mv's, each whole tile prefetched into L2 one tile
+/// ahead.
+const EXPERT_MV_T1: nvfp4_mm::GroupedMv = nvfp4_mm::GroupedMv {
+    rtw: 1,
+    rpt: 8,
+    sb: 16,
+    pft: 1,
+};
+
+/// How the routed NVFP4 experts run (#1221 r7), all the same bits: [`EXPERTS_TILE`],
+/// [`EXPERTS_PLAN`], [`EXPERTS_BF16_ACT`], [`EXPERTS_TILE_GU`] and [`EXPERTS_DOWN_T1`]
+/// (r9); [`EXPERTS_DEFAULT`] unless
+/// `LEGION_DEBUG_INK_EXPERTS=<mask>` takes others for A/B runs (0: as round 6).
+fn experts_flags() -> u32 {
+    static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let env = std::env::var("LEGION_DEBUG_INK_EXPERTS").ok();
+        experts_flags_of(env.as_deref())
+    })
+}
+
+/// Whether `Model::ink_mm_set` takes BF16 weights (#1221 r7, r9 at 2-8 tokens): unless
+/// `LEGION_DEBUG_INK_BF16_SET=0` (A/B runs: a node a product, as round 6).
+fn bf16_set() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEGION_DEBUG_INK_BF16_SET").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The Q8_0 attention sets', lone products' and head's warp layout on CUDA's deeper-load set
+/// kernel (#1221 r10, [`glm_ops::linear_set_deep`]): one row a warp and four loads a lane
+/// (about +1% GGUF decode on a GB10) unless `LEGION_DEBUG_INK_Q8_DEEP` names another for A/B
+/// runs (`r1u2`, `r2u2`, `r2u4`) or is `0` (round 9's linear_set_q8 sets and linear_mv_q8
+/// products). The same bits either way.
+fn q8_deep() -> Option<glm_ops::DeepQ8> {
+    static DEEP: std::sync::OnceLock<Option<glm_ops::DeepQ8>> = std::sync::OnceLock::new();
+    *DEEP.get_or_init(|| q8_deep_of(std::env::var("LEGION_DEBUG_INK_Q8_DEEP").ok().as_deref()))
+}
+
+/// [`q8_deep`]'s layout from the variable's value: unset or not a name, `r1u4`.
+fn q8_deep_of(v: Option<&str>) -> Option<glm_ops::DeepQ8> {
+    let deep = |rows, loads| Some(glm_ops::DeepQ8 { rows, loads });
+    match v.map(str::trim) {
+        Some("0") => None,
+        Some("r1u2") => deep(1, 2),
+        Some("r2u2") => deep(2, 2),
+        Some("r2u4") => deep(2, 4),
+        _ => deep(1, 4),
+    }
+}
+
+/// The grouped mv variants of the NVFP4 experts' one-token tiles an A/B run may pick (#1221 r9,
+/// [`expert_mv`]), all compiled for them (`mvg<1>` without the SwiGLU) and all the same bits:
+/// `pR` R row tiles of 16 rows a CTA (the default's p8), `wWpR` tiles of 16 * W rows, `sS`
+/// stages of S blocks (16 otherwise), `tT` whole row tiles prefetched T tiles ahead (t2 is
+/// `nvfp4_mm::DOWN_MV_TILE`, [`EXPERTS_TILE`]'s).
+pub(crate) const EXPERT_MVS: [(&str, nvfp4_mm::GroupedMv); 15] = {
+    const fn g(rtw: i32, rpt: i32, sb: i32, pft: i32) -> nvfp4_mm::GroupedMv {
+        nvfp4_mm::GroupedMv { rtw, rpt, sb, pft }
+    }
+    [
+        ("p1", g(1, 1, 16, 0)),
+        ("p2", g(1, 2, 16, 0)),
+        ("p4", g(1, 4, 16, 0)),
+        ("p8", g(1, 8, 16, 0)),
+        ("p16", g(1, 16, 16, 0)),
+        ("w2p2", g(2, 2, 16, 0)),
+        ("w2p4", g(2, 4, 16, 0)),
+        ("w4p1", g(4, 1, 16, 0)),
+        ("w4p2", g(4, 2, 16, 0)),
+        ("s24", g(1, 8, 24, 0)),
+        ("s40", g(1, 8, 40, 0)),
+        ("t1", g(1, 8, 16, 1)),
+        ("t2", g(1, 8, 16, 2)),
+        ("t1p4", g(1, 4, 16, 1)),
+        ("t1p16", g(1, 16, 16, 1)),
+    ]
+};
+
+/// The routed NVFP4 experts' grouped mv variant at one-token tiles for A/B runs (#1221 r9): the
+/// [`EXPERT_MVS`] name in `LEGION_DEBUG_INK_DOWN_MV` for the down projection,
+/// `LEGION_DEBUG_INK_GU_MV` for the gate and up rows; unset (or not a name), the default's
+/// ([`EXPERTS_DOWN_T1`]'s `t1` for the down, the plain `p8` for the gate and up rows).
+fn expert_mv(down: bool) -> Option<nvfp4_mm::GroupedMv> {
+    static MV: std::sync::OnceLock<[Option<nvfp4_mm::GroupedMv>; 2]> = std::sync::OnceLock::new();
+    MV.get_or_init(|| {
+        ["LEGION_DEBUG_INK_GU_MV", "LEGION_DEBUG_INK_DOWN_MV"]
+            .map(|var| expert_mv_of(std::env::var(var).ok().as_deref()))
+    })[down as usize]
+}
+
+/// [`expert_mv`] given the environment's value.
+pub(crate) fn expert_mv_of(env: Option<&str>) -> Option<nvfp4_mm::GroupedMv> {
+    let name = env?.trim();
+    EXPERT_MVS.iter().find(|(n, _)| *n == name).map(|&(_, g)| g)
+}
+
+/// [`experts_flags`] given the environment's value.
+pub(crate) fn experts_flags_of(env: Option<&str>) -> u32 {
+    const ALL: u32 =
+        EXPERTS_TILE | EXPERTS_PLAN | EXPERTS_BF16_ACT | EXPERTS_TILE_GU | EXPERTS_DOWN_T1;
+    env.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(EXPERTS_DEFAULT, |v| v & ALL)
+}
+
 /// The GGUF architecture name (llama.cpp's).
 pub const ARCH: &str = "inkling2_loop";
 /// The earlier GGUF layout's architecture name.
@@ -412,7 +536,7 @@ impl Arch for Ink2Params {
     ) -> Result<Option<Tensor<'a>>, ModelError> {
         let x = glm_ops::embed(ctx, m.w("token_embd.weight")?, tokens, 1);
         let x = ctx.reshape_2d(x, m.hp.n_embd, tokens.ne()[0]);
-        Ok(Some(glm_ops::rms_norm(
+        Ok(Some(ops::rms(
             ctx,
             x,
             Some(m.w("token_embd_norm.weight")?),
@@ -445,13 +569,51 @@ impl Arch for Ink2Params {
     /// [`glm_ops::argmax_wide`]'s CTAs (#1221): one CTA a token read the 200K logits slowly;
     /// the same index as `argmax` (the first of the largest) for NaN-free logits. The soft cap
     /// passes a NaN through (`tanh(NaN)` is NaN), so that rests on the output projection.
+    /// The projection reads only the unpadded vocabulary's rows (#1221 r9: the padding's
+    /// logits were cut anyway), a Q8_0 head at decode steps on the deeper-load set kernel
+    /// ([`glm_ops::linear_set_deep`], [`q8_deep`]; r10): the same bits.
     fn head<'a>(
         &self,
         m: &'a Model,
         ctx: &'a Context,
         x: Tensor<'a>,
     ) -> Result<Option<(Tensor<'a>, Tensor<'a>)>, ModelError> {
-        let logits = m.glm_mm(ctx, "output.weight", x)?;
+        let name = "output.weight";
+        let w = m.w(name)?;
+        let ws = m.w("output.scale").ok();
+        let (w, ws) = if w.ne()[1] > self.n_vocab && w.ne()[2] == 1 {
+            // A scale a row is cut to the same rows; one scale for all stays as it is.
+            let ws = match ws {
+                Some(s) if s.elements() == 1 => Some(s),
+                Some(s) if s.elements() as i64 == w.ne()[1] && s.is_contiguous() => {
+                    Some(ctx.view_1d(s, self.n_vocab, 0))
+                }
+                Some(s) => {
+                    return Err(ModelError::Layout(format!(
+                        "output.scale has {} values for a head of {} rows",
+                        s.elements(),
+                        w.ne()[1]
+                    )));
+                }
+                None => None,
+            };
+            (ctx.view_2d(w, [w.ne()[0], self.n_vocab], w.nb()[1], 0), ws)
+        } else {
+            (w, ws)
+        };
+        let n: i64 = x.ne()[1..].iter().product();
+        let deep = q8_deep().filter(|_| {
+            ws.is_none()
+                && x.ty() == types::F32
+                && x.is_contiguous()
+                && glm_ops::linear_set_takes(&[w], n)
+        });
+        let logits = match deep {
+            Some(d) => {
+                glm_ops::linear_set_deep(ctx, &[(w, x, glm_ops::SetEpi::Plain)], d).remove(0)
+            }
+            None => m.glm_mm_w(ctx, name, w, ws, x, None)?,
+        };
         let logits = ops::softcap(ctx, logits, self.softcap, self.n_vocab);
         Ok(Some((logits, glm_ops::argmax_wide(ctx, logits))))
     }
@@ -569,6 +731,77 @@ impl Model {
         self.glm_mm_shared(ctx, &format!("blk.{ip}.{name}"), x, rows.of(x))
     }
 
+    /// [`Self::ink_mm_b`] of block `ip`'s weights `names`, all of `x`: one glm_linear_set node
+    /// ([`glm_ops::linear_set`], linear_mv_q8's sums row by row: the same bits) where it takes
+    /// them, Q8_0 weights without a scale over up to 8 tokens (decode steps; #1221 r6) or BF16
+    /// ones (the NVFP4 checkpoint's) on the GB10 kernels, at one token (linear_mv_bf16's sums,
+    /// [`glm_ops::linear_set_bf16_takes`]; r7) and at 2-8 (linear_mv_bf16x's; r9), unless `own`
+    /// (traced runs keep a node a product); else a node each. Q8_0 sets run CUDA's deeper-load
+    /// kernel ([`glm_ops::linear_set_deep`], [`q8_deep`]; r10), and then a single Q8_0 product
+    /// (`N` 1) takes it too.
+    fn ink_mm_set<'a, const N: usize>(
+        &'a self,
+        ctx: &'a Context,
+        ip: usize,
+        names: [&str; N],
+        x: Tensor<'a>,
+        rows: &mut Bf16Rows<'a>,
+        own: bool,
+    ) -> Result<[Tensor<'a>; N], ModelError> {
+        self.ink_mm_setx(ctx, ip, names, [x; N], rows, own)
+    }
+
+    /// [`Self::ink_mm_set`] with an input a product (`xs[j]` for `names[j]`, all of the same
+    /// tokens): a global layer's K and V read different inputs (#1221 r9).
+    fn ink_mm_setx<'a, const N: usize>(
+        &'a self,
+        ctx: &'a Context,
+        ip: usize,
+        names: [&str; N],
+        xs: [Tensor<'a>; N],
+        rows: &mut Bf16Rows<'a>,
+        own: bool,
+    ) -> Result<[Tensor<'a>; N], ModelError> {
+        let ws = names
+            .iter()
+            .map(|n| self.w(&format!("blk.{ip}.{n}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let tokens = |x: &Tensor<'_>| -> i64 { x.ne()[1..].iter().product() };
+        let n = tokens(&xs[0]);
+        let deep = q8_deep().filter(|_| glm_ops::linear_set_takes(&ws, n));
+        let set = !own
+            && ((2..=glm_ops::SET_MAX).contains(&N) || (N == 1 && deep.is_some()))
+            && xs
+                .iter()
+                .all(|x| x.ty() == types::F32 && x.is_contiguous() && tokens(x) == n)
+            && (glm_ops::linear_set_takes(&ws, n)
+                || (bf16_set() && glm_ops::linear_set_bf16_takes(&ws, n)))
+            && names.iter().all(|name| {
+                name.strip_suffix(".weight")
+                    .is_some_and(|b| self.w(&format!("blk.{ip}.{b}.scale")).is_err())
+            });
+        let out = if set {
+            let set: Vec<_> = ws
+                .iter()
+                .zip(xs)
+                .map(|(&w, x)| (w, x, glm_ops::SetEpi::Plain))
+                .collect();
+            match deep {
+                Some(d) => glm_ops::linear_set_deep(ctx, &set, d),
+                None => glm_ops::linear_set_default(ctx, &set),
+            }
+        } else {
+            names
+                .iter()
+                .zip(xs)
+                .map(|(name, x)| self.ink_mm_b(ctx, ip, name, x, rows))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(out
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("a product a name")))
+    }
+
     /// `x` RMS-normed times block `ip`'s weight `name`.
     fn ink_rms<'a>(
         &'a self,
@@ -577,12 +810,7 @@ impl Model {
         name: &str,
         x: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
-        Ok(glm_ops::rms_norm(
-            ctx,
-            x,
-            Some(self.lw(ip, name)?),
-            self.hp.rms_eps,
-        ))
+        Ok(ops::rms(ctx, x, Some(self.lw(ip, name)?), self.hp.rms_eps))
     }
 
     /// The layers over the normed embeddings `x` (`[n_embd, n]`); ends in the head's input.
@@ -653,7 +881,7 @@ impl Model {
             Some(rows) => glm_ops::get_cols(ctx, x, rows),
             None => x,
         };
-        let x = glm_ops::rms_norm(ctx, x, Some(self.w("output_norm.weight")?), hp.rms_eps);
+        let x = ops::rms(ctx, x, Some(self.w("output_norm.weight")?), hp.rms_eps);
         tap.tap("result_norm", 0, x);
         Ok(x)
     }
@@ -692,6 +920,20 @@ impl Model {
         let p = self.ink();
         let g = ops::ctrl_in(ctx, cur, msg, MIX_EPS);
         let g = self.glm_mm(ctx, &p.ctrl_name(ip, c, "down"), g)?;
+        // Small steps: the gain and forget products and the output in one node of the same bits
+        // (#1221 r5), when the weights suit it and carry no scales (glm_mm's products of these
+        // are then scale 1).
+        let names = ["gain", "forget"].map(|part| p.ctrl_name(ip, c, part));
+        let unscaled = names.iter().all(|nm| {
+            nm.strip_suffix(".weight")
+                .is_some_and(|b| self.w(&format!("{b}.scale")).is_err())
+        });
+        if let (true, Ok(gw), Ok(fw)) = (unscaled, self.w(&names[0]), self.w(&names[1]))
+            && cur.ne()[2..] == [1, 1]
+            && ops::ctrl_gate_takes(gw, fw, cur.ne()[1])
+        {
+            return Ok(ops::ctrl_gate(ctx, cur, msg, g, gw, fw));
+        }
         let mut rows = Bf16Rows::default();
         let gain = self.glm_mm_shared(ctx, &p.ctrl_name(ip, c, "gain"), g, rows.of(g))?;
         let forget = self.glm_mm_shared(ctx, &p.ctrl_name(ip, c, "forget"), g, rows.of(g))?;
@@ -711,6 +953,23 @@ impl Model {
         dynamic: Option<Tensor<'a>>,
         off: i64,
     ) -> Result<Tensor<'a>, ModelError> {
+        self.ink_conv_add(pass, il, ip, name, x, dynamic, off, None)
+    }
+
+    /// [`Self::ink_conv`] plus the residual `res` (F32 `[c, n]`) when given: the sum of
+    /// `glm_add(res, conv)` in the conv's own node, one launch fewer (#1221 r6).
+    #[allow(clippy::too_many_arguments)]
+    fn ink_conv_add<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        ip: usize,
+        name: &str,
+        x: Tensor<'a>,
+        dynamic: Option<Tensor<'a>>,
+        off: i64,
+        res: Option<Tensor<'a>>,
+    ) -> Result<Tensor<'a>, ModelError> {
         let ctx = pass.ctx;
         let p = self.ink();
         let w = self.lw(ip, name)?;
@@ -722,7 +981,7 @@ impl Model {
         for (at, sh) in pass.groups() {
             let ng = sh.tokens() as i64;
             let state = pass.rec.ple_slots(ctx, 0, sh.slot, sh.n_seqs);
-            outs.push(ops::conv(
+            outs.push(ops::conv_add(
                 ctx,
                 cols(ctx, x, at, ng),
                 w,
@@ -731,6 +990,7 @@ impl Model {
                 sh.n_tok as i64,
                 base,
                 scale,
+                res.map(|r| cols(ctx, r, at, ng)),
             ));
         }
         Ok(glm_ops::join_cols(ctx, &outs))
@@ -798,11 +1058,17 @@ impl Model {
             tap.tap(name, il, x);
         }
 
-        let out = self.ink_attn(pass, il, ip, &inputs)?;
-        tap.tap("attn_out", il, out);
         // A block's first layer starts a new residual; its input joins the depth blocks.
-        let cur = if ip % p.block == 0 {
+        // Otherwise the residual add is the post conv's own, unless a trace wants the
+        // attention's output by itself.
+        let starts = ip % p.block == 0;
+        let fold = !starts && !tap.on;
+        let out = self.ink_attn(pass, il, ip, &inputs, fold.then_some(inp_sa))?;
+        tap.tap("attn_out", il, out);
+        let cur = if starts {
             blocks.push(inp_sa);
+            out
+        } else if fold {
             out
         } else {
             glm_ops::add(ctx, inp_sa, out)
@@ -826,21 +1092,27 @@ impl Model {
         let y = self.ink_moe(pass, il, ip, h)?;
         tap.tap("ffn_moe_out", il, y);
         let kvw = hp.head_dim * hp.n_head_kv;
-        let y = self.ink_conv(pass, il, ip, "ffn_post_conv.weight", y, None, 2 * kvw + e)?;
-        tap.tap("ffn_out", il, y);
-        let out = glm_ops::add(ctx, ffn_inp, y);
+        let name = "ffn_post_conv.weight";
+        let out = if tap.on {
+            let y = self.ink_conv(pass, il, ip, name, y, None, 2 * kvw + e)?;
+            tap.tap("ffn_out", il, y);
+            glm_ops::add(ctx, ffn_inp, y)
+        } else {
+            self.ink_conv_add(pass, il, ip, name, y, None, 2 * kvw + e, Some(ffn_inp))?
+        };
         tap.tap("l_out", il, out);
         Ok(out)
     }
 
     /// Slot `il`'s attention (block `ip`) over its Q, K and V inputs (normed, `[n_embd, n]`):
-    /// gated, projected and through the post conv.
+    /// gated, projected and through the post conv, plus the residual `res` when given.
     fn ink_attn<'a>(
         &'a self,
         pass: &Pass<'a>,
         il: usize,
         ip: usize,
         inputs: &[Tensor<'a>; 3],
+        res: Option<Tensor<'a>>,
     ) -> Result<Tensor<'a>, ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
         let p = self.ink();
@@ -856,16 +1128,38 @@ impl Model {
         let [xq, xk, xv] = *inputs;
 
         let mut rows = Bf16Rows::default();
-        let q = self.ink_mm_b(ctx, ip, "attn_q.weight", xq, &mut rows)?;
-        let kp = self.ink_mm_b(ctx, ip, "attn_k.weight", xk, &mut rows)?;
-        let vp = self.ink_mm_b(ctx, ip, "attn_v.weight", xv, &mut rows)?;
+        // Q, the relative weights and the gate read xq, a sliding layer's K and V one input:
+        // a node a set where it takes them (ink_mm_set), unless traced.
+        let [q, r, g] = self.ink_mm_set(
+            ctx,
+            ip,
+            ["attn_q.weight", "attn_rel.weight", "attn_gate.weight"],
+            xq,
+            &mut rows,
+            tap.on,
+        )?;
+        // K and V one set, from one input or (a global layer's) two (#1221 r9), and so the
+        // global layers' conv projections.
+        let [kp, vp] = self.ink_mm_setx(
+            ctx,
+            ip,
+            ["attn_k.weight", "attn_v.weight"],
+            [xk, xv],
+            &mut rows,
+            tap.on,
+        )?;
         let (kdyn, vdyn) = if swa {
             (None, None)
         } else {
-            (
-                Some(self.ink_mm_b(ctx, ip, "attn_k_conv_proj.weight", xk, &mut rows)?),
-                Some(self.ink_mm_b(ctx, ip, "attn_v_conv_proj.weight", xv, &mut rows)?),
-            )
+            let [kd, vd] = self.ink_mm_setx(
+                ctx,
+                ip,
+                ["attn_k_conv_proj.weight", "attn_v_conv_proj.weight"],
+                [xk, xv],
+                &mut rows,
+                tap.on,
+            )?;
+            (Some(kd), Some(vd))
         };
         for (name, x) in [("q_proj", q), ("k_proj", kp), ("v_proj", vp)] {
             tap.tap(name, il, x);
@@ -875,61 +1169,120 @@ impl Model {
                 tap.tap(name, il, x);
             }
         }
-        let k = self.ink_conv(pass, il, ip, "attn_k_conv.weight", kp, kdyn, 0)?;
-        let v = self.ink_conv(pass, il, ip, "attn_v_conv.weight", vp, vdyn, kvw)?;
-        tap.tap("k_conv", il, k);
-        tap.tap("v_conv", il, v);
-        let r = self.ink_mm_b(ctx, ip, "attn_rel.weight", xq, &mut rows)?;
+        // A decode step (one group, a token a sequence) makes K and V and writes them to the
+        // caches in one node, ops::kv, of the bits of the nodes below (#1221 r6). Traced
+        // runs keep those for their taps.
+        let (kcw, vcw) = (
+            self.lw(ip, "attn_k_conv.weight")?,
+            self.lw(ip, "attn_v_conv.weight")?,
+        );
+        let mut gs = pass.groups();
+        let decode = match (gs.next(), gs.next()) {
+            (Some((_, sh)), None)
+                if !tap.on
+                    && sh.n_tok == 1
+                    && d <= 128
+                    && kvw % d == 0
+                    && kcw.ne()[0] == vcw.ne()[0]
+                    && kcw.ne()[0] <= ops::MAX_TAPS as i64 =>
+            {
+                Some((sh.slot, sh.n_seqs))
+            }
+            _ => None,
+        };
+        let convs = match decode {
+            Some(_) => None,
+            None => {
+                let k = self.ink_conv(pass, il, ip, "attn_k_conv.weight", kp, kdyn, 0)?;
+                let v = self.ink_conv(pass, il, ip, "attn_v_conv.weight", vp, vdyn, kvw)?;
+                tap.tap("k_conv", il, k);
+                tap.tap("v_conv", il, v);
+                Some((k, v))
+            }
+        };
         tap.tap("r_proj", il, r);
 
         // The global layers' Q and relative weights scale with the log of the position.
         let tau = (!swa).then_some((pos_all, p.log_scale));
-        let q = ops::clip(
-            ctx,
+        let kv = convs.map(|(k, v)| {
+            (
+                ops::clip(ctx, ctx.reshape_3d(k, d, nkv, n), None, p.qk_clip, None),
+                ops::rms(ctx, ctx.reshape_3d(v, d, nkv, n), None, hp.rms_eps),
+            )
+        });
+        // Q's and the relative weights' clips: one node of their bits, unless traced.
+        let q = (
             ctx.reshape_3d(q, d, nh, n),
-            Some(self.lw(ip, "attn_q_clip.weight")?),
+            self.lw(ip, "attn_q_clip.weight")?,
             p.qk_clip,
-            tau,
         );
-        let k = ops::clip(ctx, ctx.reshape_3d(k, d, nkv, n), None, p.qk_clip, None);
-        let v = glm_ops::rms_norm(ctx, ctx.reshape_3d(v, d, nkv, n), None, hp.rms_eps);
-        let r = ops::clip(
-            ctx,
+        let r = (
             ctx.reshape_3d(r, p.n_rel, nh, n),
-            Some(self.lw(ip, "attn_rel_clip.weight")?),
+            self.lw(ip, "attn_rel_clip.weight")?,
             p.rel_clip,
-            tau,
         );
-        let sinks = self.ink_mm_b(ctx, ip, "attn_sink_proj.weight", xq, &mut rows)?;
+        let [q, r] = if tap.on || d > 128 || p.n_rel > 128 {
+            [q, r].map(|(x, s, thr)| ops::clip(ctx, x, Some(s), thr, tau))
+        } else {
+            ops::clip2(ctx, [q, r], tau)
+        };
+        let [sinks] = self.ink_mm_set(ctx, ip, ["attn_sink_proj.weight"], xq, &mut rows, tap.on)?;
         tap.tap("r_clip", il, r);
         tap.tap("sinks", il, sinks);
         tap.tap("Qcur", il, q);
-        tap.tap("Kcur", il, k);
-        tap.tap("Vcur", il, v);
 
         let (kc, vc) = pass.kv.pools(il);
         let cells = pass.write_cells(il);
-        let kw = ds41_ops::cache_write(
-            ctx,
-            kc,
-            ctx.reshape_2d(k, kvw, n),
-            cells,
-            pos_all,
-            0,
-            1,
-            &[],
-        );
-        let vw = ds41_ops::cache_write(
-            ctx,
-            vc,
-            ctx.reshape_2d(v, kvw, n),
-            cells,
-            pos_all,
-            0,
-            1,
-            &[kw],
-        );
-        pass.graph.borrow_mut().expand(vw);
+        let written = match (kv, decode) {
+            (Some((k, v)), _) => {
+                tap.tap("Kcur", il, k);
+                tap.tap("Vcur", il, v);
+                let kw = ds41_ops::cache_write(
+                    ctx,
+                    kc,
+                    ctx.reshape_2d(k, kvw, n),
+                    cells,
+                    pos_all,
+                    0,
+                    1,
+                    &[],
+                );
+                ds41_ops::cache_write(
+                    ctx,
+                    vc,
+                    ctx.reshape_2d(v, kvw, n),
+                    cells,
+                    pos_all,
+                    0,
+                    1,
+                    &[kw],
+                )
+            }
+            (None, Some((slot, n_seqs))) => {
+                let k = kcw.ne()[0];
+                let taps = if kdyn.is_some() { 2 * k } else { k };
+                ops::kv(
+                    ctx,
+                    kp,
+                    vp,
+                    kcw,
+                    vcw,
+                    pass.rec.ple_slots(ctx, 0, slot, n_seqs),
+                    [kc, vc],
+                    cells,
+                    pos_all,
+                    kdyn.zip(vdyn).map(|(a, b)| [a, b]),
+                    il as i64 * p.slot_width,
+                    d,
+                    1.0 / ((taps + 1) as f32).sqrt(),
+                    p.qk_clip,
+                    hp.rms_eps,
+                )
+                .1
+            }
+            (None, None) => unreachable!("K and V come from the convs or ops::kv"),
+        };
+        pass.graph.borrow_mut().expand(written);
 
         let rel = self.lw(ip, "attn_rel_bias.weight")?;
         let scale = 1.0 / (d as f32).sqrt();
@@ -965,19 +1318,25 @@ impl Model {
                 sh.n_tok as i64,
                 scale,
                 window,
-                vw,
+                written,
             );
             outs.push(ctx.reshape_2d(o, d * nh, ng));
         }
         let o = glm_ops::join_cols(ctx, &outs);
         tap.tap("kqv_out", il, o);
-        let g = self.ink_mm_b(ctx, ip, "attn_gate.weight", xq, &mut rows)?;
         tap.tap("attn_gate", il, g);
         let o = ops::sigmul(ctx, o, g);
         tap.tap("attn_gated", il, o);
-        let o = self.ink_mm(ctx, ip, "attn_output.weight", o)?;
+        let [o] = self.ink_mm_set(
+            ctx,
+            ip,
+            ["attn_output.weight"],
+            o,
+            &mut Bf16Rows::default(),
+            tap.on,
+        )?;
         tap.tap("attn_proj", il, o);
-        self.ink_conv(pass, il, ip, "attn_post_conv.weight", o, None, 2 * kvw)
+        self.ink_conv_add(pass, il, ip, "attn_post_conv.weight", o, None, 2 * kvw, res)
     }
 
     /// The routed experts of block `ip` over the normed `h` (`[n_embd, n]`).
@@ -1025,17 +1384,32 @@ impl Model {
         let w = glm_ops::router_w(ctx, logits, ids, true, p.weights_scale);
         tap.tap("ffn_moe_weights", il, w);
         let x = ctx.reshape_3d(h, hp.n_embd, 1, n);
-        let gu = self.ink_experts(ctx, ip, "ffn_gate_up_exps", x, ids)?;
+        let gu = self.ink_experts(ctx, ip, "ffn_gate_up_exps", x, ids, None)?;
         tap.tap("ffn_moe_gate_up", il, gu);
-        let a = ops::situ(ctx, gu, p.situ_beta, p.situ_lb);
-        tap.tap("ffn_moe_act", il, a);
-        let y = self.ink_experts(ctx, ip, "ffn_down_exps", a, ids)?;
+        // An NVFP4 down projection rounds its input to BF16: SITU stores it so (the same
+        // bits, one cast kernel less).
+        let flags = experts_flags();
+        let bf16 = flags & EXPERTS_BF16_ACT != 0
+            && self
+                .w(&format!("blk.{ip}.ffn_down_exps.weight"))
+                .is_ok_and(|w| w.ty() == types::NVFP4);
+        let a = ops::situ(ctx, gu, p.situ_beta, p.situ_lb, bf16);
+        // Traced as F32, as before.
+        if bf16 && tap.on {
+            tap.tap("ffn_moe_act", il, ctx.cast(a, types::F32));
+        } else {
+            tap.tap("ffn_moe_act", il, a);
+        }
+        let y = self.ink_experts(ctx, ip, "ffn_down_exps", a, ids, Some(gu))?;
         tap.tap("ffn_moe_down", il, y);
         Ok(glm_ops::weighted_sum(ctx, y, w))
     }
 
     /// `mul_mat_id` of block `ip`'s expert stack `base` (NVFP4, or what [`ops::mm_id`] takes)
-    /// over `x` (F32 `[k, 1 or n_used, n]`) for the choices `ids`: F32 `[m, n_used, n]`.
+    /// over `x` (F32 `[k, 1 or n_used, n]`, or BF16 for NVFP4) for the choices `ids`: F32
+    /// `[m, n_used, n]`. `gate_up`: the down projection's, the gate and up rows of the same
+    /// routing it follows. NVFP4 experts take [`nvfp4_mm::mul_mat_id_mv`] as
+    /// [`experts_flags`] and [`expert_mv`] say, the down projection with `plan_of` those rows.
     fn ink_experts<'a>(
         &'a self,
         ctx: &'a Context,
@@ -1043,6 +1417,7 @@ impl Model {
         base: &str,
         x: Tensor<'a>,
         ids: Tensor<'a>,
+        gate_up: Option<Tensor<'a>>,
     ) -> Result<Tensor<'a>, ModelError> {
         let name = format!("blk.{ip}.{base}.weight");
         let w = self.w(&name)?;
@@ -1056,7 +1431,19 @@ impl Model {
                     w.ne()
                 )));
             }
-            return Ok(nvfp4_mm::mul_mat_id(ctx, w, x, ids, scale));
+            let flags = experts_flags();
+            let tile = match gate_up {
+                Some(_) => flags & EXPERTS_TILE != 0,
+                None => flags & EXPERTS_TILE_GU != 0,
+            };
+            let plan_of = gate_up.filter(|_| flags & EXPERTS_PLAN != 0);
+            // An A/B pick, else the down's one-ahead prefetch (unless EXPERTS_TILE's two).
+            let down_t1 =
+                gate_up.is_some() && flags & (EXPERTS_TILE | EXPERTS_DOWN_T1) == EXPERTS_DOWN_T1;
+            let mv = expert_mv(gate_up.is_some()).or(down_t1.then_some(EXPERT_MV_T1));
+            return Ok(nvfp4_mm::mul_mat_id_mv(
+                ctx, w, x, ids, scale, tile, plan_of, mv,
+            ));
         }
         if !ops::mm_id_takes(w, scale) {
             return Err(ModelError::Unsupported(format!(

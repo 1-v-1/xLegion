@@ -25,17 +25,19 @@ pub(in crate::cli) struct SwitchArgs {
     /// allocations, #410). Off by default. Replaces LEGION_MOE_COMBINE=1.
     #[arg(long, help_heading = HEADING)]
     moe_combine: bool,
-    /// CUDA, MoE layers: keep the inputs of ggml-cuda's fused weighted expert sum and top-k
-    /// router allocated until their outputs, as llama.cpp's scheduler does, so ggml-cuda fuses
-    /// them in every layer whatever the memory layout. Without it a graph change elsewhere
-    /// (--kv-append, --ple-ops, --shexp-gate, ...) can flip some layers' sums between two
-    /// roundings and move greedy text (#472). No extra kernels and no measured speed cost
-    /// (prompt chunks take the fused MoE op and build no chain); the step-buffer sizing grows
-    /// ~10 MiB per GPU on Qwen3.8-Flash-Next. Greedy text moves once from the default (the
-    /// layers that ran unfused now run fused; the same bits as --moe-combine) and then no longer
-    /// follows the layout. Off by default, so the default's text stays as it was.
-    #[arg(long, help_heading = HEADING)]
+    /// The default (#472); accepted for older command lines (see --no-stable-fusions).
+    #[arg(long, hide = true, conflicts_with = "no_stable_fusions")]
     stable_fusions: bool,
+    /// CUDA, MoE layers: let ggml's allocator free the inputs of ggml-cuda's fused weighted
+    /// expert sum and top-k router before their outputs, as before #472. By default they stay
+    /// allocated until the outputs, as llama.cpp's scheduler keeps them, so ggml-cuda fuses
+    /// them in every layer whatever the memory layout. With this flag a graph change elsewhere
+    /// (--kv-append, --ple-ops, --shexp-gate, ...) can flip some layers' sums between two
+    /// roundings and move greedy text again. The default adds no kernels; its step-buffer
+    /// sizing is ~10 MiB per GPU larger on Qwen3.8-Flash-Next. For comparisons with older
+    /// builds' text.
+    #[arg(long, help_heading = HEADING)]
+    no_stable_fusions: bool,
     /// CUDA, gated DeltaNet layers: ggml's chain for the recurrent prep (l2 norms, g, beta, the
     /// replay stores) instead of Legion's one op (the default: the same bits, about 11 kernels
     /// fewer per layer). For comparisons. Replaces LEGION_DELTA_PREP=0.
@@ -405,6 +407,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons, or to save that memory.
     #[arg(long, help_heading = HEADING)]
     no_router_bf16: bool,
+    /// Compute the MoE routers' logits in steps of 17 or more tokens (prompt steps, verify steps
+    /// of 5+ sequences) in Legion's own kernel instead of ggml-cuda's cuBLAS F32 GEMM (#1183).
+    /// cuBLAS picks its algorithm from the step's token count, so a token's router logits
+    /// depend on the size of the step it lands in; the kernel sums every logit in one fixed
+    /// order (exact BF16 products of the router's BF16 copy and a two-part BF16 split of the
+    /// activations, ~16 bits of each value against TF32's 10, F32 sums in K order), the same
+    /// bits in any step. Needs the BF16 copy (see --no-router-bf16: CUDA, compute capability
+    /// 9.0+); other routers keep cuBLAS. Steps of up to 16 tokens are unchanged. Off by default:
+    /// moves the output (other bits than cuBLAS's).
+    #[arg(long, help_heading = HEADING)]
+    legion_router: bool,
     /// Qwen3.8-Flash-Next with the n-gram table read from the SSD (direct reads) and a verify
     /// step that leaves its n-gram rows to its compute: issue the rows' reads only when the
     /// step writes them, after its first layers are launched. By default the step's input fill
@@ -652,6 +665,16 @@ pub(in crate::cli) struct SwitchArgs {
     /// Not used over a pool with a host tier. Off by default.
     #[arg(long, help_heading = HEADING)]
     paged_verify_split: bool,
+    /// CUDA, compute capability 8.0+ (GB10, Ampere and newer; ignored elsewhere): the paged
+    /// attention of groups of 2-16 tokens per sequence (speculative verify steps) split over the
+    /// keys at fixed places, every KEYS keys from the first (a multiple of 64, e.g. 16384), and
+    /// the parts merged in order. At one user a verify step's attention is a few CTAs walking
+    /// the whole context; split, a long context fills the GPU (GB10, Qwen3.8-27B). Requests
+    /// shorter than KEYS keep the default's output bits; longer ones get other bits (the sums
+    /// are taken in another order), the same whatever else the batch holds. Takes precedence
+    /// over --paged-verify-split. Not used over a pool with a host tier. Off by default.
+    #[arg(long, value_name = "KEYS", value_parser = parse_split_keys, help_heading = HEADING)]
+    paged_verify_split_keys: Option<usize>,
     /// CUDA, compute capability 7.0 / 7.5 (V100, Turing): split the paged attention of groups
     /// of 2-16 tokens per sequence (speculative verify steps, short prompt chunks) over the key
     /// blocks across the GPU, at up to 32 CTAs of the WMMA kernel (one per query tile and kv
@@ -1069,6 +1092,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// CTA). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     tu_mmq_ggml: bool,
+    /// Q4_0 prompt matmuls (512+ tokens) on compute capability 12.x GPUs (GB10; no effect
+    /// elsewhere): all on ggml's MMQ instead of Legion's op (the default: ggml's quantization
+    /// and per-output sums in ggml's order from a pipelined int8 MMA tile loop, taken where
+    /// ggml runs every tile on one CTA). The same output either way; for comparisons.
+    #[arg(long, help_heading = HEADING)]
+    q40_mm_ggml: bool,
     /// qwen4exp prompt steps on compute capability 12.x GPUs (GB10; no effect elsewhere): run
     /// the hyper-connection mixer's up matmul (ggml's MMQ, which writes the gate) and the gated
     /// mix (ggml's hc_pre, which reads it back; Legion's copy of it unless --hc-pre-ggml) as
@@ -1215,7 +1244,7 @@ pub(in crate::cli) struct SwitchArgs {
     /// nodes: ~10 ms less per 4,096-token chunk on the first pipeline stage of a V100. Each op
     /// gives the chain's bits, and the graph is allocated with the chain before the ops take its
     /// nodes, so ggml-cuda fuses the MoE weighted sums it fuses without them. Prompt steps of
-    /// one group. Off by default; on with --dense-fp8-prompt.
+    /// one group. On by default; the flag is kept for older scripts.
     #[arg(long, help_heading = HEADING)]
     ple_ops: bool,
     /// With an expert cache: the cache's work after a step or a draft pass (learning the
@@ -1604,7 +1633,11 @@ impl SwitchArgs {
         Switches {
             gated_norm: self.gated_norm.then_some(true),
             moe_combine: self.moe_combine.then_some(true),
-            stable_fusions: self.stable_fusions.then_some(true),
+            stable_fusions: if self.no_stable_fusions {
+                Some(false)
+            } else {
+                self.stable_fusions.then_some(true)
+            },
             delta_prep: self.delta_prep_ggml.then_some(false),
             gdn_scan: self.gdn_scan_ggml.then_some(false),
             gdn_mma: self.gdn_mma.then_some(true),
@@ -1672,6 +1705,7 @@ impl SwitchArgs {
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
+            legion_router: self.legion_router.then_some(true),
             ple_early_reads: self.no_ple_early_reads.then_some(false),
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),
@@ -1704,6 +1738,7 @@ impl SwitchArgs {
             moe_pad_skip: self.no_moe_pad_skip.then_some(false),
             tp_moe_ep_skip: self.no_tp_moe_ep_skip.then_some(false),
             paged_verify_split: self.paged_verify_split.then_some(true),
+            paged_verify_split_keys: self.paged_verify_split_keys,
             paged_verify_split_wmma: self.paged_verify_split_wmma.then_some(true),
             shexp_gate: self.shexp_gate.then_some(true),
             decode_fuse: self.decode_fuse.then_some(true),
@@ -1775,6 +1810,7 @@ impl SwitchArgs {
             q8_mmq_stream: self.q8_mmq_stream.then_some(true),
             q8_mmq_fixup: self.q8_mmq_fixup,
             tu_mmq: self.tu_mmq_ggml.then_some(false),
+            q40_mm: self.q40_mm_ggml.then_some(false),
             hc_up_mix: self.hc_up_mix_ggml.then_some(false),
             hc_up_mix_bf16: self.no_hc_up_mix_bf16.then_some(false),
             hc_up_mix_ldmatrix: self.no_hc_up_mix_ldmatrix.then_some(false),
@@ -1856,6 +1892,16 @@ fn mv_tile(value: &str) -> Result<u8, String> {
     match value.parse::<u8>() {
         Ok(nt @ (1 | 2 | 4)) => Ok(nt),
         _ => Err(format!("1, 2 or 4 token tiles, not {value}")),
+    }
+}
+
+/// `--paged-verify-split-keys`: a positive multiple of 64 (whole key blocks).
+fn parse_split_keys(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(k) if k > 0 && k % 64 == 0 => Ok(k),
+        _ => Err(format!(
+            "a positive multiple of 64 keys (e.g. 16384), not {value}"
+        )),
     }
 }
 

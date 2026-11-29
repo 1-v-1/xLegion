@@ -1,9 +1,11 @@
 //! A dense Qwen3.5+ prompt step under tensor parallelism over machines with each layer's sums
-//! in parts of its tokens (#1133), as Gemma 4's halves (#619): the mixer (gated attention or
-//! gated DeltaNet) runs whole, its output projection's partial is summed per half, and each
-//! FFN part runs as soon as its half's sum is in, so that the transfers run while the GPU
-//! computes: half 1's mixer sum during half 0's FFN, each FFN part's sum during the next
-//! part's FFN.
+//! in parts of its tokens (#1133), as Gemma 4's halves (#619): the mixer's output projection's
+//! partial is summed per half, and each FFN part runs as soon as its half's sum is in, so that
+//! the transfers run while the GPU computes: half 1's mixer sum during half 0's FFN, each FFN
+//! part's sum during the next part's FFN. Gated DeltaNet runs its delta rule, gated norm and
+//! output projection per half where it can ([`Model::delta_net_halves`], [`mixer_on`]), and
+//! gated attention its attention, gate and output projection ([`Model::attention_halves`],
+//! [`attn_on`]), so half 0's mixer sum travels during half 1's mixer too.
 //!
 //! The FFN runs on half 0 whole and on half 1 in [`plan`]'s parts, the last of them small: the
 //! last part's sum travels while the GPU has nothing left to do in the layer, so a small last
@@ -25,7 +27,7 @@
 mod tests;
 
 use crate::ggml::Tensor;
-use crate::model::core::{FfnFusion, Model, ModelError, Pass, cols};
+use crate::model::core::{FfnFusion, Mixed, Model, ModelError, Pass, cols};
 use crate::tp_net::micro;
 
 /// Tokens each half of a prompt step needs (a shorter step has little wire time to hide; the
@@ -64,6 +66,104 @@ fn on() -> bool {
 /// [`on`] for the variable's value `v`.
 fn on_of(v: Option<&str>) -> bool {
     v != Some("0")
+}
+
+/// Whether the gated DeltaNet layers of those steps run their mixer per half of the tokens
+/// ([`Model::delta_net_halves`]), so that half 0's sum is on the wire while half 1's delta
+/// rule, norm and output projection run: on, the same bits as whole;
+/// `LEGION_DEBUG_QWEN35_TP_MIXER_HALVES=0` keeps the mixer whole (both halves' sums start
+/// after it). Read once ([`mixer`]).
+pub(super) fn mixer_on() -> bool {
+    mixer() >= 1
+}
+
+/// Whether the gated attention layers of those steps run per half of the tokens from the
+/// attention on ([`Model::attention_halves`]: the attention in two launches, then per half the
+/// gate and the output projection), so that half 0's sum is on the wire while half 1's
+/// attention and projection run: on, the same bits as whole;
+/// `LEGION_DEBUG_QWEN35_TP_ATTN_HALVES=0` keeps the layer whole. Read once.
+pub(super) fn attn_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = attn_of(
+            std::env::var("LEGION_DEBUG_QWEN35_TP_ATTN_HALVES")
+                .ok()
+                .as_deref(),
+        );
+        if !on {
+            tracing::info!(
+                "attention parts (#1133): off, the attention layers run whole \
+                 (LEGION_DEBUG_QWEN35_TP_ATTN_HALVES=0)"
+            );
+        }
+        on
+    })
+}
+
+/// [`attn_on`] for the variable's value `v`.
+fn attn_of(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+/// Whether a half's mixer sum also computes its post-attention norm, quantized for the FFN's
+/// W4A4 SwiGLU, in the sum's kernel ([`crate::tp_net::Norm`]'s `a4`, #1133), where every FFN
+/// part of that half runs the W4A4 SwiGLU with the norm in its quantization
+/// ([`Model::a4_swiglu_norm`]): the SwiGLUs then read the finish's rows, and the norm's pass
+/// over the half's sums (168 MB a layer in an 8K step) goes. On, the same bits;
+/// `LEGION_DEBUG_QWEN35_TP_POST_NORM=0` keeps the norm in the SwiGLUs. Read once.
+fn post_norm_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = post_norm_of(
+            std::env::var("LEGION_DEBUG_QWEN35_TP_POST_NORM")
+                .ok()
+                .as_deref(),
+        );
+        if !on {
+            tracing::info!(
+                "post-attention norm in the mixer sums (#1133): off \
+                 (LEGION_DEBUG_QWEN35_TP_POST_NORM=0)"
+            );
+        }
+        on
+    })
+}
+
+/// [`post_norm_on`] for the variable's value `v`.
+fn post_norm_of(v: Option<&str>) -> bool {
+    v.map(str::trim) != Some("0")
+}
+
+/// Whether those halves run the mixer's input projections and conv per half too
+/// ([`Model::delta_net_halves`]'s `inputs`, #1133), so half 0's delta rule and sum start
+/// before half 1's inputs are made: on, the same bits;
+/// `LEGION_DEBUG_QWEN35_TP_MIXER_HALVES=1` keeps them whole (the halves from the delta rule
+/// on only). Read once ([`mixer`]).
+pub(super) fn mixer_inputs_on() -> bool {
+    mixer() >= 2
+}
+
+/// How much of the DeltaNet mixer runs per half: `LEGION_DEBUG_QWEN35_TP_MIXER_HALVES` 0
+/// (none), 1 (the delta rule, norm and output projection) or 2 (also the input projections
+/// and conv; the default, and any other value). Read once.
+fn mixer() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        mixer_of(
+            std::env::var("LEGION_DEBUG_QWEN35_TP_MIXER_HALVES")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// [`mixer`] for the variable's value `v`.
+fn mixer_of(v: Option<&str>) -> u8 {
+    match v.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    }
 }
 
 /// The most FFN parts a step's layers take ([`plan`]): `LEGION_DEBUG_QWEN35_TP_PARTS` (2 the
@@ -226,8 +326,10 @@ pub(super) fn order(half: &[usize]) -> Vec<Op> {
     out
 }
 
-/// The rest of layer `il` from its mixer's partial output `attn` (this rank's, `[n_embd, n]`)
-/// and the halves `xs` of its input ([`views`]): per half the mixer's sum and the residual add,
+/// The rest of layer `il` from its mixer's partial output `attn` (this rank's, `[n_embd, n]`
+/// whole or per half, [`Mixed`]) and the halves `xs` of its input ([`views`]): per half the
+/// mixer's sum (half 0's started before half 1's mixer runs where the mixer has halves) and
+/// the residual add (and on W4A4 MLPs the post-attention norm's NVFP4 rows, [`post_norm_on`]),
 /// per FFN part ([`plan`]) the post-attention norm, the FFN, its sum and the residual add, in
 /// [`order`], summed over `comm` in at most `parts` FFN parts ([`ffn_parts`]). Returns the
 /// layer's output, every part's FFN sum written into one tensor (#1133 r2: no concatenation).
@@ -236,7 +338,7 @@ pub(super) fn tail<'a>(
     pass: &Pass<'a>,
     il: usize,
     xs: [Tensor<'a>; 2],
-    attn: Tensor<'a>,
+    attn: Mixed<'a>,
     (comm, parts): (i32, usize),
     next: Option<crate::tp_net::Norm<'a>>,
 ) -> Result<(Tensor<'a>, Option<crate::tp_net::Normed<'a>>), ModelError> {
@@ -244,24 +346,46 @@ pub(super) fn tail<'a>(
     let (n0, n1) = (n / 2, n - n / 2);
     let whole = n as usize;
     let add = |t: Tensor<'a>| pass.graph.borrow_mut().expand(t);
-    // Its columns as views ([`cols`]): a copy where the projection's output is strided.
-    let attn = if attn.is_contiguous() {
-        attn
-    } else {
-        ctx.cont_2d(attn, attn.ne()[0], n)
-    };
     let start = |t: Tensor<'a>| {
         let s = micro::all_reduce_start(ctx, comm, t, whole);
         add(s.node);
         s
     };
-    let mut mixer = [
-        Some(start(cols(ctx, attn, 0, n0))),
-        Some(start(cols(ctx, attn, n0, n1))),
-    ];
+    let (halves, after) = match attn {
+        Mixed::Whole(attn) => {
+            // Its columns as views ([`cols`]): a copy where the projection's output is
+            // strided.
+            let attn = if attn.is_contiguous() {
+                attn
+            } else {
+                ctx.cont_2d(attn, attn.ne()[0], n)
+            };
+            ([cols(ctx, attn, 0, n0), cols(ctx, attn, n0, n1)], [None; 2])
+        }
+        Mixed::Halves { out, after } => (out, after),
+    };
+    // Half 0's start goes into the graph first, behind its own mixer half only (each start
+    // right behind its projection, [`micro::send_gemm`]); half 1's mixer follows it.
+    let mut mixer = [Some(start(halves[0])), Some(start(halves[1]))];
+    // The delta rule's final states (and the conv history) into the pool, behind half 1's
+    // projection's start.
+    for t in after.into_iter().flatten() {
+        add(t);
+    }
     let norm_w = m.lw(il, "post_attention_norm.weight")?;
     let parts = plan(n, parts);
     let half: Vec<usize> = parts.iter().map(|&(a, _)| (a >= n0) as usize).collect();
+    // Per half whether its sum's finish computes the post-attention norm's W4A4 rows
+    // ([`post_norm_on`]): where all of its parts' SwiGLUs would compute them (`xs[h]` is of the
+    // sums' shape and type).
+    let fold: [bool; 2] = std::array::from_fn(|h| {
+        let mut own = parts.iter().zip(&half).filter(|&(_, &ph)| ph == h);
+        post_norm_on()
+            && !pass.tap.on
+            && own.all(|(&(_, c), _)| m.a4_swiglu_norm(il, c, xs[h], norm_w))
+    });
+    // Those finishes' nodes (the sums, then the rows).
+    let mut rows: [Option<Tensor<'a>>; 2] = [None, None];
     // Per half its mixer sum finished with its residual added (#1133 r2: in the sum's kernel).
     let mut x_attn: [Option<Tensor<'a>>; 2] = [None, None];
     // Per FFN part its sum's start and residual, until finished.
@@ -274,8 +398,22 @@ pub(super) fn tail<'a>(
             Op::MixerFinish(h) => {
                 let s = mixer[h].take().expect("a mixer half's start");
                 let width = if h == 0 { n0 } else { n1 };
-                let t = micro::finish_add(ctx, s, xs[h], width, 0, None);
-                add(t);
+                let t = if fold[h] {
+                    let nm = crate::tp_net::Norm {
+                        w: norm_w,
+                        eps: m.hp.rms_eps,
+                        bf16: false,
+                        a4: true,
+                    };
+                    let node = micro::finish_add_norm(ctx, s, xs[h], width, 0, None, nm);
+                    add(node);
+                    rows[h] = Some(node);
+                    crate::tp_net::normed_sums(ctx, node, xs[h].ne()[0], width)
+                } else {
+                    let t = micro::finish_add(ctx, s, xs[h], width, 0, None);
+                    add(t);
+                    t
+                };
                 x_attn[h] = Some(t);
             }
             Op::Ffn(j) => {
@@ -291,11 +429,14 @@ pub(super) fn tail<'a>(
                 };
                 // The post-attention norm rides in the W4A4 SwiGLU's quantization, as on one
                 // GPU (ggml's bits); on FP8 MLPs one op writes its per-token FP8 codes, the
-                // bits the whole layer's sum computes them with (`Model::norm_fold`).
+                // bits the whole layer's sum computes them with (`Model::norm_fold`). Where the
+                // half's finish quantized the norm's rows ([`post_norm_on`]), the SwiGLU reads
+                // its tokens of them instead (the same bits).
                 let hn = m.norm_mul(pass, x, norm_w);
                 let fusion = FfnFusion {
                     res: None,
                     norm: Some((x, norm_w, m.hp.rms_eps)),
+                    quant: rows[h].map(|q| (q, off, width)),
                 };
                 ffn[j] = Some((start(m.ffn_fused(ctx, il, hn, fusion)?), x));
             }

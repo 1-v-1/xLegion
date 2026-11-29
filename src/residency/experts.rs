@@ -4510,6 +4510,14 @@ impl ExpertResidency {
                     for (device, l) in lent.into_inner().unwrap_or_else(|e| e.into_inner()) {
                         l.free(device);
                     }
+                    // The lent slots' VRAM no slot took back (#37). Not when a lend stopped
+                    // the thread: that lend's step buffers map it (back-to-back long prompts),
+                    // instead of the driver clearing it right before the lend's own unmaps
+                    // and the KV tail's new pieces (~50 ms of a 32K prompt on an RTX 4090).
+                    // The restore after that lend releases what is left.
+                    if !stop.load(Ordering::Relaxed) {
+                        super::cuda::lent_pool_close();
+                    }
                     done
                 })
                 .map_err(|e| format!("cannot start the slot thread: {e}"))?;
@@ -5108,6 +5116,17 @@ fn share_setup(
         tracing::warn!("--cpu-expert-share auto is the exact share (x86) only; the share is off");
         return Ok(0);
     }
+    // A layer left to the GPU: a warning when the share was asked for, a debug line when it is
+    // the default's (no `--cpu-expert-share`).
+    macro_rules! left_to_gpu {
+        ($($arg:tt)*) => {
+            if cfg.cpu_share.unset {
+                tracing::debug!($($arg)*)
+            } else {
+                tracing::warn!($($arg)*)
+            }
+        };
+    }
     let mut plans: Vec<DevicePlan> = Vec::new();
     for (il, f) in found.iter().enumerate() {
         let Some((p, ts)) = f else { continue };
@@ -5116,7 +5135,7 @@ fn share_setup(
         }
         let Some(device) = p.cuda else { continue };
         let (Some(up_gate), Some(down)) = (format_of(ts[1].ty()), format_of(ts[2].ty())) else {
-            tracing::warn!(
+            left_to_gpu!(
                 layer = il,
                 "cpu expert share: unsupported expert type, layer left to the GPU"
             );
@@ -5149,7 +5168,7 @@ fn share_setup(
         if let Some(h) = &me.host
             && ts.iter().any(|t| t.ne()[2] as usize != h.slots())
         {
-            tracing::warn!(
+            left_to_gpu!(
                 layer = il,
                 "cpu expert share: the host tier's RAM slots do not match, layer left to the GPU"
             );
@@ -5162,7 +5181,7 @@ fn share_setup(
                 || !he.n_embd.is_multiple_of(256)
                 || !he.n_ff.is_multiple_of(32))
         {
-            tracing::warn!(
+            left_to_gpu!(
                 layer = il,
                 "cpu expert share: no exact host kernels for the experts, layer left to the GPU"
             );
@@ -5889,6 +5908,10 @@ impl LendWork<'_> {
                     };
                     if stages && !reused {
                         pool.extend(mem);
+                    } else if let Some(mem) = mem {
+                        // Not released (#37): the long step's buffers and the restore after
+                        // it map the same allocations.
+                        super::cuda::lent_pool_put(mem);
                     }
                     Ok::<(), String>(())
                 })

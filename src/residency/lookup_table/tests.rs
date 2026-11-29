@@ -1101,3 +1101,48 @@ fn a_peer_reads_small_batches_too() {
     );
     assert_eq!(t.stats().reads, 0);
 }
+
+/// An I/O thread that cannot start, or an open that fails after the threads started, leaves
+/// none of them waiting on the queue for ever.
+#[test]
+fn io_threads_stop_when_the_open_fails() {
+    use std::sync::atomic::AtomicUsize;
+    let queue = Arc::new(Queue {
+        jobs: Mutex::new(Jobs::default()),
+        ready: Condvar::new(),
+    });
+    let live = Arc::new(AtomicUsize::new(0));
+    // Waits like an I/O thread: until the queue closes.
+    let spawn = |i: usize, fail: Option<usize>| {
+        if Some(i) == fail {
+            return Err(io::Error::other("no more threads"));
+        }
+        let (queue, live) = (queue.clone(), live.clone());
+        live.fetch_add(1, Ordering::SeqCst);
+        std::thread::Builder::new().spawn(move || {
+            let mut q = queue.jobs.lock().unwrap();
+            while !q.closed {
+                q = queue.ready.wait(q).unwrap();
+            }
+            live.fetch_sub(1, Ordering::SeqCst);
+        })
+    };
+    // The third cannot start: the first two are joined.
+    let r = IoWorkers::start(&queue, 4, |i| spawn(i, Some(2)));
+    assert_eq!(r.err().unwrap().to_string(), "no more threads");
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    // All start, then the open fails (the guard drops before `keep`).
+    queue.jobs.lock().unwrap().closed = false;
+    let w = IoWorkers::start(&queue, 3, |i| spawn(i, None)).unwrap();
+    assert_eq!(live.load(Ordering::SeqCst), 3);
+    drop(w);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    // Kept: the guard leaves them running for the table to close.
+    queue.jobs.lock().unwrap().closed = false;
+    let mut threads = IoWorkers::start(&queue, 2, |i| spawn(i, None))
+        .unwrap()
+        .keep();
+    assert_eq!(live.load(Ordering::SeqCst), 2);
+    close_workers(&queue, &mut threads);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}

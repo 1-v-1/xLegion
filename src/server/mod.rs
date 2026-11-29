@@ -24,6 +24,10 @@ pub use config::{ServerConfig, TlsConfig};
 
 use crate::engine::{Engine, EngineError};
 
+/// How long a shutdown that stopped waiting gives the cut-short response bodies to send their
+/// end ([`middleware::InFlight::close`]) before it drops the connections.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<dyn Engine>,
@@ -132,6 +136,7 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     registry::start(&state.config, local);
     let timeout = Duration::from_secs(state.config.shutdown_timeout_secs);
     let in_flight = state.in_flight.clone();
+    let closing = state.in_flight.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel();
     let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
         shutdown_signal().await;
@@ -140,10 +145,13 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     });
     tokio::select! {
         result = server => result?,
-        // Graceful shutdown waits for every request; past the timeout, stop waiting.
+        // Graceful shutdown waits for every request; past the timeout, end the bodies still
+        // streaming so their responses finish properly, give them a moment, then stop waiting.
         _ = async {
             if signalled_rx.await.is_ok() {
                 tokio::time::sleep(timeout).await;
+                closing.close();
+                tokio::time::sleep(CLOSE_GRACE).await;
             } else {
                 std::future::pending::<()>().await;
             }

@@ -198,10 +198,27 @@ pub(crate) fn margin(total: u64) -> u64 {
 /// The direct n-gram tier's row cache at most ([`super::lookup_table`]'s default cap).
 const TABLE_CACHE: u64 = 4 << 30;
 
+/// The direct n-gram tier's row cache beside a bounded tier: the RAM slots are worth more. With
+/// one RTX 4090 at 32 GB (#37) 1 GiB instead of [`TABLE_CACHE`] gave 22 more slots a layer and
+/// +10% decode, +6-8% prefill; the table's cache hit rate did not change (83%).
+const BOUNDED_TABLE_CACHE: u64 = 1 << 30;
+
+/// The direct n-gram tier's row cache beside a bounded tier ([`Table::cache`]):
+/// [`BOUNDED_TABLE_CACHE`], or `LEGION_DEBUG_TIER_NGRAM_MIB` (A/B runs, `docs/debug-env.md`).
+pub fn bounded_table_cache() -> u64 {
+    std::env::var("LEGION_DEBUG_TIER_NGRAM_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(BOUNDED_TABLE_CACHE, |mib| mib << 20)
+}
+
 /// The n-gram table beside the experts, for [`size`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Table {
     pub bytes: u64,
+    /// The row cache a direct table keeps beside a bounded tier ([`bounded_table_cache`]);
+    /// whether the experts fit whole is decided with [`TABLE_CACHE`] all the same.
+    pub cache: u64,
     /// `--ngram-io ram` or `mmap`: the table is in RAM whole whatever the experts get.
     pub in_ram: bool,
     /// `--ngram-io direct`: never in RAM whole.
@@ -271,6 +288,14 @@ pub fn size(
     if room >= all + table_min {
         return Sizing::Whole;
     }
+    // Beside a bounded tier a direct table keeps the row cache it is given ([`Table::cache`]).
+    let table_min = table.map_or(0, |t| {
+        if t.in_ram {
+            t.bytes
+        } else {
+            t.cache.min(t.bytes)
+        }
+    });
     // The most slots that fit with the staging they leave to do ([`stage_sets`]).
     let left = room.saturating_sub(table_min);
     let stage = |slots: usize| {
@@ -305,18 +330,19 @@ pub fn size(
 /// `docs/debug-env.md`): the tier is sized as on a machine with that much memory, all of it
 /// available, or as `total:available` says (a 32 GB machine has some 27 GiB available: "32:27"
 /// gives it its own margin, "27" the smaller one of a 27 GiB machine). Not a tuning knob: real
-/// machines are sized from `/proc/meminfo`.
+/// machines are sized from `/proc/meminfo` within the process's cgroup limit and cpuset
+/// ([`MemInfo::read`]). The cap stands in for both: it is taken against the machine's
+/// available memory alone (a cap with a cgroup limit as tight sizes as it did before).
 pub fn mem_info() -> MemInfo {
-    let real = MemInfo::read();
     match std::env::var("LEGION_DEBUG_HOST_MEM_GIB")
         .ok()
         .and_then(|v| debug_mem(&v))
     {
         Some((total, available)) => MemInfo {
             total,
-            available: available.min(real.available.max(1)),
+            available: available.min(MemInfo::read_host().available.max(1)),
         },
-        None => real,
+        None => MemInfo::read(),
     }
 }
 
@@ -470,6 +496,9 @@ struct Inner {
     pass: Mutex<Option<passes::Running>>,
     /// A decode step's reads its fetch left running ([`Landing`]).
     landing: Mutex<Option<Landing>>,
+    /// `(layer, slot)`: RAM slots whose reads failed after their caches named the new expert
+    /// ([`Self::land`]); [`Self::settle_into`] empties them.
+    lost: Mutex<Vec<(usize, usize)>>,
     counts: Counters,
 }
 
@@ -799,6 +828,7 @@ impl HostTier {
             pool,
             pass: Mutex::new(None),
             landing: Mutex::new(None),
+            lost: Mutex::new(Vec::new()),
             counts: Counters::default(),
         });
         let id = {
@@ -995,7 +1025,13 @@ impl HostTier {
             .iter()
             .flat_map(|&(e, s)| inner.reads(il, e, To::Slot(s)))
             .collect();
-        inner.pool.run(jobs)?;
+        if let Err(e) = inner.pool.run(jobs) {
+            // The slots took the experts before their reads: empty again.
+            for &(_, s) in &loads {
+                st.caches[il].drop_slot(s);
+            }
+            return Err(e);
+        }
         Ok(loads.len())
     }
 
@@ -1204,6 +1240,14 @@ impl Inner {
         let r = group.wait();
         // Taken only now: the share's pool looks the reads up until they are done.
         let l = self.landing.lock().unwrap().take();
+        if r.is_err()
+            && let Some(l) = &l
+        {
+            // The RAM slots among the reads' targets hold no whole expert.
+            let slots = l.at.iter().filter(|&&i| i < self.slots);
+            let mut lost = self.lost.lock().unwrap();
+            lost.extend(slots.map(|&s| (l.layer, s)));
+        }
         r?;
         if let Some(l) = l {
             self.zero_pads(l.layer, &l.index);
@@ -1224,8 +1268,10 @@ impl Inner {
     }
 
     fn take_ahead(&self, st: &mut State, il: Option<usize>) -> Result<Vec<(usize, usize)>, String> {
-        self.land()?;
+        let landed = self.land();
+        // Also after a failed landing: its RAM slots are emptied before the error returns.
         self.settle_into(st);
+        landed?;
         let Some(a) = st.ahead.take() else {
             return Ok(Vec::new());
         };

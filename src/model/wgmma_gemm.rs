@@ -186,13 +186,13 @@ pub struct Args {
 }
 
 /// Whether the current device runs the kernels: compute capability 9.0 and an sm_90a binary.
-pub fn supported() -> bool {
+pub fn supported() -> Result<bool, String> {
     #[cfg(feature = "cuda")]
     {
         launch::supported()
     }
     #[cfg(not(feature = "cuda"))]
-    false
+    Ok(false)
 }
 
 /// `dst = scale * (w . x) (+ res)` on the current device and `stream`: `w` `m` rows and `x` `n`
@@ -220,6 +220,7 @@ pub(crate) mod launch {
     use std::sync::atomic::{AtomicI8, Ordering};
 
     use super::{Args, BM, Kind, ROW_BYTES, THREADS, desc_hi, fits, tiles};
+    use crate::hw::cuda_probe;
 
     /// `dim3`.
     #[repr(C)]
@@ -272,7 +273,6 @@ pub(crate) mod launch {
         fn cudaFuncGetAttributes(attr: *mut FuncAttributes, func: *const c_void) -> c_int;
         pub(crate) fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int)
         -> c_int;
-        pub(crate) fn cudaGetLastError() -> c_int;
         fn cuTensorMapEncodeTiled(
             map: *mut TensorMap,
             dtype: u32,
@@ -305,20 +305,23 @@ pub(crate) mod launch {
     /// Per device and kernel: the shared-memory opt-in, 0 not yet, 1 done, -1 refused.
     static SMEM: [[AtomicI8; 4]; DEVICES] = [const { [const { AtomicI8::new(0) }; 4] }; DEVICES];
 
-    pub(crate) fn current() -> Option<usize> {
+    pub(crate) fn current() -> Result<usize, String> {
         let mut dev: c_int = 0;
         // SAFETY: a plain query.
-        let ok = unsafe { cudaGetDevice(&mut dev) } == 0;
-        (ok && (0..DEVICES as c_int).contains(&dev)).then_some(dev as usize)
+        cuda_probe::required("Hopper current device", || unsafe {
+            cudaGetDevice(&mut dev)
+        })?;
+        if !(0..DEVICES as c_int).contains(&dev) {
+            return Err(format!("Hopper device {dev} exceeds capability cache"));
+        }
+        Ok(dev as usize)
     }
 
     /// Compute capability 9.0 exactly (wgmma and setmaxnreg are sm_90a instructions, which
     /// no later GPU runs) and the sm_90a bodies in the binary (the probe's static shared memory;
     /// a plain sm_90 build has trap stubs there). Asked once per device, no launch.
-    pub(super) fn supported() -> bool {
-        let Some(dev) = current() else {
-            return false;
-        };
+    pub(super) fn supported() -> Result<bool, String> {
+        let dev = current()?;
         let slot = &SUPPORTED[dev];
         let mut s = slot.load(Ordering::Relaxed);
         if s == 0 {
@@ -326,49 +329,72 @@ pub(crate) mod launch {
             let ok = unsafe {
                 let (mut major, mut minor) = (0, 0);
                 let mut fa: FuncAttributes = std::mem::zeroed();
-                let ok = cudaDeviceGetAttribute(&mut major, DEV_ATTR_CC_MAJOR, dev as c_int) == 0
-                    && cudaDeviceGetAttribute(&mut minor, DEV_ATTR_CC_MINOR, dev as c_int) == 0
-                    && (major, minor) == (9, 0)
-                    && cudaFuncGetAttributes(&mut fa, legion_wgmma_gemm_probe) == 0
-                    && fa.shared > 0;
-                if !ok {
-                    cudaGetLastError();
+                cuda_probe::required("Hopper compute capability major", || {
+                    cudaDeviceGetAttribute(&mut major, DEV_ATTR_CC_MAJOR, dev as c_int)
+                })?;
+                cuda_probe::required("Hopper compute capability minor", || {
+                    cudaDeviceGetAttribute(&mut minor, DEV_ATTR_CC_MINOR, dev as c_int)
+                })?;
+                if (major, minor) != (9, 0) {
+                    tracing::warn!(
+                        dev,
+                        major,
+                        minor,
+                        "Hopper WGMMA requires compute capability 9.0; using fallback"
+                    );
+                    false
+                } else {
+                    let image = cuda_probe::check("Hopper WGMMA image", &[98, 209], || {
+                        cudaFuncGetAttributes(&mut fa, legion_wgmma_gemm_probe)
+                    })? && fa.shared > 0;
+                    if !image {
+                        tracing::warn!(
+                            dev,
+                            "Hopper WGMMA sm_90a image unavailable; --hopper-gemm and --hopper-attn use fallback kernels; rebuild with CMAKE_CUDA_ARCHITECTURES=90a"
+                        );
+                    }
+                    image
                 }
-                ok
             };
             s = if ok { 1 } else { -1 };
             slot.store(s, Ordering::Relaxed);
         }
-        s > 0
+        Ok(s > 0)
     }
 
-    fn opt_in(dev: usize, i: usize, bytes: usize) -> bool {
+    fn opt_in(dev: usize, i: usize, bytes: usize) -> Result<bool, String> {
         let slot = &SMEM[dev][i];
         let mut s = slot.load(Ordering::Relaxed);
         if s == 0 {
             // SAFETY: a kernel of the table and its shared memory size.
             s = unsafe {
-                if cudaFuncSetAttribute(
-                    legion_wgmma_gemm_kernels[i],
-                    FUNC_ATTR_MAX_DYNAMIC_SHARED,
-                    bytes as c_int,
-                ) == 0
-                {
+                if cuda_probe::check("Hopper GEMM shared memory", &[1, 98, 209, 801], || {
+                    cudaFuncSetAttribute(
+                        legion_wgmma_gemm_kernels[i],
+                        FUNC_ATTR_MAX_DYNAMIC_SHARED,
+                        bytes as c_int,
+                    )
+                })? {
                     1
                 } else {
-                    cudaGetLastError();
                     -1
                 }
             };
             slot.store(s, Ordering::Relaxed);
         }
-        s > 0
+        Ok(s > 0)
     }
 
     /// The tensor map of `rows` rows of `k` values of `kind` at `base`, in boxes of one 128-byte
     /// K step x `box_rows` rows, 128-byte swizzle, zeros past the edges; `None` where the driver
     /// refuses it.
-    fn map(kind: Kind, base: *const u8, k: i64, rows: i64, box_rows: i64) -> Option<TensorMap> {
+    fn map(
+        kind: Kind,
+        base: *const u8,
+        k: i64,
+        rows: i64,
+        box_rows: i64,
+    ) -> Result<Option<TensorMap>, String> {
         map_2d(
             kind.tensor_map_type(),
             base,
@@ -392,9 +418,12 @@ pub(crate) mod launch {
         row_bytes: u64,
         box_inner: u32,
         box_rows: u32,
-    ) -> Option<TensorMap> {
+    ) -> Result<Option<TensorMap>, String> {
         if (base as usize) % 16 != 0 || row_bytes % 16 != 0 {
-            return None;
+            tracing::warn!(
+                "Hopper tensor map requires 16-byte base and row alignment; using fallback"
+            );
+            return Ok(None);
         }
         let mut m = TensorMap([0; 16]);
         let dims = [inner, rows];
@@ -418,7 +447,20 @@ pub(crate) mod launch {
                 0,
             )
         };
-        (r == 0).then_some(m)
+        match r {
+            0 => Ok(Some(m)),
+            // CUDA_ERROR_INVALID_VALUE / CUDA_ERROR_NOT_SUPPORTED: a map the driver cannot encode.
+            1 | 801 => {
+                tracing::warn!(
+                    code = r,
+                    "Hopper cuTensorMapEncodeTiled refused the layout; using fallback"
+                );
+                Ok(None)
+            }
+            _ => Err(format!(
+                "Hopper cuTensorMapEncodeTiled: CUDA driver error {r}"
+            )),
+        }
     }
 
     pub(super) unsafe fn run(
@@ -429,19 +471,17 @@ pub(crate) mod launch {
         stream: *mut c_void,
     ) -> Result<bool, String> {
         debug_assert_eq!(ROW_BYTES, kind.bk() * kind.elem_bytes());
-        if !fits(kind, a.k, a.m, a.n) || !supported() {
+        if !fits(kind, a.k, a.m, a.n) || !supported()? {
             return Ok(false);
         }
-        let Some(dev) = current() else {
-            return Ok(false);
-        };
+        let dev = current()?;
         let i = kind.kernel_index(!a.res.is_null());
-        if !opt_in(dev, i, kind.smem_bytes()) {
+        if !opt_in(dev, i, kind.smem_bytes())? {
             return Ok(false);
         }
         let (Some(mw), Some(mx)) = (
-            map(kind, w, a.k, a.m, BM),
-            map(kind, x, a.k, a.n, kind.bn()),
+            map(kind, w, a.k, a.m, BM)?,
+            map(kind, x, a.k, a.n, kind.bn())?,
         ) else {
             return Ok(false);
         };

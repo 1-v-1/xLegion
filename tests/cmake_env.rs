@@ -3,7 +3,7 @@
 #[path = "../build/cmake_env.rs"]
 mod cmake_env;
 
-use cmake_env::{arch_specific, archs_from_compute_caps, cmake_bool};
+use cmake_env::{arch_specific, archs_from_compute_caps, cmake_bool, hopper_image_warning};
 
 #[test]
 fn truthy_values_map_to_on() {
@@ -41,4 +41,28 @@ fn compute_caps_parse() {
     assert_eq!(archs_from_compute_caps("7.0\n7.0\n8.9\n"), vec!["70", "89"]);
     assert!(archs_from_compute_caps("").is_empty());
     assert!(archs_from_compute_caps("No devices were found\n").is_empty());
+}
+
+#[test]
+fn warns_when_hopper_can_select_only_a_plain_image() {
+    for archs in [
+        "90",
+        "90-real",
+        "80;90-virtual",
+        "native",
+        "all",
+        "all-major",
+    ] {
+        assert!(hopper_image_warning(archs), "{archs}");
+    }
+    for archs in [
+        "90a",
+        "90-virtual;90a-real",
+        "90a-virtual",
+        "89",
+        "121a",
+        "70",
+    ] {
+        assert!(!hopper_image_warning(archs), "{archs}");
+    }
 }

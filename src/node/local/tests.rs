@@ -3,6 +3,13 @@
 
 use super::*;
 
+fn hello(n_blocks: u32) -> Reply {
+    Reply::Hello {
+        n_blocks,
+        router_miss: None,
+    }
+}
+
 #[test]
 fn requests_are_answered_in_order() {
     let (mut link, serve) = local_link();
@@ -11,7 +18,7 @@ fn requests_are_answered_in_order() {
         serve.serve(&mut |req| match req {
             Request::Resize { n_blocks } => {
                 seen.push(n_blocks);
-                Reply::Hello { n_blocks }
+                hello(n_blocks)
             }
             _ => Reply::Error("unexpected".into()),
         });
@@ -22,11 +29,11 @@ fn requests_are_answered_in_order() {
     }
     assert_eq!(link.owed(), 3);
     // The last reply; every owed one is read.
-    assert_eq!(link.wait().unwrap(), Reply::Hello { n_blocks: 3 });
+    assert_eq!(link.wait().unwrap(), hello(3));
     assert_eq!(link.owed(), 0);
     assert_eq!(
         link.call(Request::Resize { n_blocks: 9 }).unwrap(),
-        Reply::Hello { n_blocks: 9 }
+        hello(9)
     );
     drop(link);
     assert_eq!(rank.join().unwrap(), vec![1, 2, 3, 9]);
@@ -56,7 +63,7 @@ fn older_replies_are_read_and_the_last_ones_left() {
     let rank = std::thread::spawn(move || {
         serve.serve(&mut |req| match req {
             Request::ClearSlot { slot: 1 } => Reply::Error("slot 1".into()),
-            Request::Resize { n_blocks } => Reply::Hello { n_blocks },
+            Request::Resize { n_blocks } => hello(n_blocks),
             _ => Reply::Done,
         })
     });
@@ -69,7 +76,7 @@ fn older_replies_are_read_and_the_last_ones_left() {
     link.wait_older(1).unwrap();
     assert_eq!(link.owed(), 1);
     // The one left is the last request's.
-    assert_eq!(link.wait().unwrap(), Reply::Hello { n_blocks: 4 });
+    assert_eq!(link.wait().unwrap(), hello(4));
     // An error among the older ones is the error; the ones after it stay owed.
     link.send(Request::ClearSlot { slot: 1 }).unwrap();
     link.send(Request::ClearSlot { slot: 2 }).unwrap();

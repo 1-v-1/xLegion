@@ -86,7 +86,7 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn memory_bytes(info: &str, key: &str) -> io::Result<u64> {
+pub(crate) fn memory_bytes(info: &str, key: &str) -> io::Result<u64> {
     for line in info.lines() {
         let mut words = line.split_whitespace();
         if words.any(|word| word == key) {

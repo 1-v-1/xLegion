@@ -9,6 +9,42 @@ fn halves_are_on_unless_the_debug_variable_is_0() {
     assert_eq!(FFN, ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]);
 }
 
+/// The DeltaNet mixer in halves with its inputs by default; `LEGION_DEBUG_QWEN35_TP_MIXER_HALVES`
+/// `1` the halves from the delta rule on only, `0` whole.
+#[test]
+fn mixer_halves_are_on_unless_the_debug_variable_is_0_or_1() {
+    assert_eq!(mixer_of(None), 2);
+    assert_eq!(mixer_of(Some("2")), 2);
+    assert_eq!(mixer_of(Some("")), 2);
+    assert_eq!(mixer_of(Some("x")), 2);
+    assert_eq!(mixer_of(Some("1")), 1);
+    assert_eq!(mixer_of(Some(" 1 ")), 1);
+    assert_eq!(mixer_of(Some("0")), 0);
+    assert_eq!(mixer_of(Some(" 0 ")), 0);
+}
+
+/// The gated attention layers in halves by default; `LEGION_DEBUG_QWEN35_TP_ATTN_HALVES=0`
+/// whole.
+#[test]
+fn attention_halves_are_on_unless_the_debug_variable_is_0() {
+    assert!(attn_of(None));
+    assert!(attn_of(Some("1")));
+    assert!(attn_of(Some("")));
+    assert!(!attn_of(Some("0")));
+    assert!(!attn_of(Some(" 0 ")));
+}
+
+/// The post-attention norm in the mixer sums by default; `LEGION_DEBUG_QWEN35_TP_POST_NORM=0`
+/// in the SwiGLUs.
+#[test]
+fn post_norm_folds_unless_the_debug_variable_is_0() {
+    assert!(post_norm_of(None));
+    assert!(post_norm_of(Some("1")));
+    assert!(post_norm_of(Some("")));
+    assert!(!post_norm_of(Some("0")));
+    assert!(!post_norm_of(Some(" 0 ")));
+}
+
 /// Four FFN parts by default; `LEGION_DEBUG_QWEN35_TP_PARTS=2` the halves, at most four.
 #[test]
 fn parts_default_to_three_and_stay_in_range() {

@@ -22,6 +22,29 @@ fn residency(argv: &[&str]) -> ResidencyConfig {
 }
 
 #[test]
+fn cpu_expert_share_flag() {
+    // Not given: the load picks it from the run's GPUs (`CpuShareConfig::resolved`).
+    let c = residency(&[]).cpu_share;
+    assert!(c.unset);
+    assert_eq!((c.share, c.auto), (0.0, false));
+    assert!(!ResidencyConfig::default().cpu_share.unset);
+    // An explicit off stays off.
+    let c = residency(&["--cpu-expert-share", "0"]).cpu_share;
+    assert!(!c.unset);
+    assert_eq!((c.share, c.auto), (0.0, false));
+    assert_eq!(c.resolved(1), c);
+    let c = residency(&["--cpu-expert-share", "auto"]).cpu_share;
+    assert!(!c.unset);
+    assert_eq!((c.share, c.auto), (1.0, true));
+    let c = residency(&["--cpu-expert-share", "0.5"]).cpu_share;
+    assert_eq!((c.share, c.auto, c.unset), (0.5, false, false));
+    for bad in ["-0.1", "1.5", "on"] {
+        let argv = ["legion", "serve", "--cpu-expert-share", bad];
+        assert!(Cli::try_parse_from(argv).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn expert_heat_pass_cap_flag() {
     assert_eq!(residency(&[]).heat_pass_cap, 0.0);
     assert_eq!(ResidencyConfig::default().heat_pass_cap, 0.0);
@@ -626,6 +649,43 @@ fn deterministic_flag() {
 }
 
 #[test]
+fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
+    use clap::{CommandFactory, FromArgMatches};
+
+    let check = |argv: &[&str]| {
+        let command = Cli::command().mut_subcommand("serve", |c| {
+            c.mut_arg("spec_draft_temperature", |a| a.env(None::<&str>))
+        });
+        let matches = command
+            .try_get_matches_from(["legion", "serve"].into_iter().chain(argv.iter().copied()))
+            .unwrap();
+        let Command::Serve(a) = Cli::from_arg_matches(&matches).unwrap().command else {
+            unreachable!()
+        };
+        a.engine
+            .check_deterministic(&a.engine.model.served_switches())
+    };
+    for args in [
+        vec!["--spec-draft-temperature", "0.75"],
+        vec!["--spec-draft-temperature", "inf"],
+        vec!["--qsa-topk-ggml"],
+        vec!["--itl-target", "50"],
+        vec!["--ttft-target", "500"],
+        vec!["--itl-target", "50", "--ttft-target", "500"],
+    ] {
+        assert!(check(&args).is_ok(), "ordinary serving: {args:?}");
+        let on = [vec!["--deterministic"], args.clone()].concat();
+        let error = check(&on).unwrap_err().to_string();
+        assert!(error.contains("--deterministic"), "{error}");
+        assert!(error.contains(args[0]), "{error}");
+        // Turning off gathering does not bypass any contract guard.
+        assert!(check(&[on, vec!["--deterministic-gather-ms", "0"]].concat()).is_err());
+    }
+    assert!(check(&["--deterministic"]).is_ok());
+    assert!(check(&["--deterministic", "--spec-draft-temperature", "0"]).is_ok());
+}
+
+#[test]
 fn deterministic_reaches_the_expert_cache() {
     // #1165: the residency settings carry --deterministic; off without it.
     assert!(!serve_args(&[]).engine.residency().deterministic);
@@ -915,5 +975,22 @@ fn tu_attn_ffma_flag() {
     assert!(model(&["--tu-attn-ffma"]));
     assert!(
         !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu).tu_attn_ffma
+    );
+}
+
+#[test]
+fn paged_quant_decode_flag() {
+    let model = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Serve(args) => args.engine.model.paged_quant_decode,
+            _ => unreachable!("the parser returned a command other than serve"),
+        }
+    };
+    assert!(!model(&[]));
+    assert!(model(&["--paged-quant-decode"]));
+    assert!(
+        !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu)
+            .paged_quant_decode
     );
 }

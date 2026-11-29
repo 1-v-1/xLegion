@@ -279,9 +279,8 @@ pub(super) struct ModelArgs {
     /// are. No step then reads the BF16 weights, so they are not loaded: the dense projections
     /// take the copies' ~2.7 GiB only, about 2.7 GiB less than without --dense-fp8 (~5.4 GiB
     /// less than --dense-fp8 alone; with --tp-rank, each rank's share of them). The prompt
-    /// steps of qwen4exp models also take --ple-ops' two ops for the per-layer n-gram
-    /// embedding, and the MTP head's prompt take-ins one op for its input norms (the same bits
-    /// per op as ggml's nodes). Aims at faster prefill; moves the output further than
+    /// steps of qwen4exp models also take the MTP head's prompt take-ins as one op for its
+    /// input norms (the same bits as ggml's nodes). Aims at faster prefill; moves the output further than
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
@@ -370,19 +369,21 @@ pub(super) struct ModelArgs {
     /// the same outputs. At several sequences it also folds different users' routings.
     #[arg(long, value_name = "ROUTINGS", value_parser = non_negative, default_value_t = 0.0)]
     pub expert_heat_pass_cap: f32,
-    /// Hybrid decode (opt-in, CUDA; decode and verify steps of up to 8 tokens): the host
-    /// computes this share of each MoE layer's missed experts (those read from host memory) on
-    /// a pinned worker pool per NUMA node while the GPU computes the rest, cutting the bytes the
-    /// GPU reads over the link. 0 (the default) is off. POWER9: changes outputs slightly (the
-    /// host kernels sum in another order than the GPU's). x86 with AVX2, FMA and F16C: the
-    /// same outputs (the host computes the GPU kernels' bits; the activations' quantization
-    /// and SwiGLU stay on the GPU), and `auto` starts each layer's share from the link's and the
-    /// pool's measured time per expert, then moves it toward whichever of the GPU and the pool
-    /// waited. Ignored elsewhere. With the bounded host tier (part of the experts in RAM) the
-    /// host takes only misses held in RAM; those read from disk stay on the GPU. From
-    /// Strata-AC922's POWER9 CPU expert share (`--pcie-frac`).
-    #[arg(long, value_name = "SHARE|auto", value_parser = share_arg, default_value = "0")]
-    pub cpu_expert_share: ShareArg,
+    /// Hybrid decode (CUDA; decode and verify steps of up to 8 tokens): the host computes this
+    /// share of each MoE layer's missed experts (those read from host memory) on a pinned
+    /// worker pool per NUMA node while the GPU computes the rest, cutting the bytes the GPU
+    /// reads over the link. 0 is off. POWER9: changes outputs slightly (the host kernels sum in
+    /// another order than the GPU's). x86 with AVX2, FMA and F16C: the same outputs (the host
+    /// computes the GPU kernels' bits; the activations' quantization and SwiGLU stay on the
+    /// GPU), and `auto` starts each layer's share from the link's and the pool's measured time
+    /// per expert, then moves it toward whichever of the GPU and the pool waited. Ignored
+    /// elsewhere. With the bounded host tier (part of the experts in RAM) the host takes only
+    /// misses held in RAM; those read from disk stay on the GPU. Default: `auto` on such an x86
+    /// host when the model runs on one CUDA GPU (it only acts when experts live in host
+    /// memory), 0 elsewhere (POWER9, the GB10, several GPUs). From Strata-AC922's POWER9 CPU
+    /// expert share (`--pcie-frac`).
+    #[arg(long, value_name = "SHARE|auto", value_parser = share_arg)]
+    pub cpu_expert_share: Option<ShareArg>,
     /// Worker threads of each NUMA node's `--cpu-expert-share` pool (0: `--cpu-expert-smt`
     /// per core of the node, less two cores left to the engine's threads).
     #[arg(long, default_value_t = 0)]
@@ -550,6 +551,15 @@ pub(super) struct ModelArgs {
     /// ignore it.
     #[arg(long)]
     pub tu_attn_ffma: bool,
+    /// On GPUs before sm_80 (GTX 16xx, RTX 20xx, V100) with a q8_0 / q4_0 cache: decode steps
+    /// read the cache in place through the paged decode kernel instead of gathering every
+    /// sequence's span to F16 and transposing V each step, whose cost grows with the context
+    /// (a GTX 1660 Ti, Qwen3.5-4B, q8_0 cache: decode 60.1 -> 68.9 tok/s at a 2K context,
+    /// 40.4 -> 62.1 at 8K). Prompt steps keep the gather path. Not the default's bits: greedy
+    /// output can differ from it (F32 dot products and an online softmax against F16
+    /// matmuls). F16 caches and sm_80+ GPUs page every step already and ignore it.
+    #[arg(long)]
+    pub paged_quant_decode: bool,
     /// qwen4exp prompt steps: score the sparse-attention indexer's pools with ggml's ops (pool
     /// mask, lightning indexer, bias add) instead of Legion's one-op kernel, which computes the
     /// same bits faster. For comparisons.
@@ -557,7 +567,7 @@ pub(super) struct ModelArgs {
     pub qsa_scores_ggml: bool,
     /// qwen4exp prompt steps: pick the indexer's best pools with ggml's top_k instead of
     /// Legion's one-launch top-k (the same pools, but for scores tied exactly at the threshold).
-    /// For comparisons.
+    /// For comparisons. Rejected with --deterministic because cutoff ties are not repeatable.
     #[arg(long)]
     pub qsa_topk_ggml: bool,
     /// qwen4exp: the hyper-connection mixer's combine-and-norm through the generic kernel
@@ -1159,10 +1169,12 @@ impl ModelArgs {
             stage_below: None,
             learn_long: !self.no_prefill_learn,
             cpu_share: legion::residency::cpu_share::CpuShareConfig {
-                share: self.cpu_expert_share.share,
-                auto: self.cpu_expert_share.auto,
+                share: self.cpu_expert_share.map_or(0.0, |s| s.share),
+                auto: self.cpu_expert_share.is_some_and(|s| s.auto),
                 workers: self.cpu_expert_workers,
                 smt: self.cpu_expert_smt as usize,
+                // Picked at load from the run's GPUs (`CpuShareConfig::resolved`).
+                unset: self.cpu_expert_share.is_none(),
             },
             ssd: SsdArgs {
                 mode: self.expert_ssd,
@@ -1185,6 +1197,16 @@ impl ModelArgs {
             deterministic: false,
         }
     }
+}
+
+/// What to do with a well-formed call naming a tool the request did not declare.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum UndeclaredToolCallsArg {
+    /// Leave the block in the reply's text, as an unparsed call always has (`--spec`'s tool
+    /// markup included).
+    Text,
+    /// Hand it to the client as a tool call, so a drifted name stays on the tool channel.
+    Call,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1219,7 +1241,9 @@ struct EngineArgs {
     /// and pinned host buffers on its own node, the rest unbound, never interleaved); `<node>`
     /// or `<node>,<node>` binds to those nodes; `off` leaves placement to the OS. A process
     /// already restricted by numactl, taskset or a cpuset is kept as it is. One-node machines
-    /// (desktops, GB10, GH200) are left alone. Turn it off to place the process yourself, or to
+    /// (desktops, GB10) are left alone. On one-CPU-node machines with separate HBM nodes,
+    /// `auto` keeps placement unchanged; an explicit CPU node also binds memory there.
+    /// Turn it off to place the process yourself, or to
     /// let a model whose host memory outgrows the GPUs' node spill to another node.
     #[arg(long, default_value = "auto", value_name = "auto|off|NODE[,NODE...]")]
     numa: NumaMode,
@@ -1259,7 +1283,7 @@ struct EngineArgs {
     /// nothing decoding a prompt still gets the full --max-batch-tokens. Long prompts read
     /// slower meanwhile; pair it with --ttft-target. The fit error is logged every 30 s. Only
     /// step boundaries move. Not with --pipeline-groups above 1 (nor over two machines
-    /// without --pipeline-groups 1).
+    /// without --pipeline-groups 1), or with --deterministic.
     #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(1..))]
     itl_target: Option<u32>,
     /// Model engine: time-to-first-token target in ms, from a request's arrival (off by
@@ -1336,6 +1360,15 @@ struct EngineArgs {
     /// steps).
     #[arg(long)]
     prefill_even: bool,
+    /// Model engine: a prompt chunk bigger than this many tokens holds whole multiples of it,
+    /// and the part of a prompt past them runs as a step of its own, so a prompt is cut where
+    /// steps of this size cut it, only fewer times: an 8,240-token prompt in steps of 12,288
+    /// runs as 8,192 + 48 (4,096 + 4,096 + 48 in steps of 4,096). The bigger steps then give
+    /// the same greedy output as steps of this size for a prompt alone in its steps (decode
+    /// rows sharing a step move the cuts). 0 (the default): off, a bigger step takes the whole
+    /// prompt it holds, which can move the output. --prefill-even keeps its own step sizes.
+    #[arg(long, value_name = "TOKENS", default_value_t = 0)]
+    prompt_step_grid: usize,
     /// Model engine: before taking requests, run one prompt of about this many tokens (greedy,
     /// one output token). A step larger than any before it grows its buffers: the step's compute
     /// buffer, ggml-cuda's pool and, under --tp-rank, the pinned exchange buffers (registered
@@ -1546,6 +1579,18 @@ struct EngineArgs {
     /// sequences kept for prefix caching, the tokens it shares with each and its checkpoints.
     #[arg(long)]
     ring_checkpoint_log: bool,
+    /// Tool calls: `call` hands a well-formed call naming a tool the request did not declare to
+    /// the client instead of leaving its markup in the reply text. A drifted name then reaches
+    /// the tool channel (the client reports an unknown tool) rather than the conversation.
+    #[arg(long, value_enum, default_value_t = UndeclaredToolCallsArg::Text)]
+    undeclared_tool_calls: UndeclaredToolCallsArg,
+    /// Chat replies end (finish reason `stop`) when the model writes its end of reasoning
+    /// (`</think>`, Gemma 4's `<channel|>`) with no reasoning open: after its reasoning closed,
+    /// or in the answer with thinking off. For models that end replies with `</think>` before
+    /// their end-of-turn token and, when sampled, run on past it in one answer after another
+    /// (Fara1.5). The token is left out of the reply. Off by default.
+    #[arg(long)]
+    stop_on_reasoning_close: bool,
     /// Model engine, debug (#46): with --prefix-cache-interval, end a prefill step at every
     /// point as before in-step saves (one more step per point), even where the step could save
     /// the state inside it. Off by default; for comparing the two ways' bits.
@@ -1571,16 +1616,18 @@ struct EngineArgs {
     /// repeated prefix is read again, and the drafts do not adapt. Requests decoded at the same time share steps whose size
     /// changes the sums (#49), so it also admits requests in waves (see
     /// --deterministic-gather-ms): requests sent together give the same bytes every run, and
-    /// a request sent while others run waits for them to finish.
+    /// a request sent while others run waits for them to finish. Refuses a positive
+    /// --spec-draft-temperature, --qsa-topk-ggml, --itl-target and --ttft-target.
     #[arg(long)]
     deterministic: bool,
     /// With --deterministic: an idle server gathers requests until none has arrived for this
     /// many milliseconds (at most 20 times as long), admits them together in a fixed order (by
-    /// prompt, then limits; equal requests in arrival order), and holds requests that arrive
-    /// while they run until all of them are done. Default 200 ms (each wave's first request
-    /// waits that long; a client that sends the next request once one finishes must make it
-    /// within the window, ~50 ms measured on a POWER9 host). 0: admit requests as they arrive,
-    /// as without --deterministic; then requests decoded together follow their arrival timing.
+    /// prompt, then limits, then sampling and constraints; equal requests in arrival order),
+    /// and holds requests that arrive while they run until all of them are done. Default 200
+    /// ms (each wave's first request waits that long; a client that sends the next request
+    /// once one finishes must make it within the window, ~50 ms measured on a POWER9 host).
+    /// 0: admit requests as they arrive, as without --deterministic; then requests decoded
+    /// together follow their arrival timing.
     #[arg(
         long,
         value_name = "MS",
@@ -1688,8 +1735,7 @@ struct EngineArgs {
 }
 
 impl EngineArgs {
-    /// Refuses switches that make `--deterministic`'s output follow the expert cache's contents
-    /// (`--expert-mv-vram` 1 and 2 sum a cached expert in another order than an uncached one).
+    /// Refuses settings incompatible with repeatable deterministic waves.
     fn check_deterministic(&self, switches: &Switches) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.deterministic || switches.expert_mv_vram.unwrap_or(0) == 0,
@@ -1699,6 +1745,21 @@ impl EngineArgs {
         anyhow::ensure!(
             !self.deterministic || self.prefix_cache_states.unwrap_or(0) == 0,
             "--deterministic turns prefix caching off: --prefix-cache-states must be 0 or left out"
+        );
+        anyhow::ensure!(
+            !self.deterministic || self.draft_settings.spec_draft_temperature <= 0.0,
+            "--deterministic requires --spec-draft-temperature 0: stochastic drafts share \
+             an RNG across requests"
+        );
+        anyhow::ensure!(
+            !self.deterministic || !self.model.qsa_topk_ggml,
+            "--deterministic cannot use --qsa-topk-ggml: ggml QSA top-k cutoff ties \
+             are not repeatable"
+        );
+        anyhow::ensure!(
+            !self.deterministic || (self.itl_target.is_none() && self.ttft_target.is_none()),
+            "--deterministic cannot use --itl-target or --ttft-target: SLO scheduling \
+             changes steps using measured times"
         );
         Ok(())
     }
@@ -1835,7 +1896,8 @@ struct ServerArgs {
     /// more than axum's built-in 2 MB default.
     #[arg(long, default_value_t = 64)]
     max_request_mb: usize,
-    /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then exit anyway.
+    /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses
+    /// still streaming (cleanly, so clients see the stream end) and exit.
     #[arg(long, default_value_t = 30)]
     shutdown_timeout_secs: u64,
     /// Name to serve the model under; repeatable. Replaces the engine id in `/v1/models`.
@@ -2229,6 +2291,7 @@ pub async fn run(
                 model_path,
                 mmproj: e.model.mmproj.clone(),
                 no_mmproj: e.model.no_mmproj,
+                vision_cpu: false,
                 model_name: e
                     .model_name
                     .or_else(|| e.model.hfmodel.as_deref().and_then(hfmodel::repo_id)),
@@ -2251,6 +2314,8 @@ pub async fn run(
                 ring_checkpoint_every: e.ring_checkpoint_every,
                 ring_checkpoint_span: e.ring_checkpoint_span,
                 ring_checkpoint_log: e.ring_checkpoint_log,
+                undeclared_tool_calls: e.undeclared_tool_calls == UndeclaredToolCallsArg::Call,
+                stop_on_reasoning_close: e.stop_on_reasoning_close,
                 deterministic_gather,
                 admit_gather,
                 prefix_capture_cut: e.prefix_capture_cut,
@@ -2287,6 +2352,7 @@ pub async fn run(
                 first_gpu: 0,
                 prefill_chunk,
                 prefill_even: e.prefill_even,
+                prompt_grid: e.prompt_step_grid,
                 ring_step: e.prefill_chunk,
                 swa_full: e.swa_full,
                 swa_ring: e.swa_ring,
@@ -2349,6 +2415,7 @@ pub async fn run(
                 expert_mv: e.model.expert_mv == ExpertMv::Legion,
                 paged_prefill_m884: e.model.paged_prefill_m884,
                 tu_attn_ffma: e.model.tu_attn_ffma,
+                paged_quant_decode: e.model.paged_quant_decode,
                 qsa_scores_ggml: e.model.qsa_scores_ggml,
                 qsa_topk_ggml: e.model.qsa_topk_ggml,
                 hc_post_norm_generic: e.model.hc_post_norm_generic,

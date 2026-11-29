@@ -2,9 +2,10 @@
 // mix of the attention residuals, the loop controllers' input and output, the causal short convs
 // with their kept history, the L2 clips, the attention with its relative bias and per-token
 // sinks, the sigmoid gate, the SITU activation, the expert matmul of the Q8_0 / MXFP8 / plain
-// stacks and the soft-capped head. Kernel bodies only: the Rust side
-// (src/model/inkling2/ops/cuda.rs) launches them with cudaLaunchKernel, each node described
-// generically (data, shape, byte strides, type) as in legion_ink_args.
+// stacks, the soft-capped head and an RMS norm with glm_rms_norm's sums. Kernel bodies only:
+// the Rust side (src/model/inkling2/ops/cuda.rs) launches them with cudaLaunchKernelEx
+// (programmatic dependent launches on compute capability 12.x, see pdl_wait), each node
+// described generically (data, shape, byte strides, type) as in legion_ink_args.
 //
 // Correctness first (plain SIMT); sums run in another order than the CPU's, so values match it
 // to rounding, not bit for bit.
@@ -78,11 +79,42 @@ __device__ __forceinline__ const char * src(const A & a, int s) {
     return (const char *) a.src[s];
 }
 
+// Programmatic dependent launch (#1221 r5): on compute capability 12.x (the GB10) the Rust side
+// launches every kernel here with programmatic stream serialization, as glm5next.cu's kernels
+// are (launch_pdl), so the GPU sets a kernel up while the one ahead of it is still running. Each
+// kernel's first act is this wait, for the kernel ahead to complete and its writes to be
+// visible, as a plain launch does: nothing reads or writes before it (but rms_kernel's leaf
+// weights and l2_prefetch's hints), nothing triggers early, so the same bits. Below sm_90 it compiles to nothing (and the launch is plain).
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+// A decode kernel's weights (and its conv history) asked into L2 before pdl_wait (#1221 r6), so
+// their DRAM latency overlaps the kernel ahead. A prefetch moves no value into a register: L2 is
+// where every write lands, so even a line the kernel ahead then writes reads its new value after
+// the wait. The same loads, the same bits. Below sm_90 (no programmatic launches) nothing.
+__device__ __forceinline__ void l2_prefetch(const void * p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("prefetch.global.L2 [%0];\n" ::"l"(__cvta_generic_to_global(p)));
+#endif
+}
+
 __device__ __forceinline__ float pf(int32_t p) {
     return __int_as_float(p);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    return v;
+}
+
+// glm5next.cu's warp_sum<double> (rms_norm_kernel's block_sum), the same shuffles and adds.
+__device__ __forceinline__ double warp_sum(double v) {
+#pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         v += __shfl_xor_sync(0xffffffffu, v, o);
     }
@@ -127,8 +159,21 @@ __device__ __forceinline__ float e4m3(uint8_t b) {
     return s ? -v : v;
 }
 
+// e4m3's values with the float's bits put together (exponent e + 120, the mantissa's top 3
+// bits m) instead of ldexpf, no branches (#1221 r8): exact either way, all normal floats. Only
+// mm_id_stage_kernel takes it, so the kernels before it compile as they did.
+__device__ __forceinline__ float e4m3_bits(uint8_t b) {
+    const uint32_t a = b & 0x7f, e = a >> 3, m = a & 7;
+    float          v = e ? __uint_as_float((e + 120) << 23 | m << 20) : (float) m * 0.001953125f;
+    if (a == 0x7f) {
+        v = 0.f;  // NaN in E4M3FN; checkpoints have none
+    }
+    return b & 0x80 ? -v : v;
+}
+
 // ---- ink_mix: params ns, eps; sources: ns states [e, n], then the queries [e, nq] ----
 __global__ void mix_kernel(const A a) {
+    pdl_wait();
     const int     ns  = a.params[0];
     const float   eps = pf(a.params[1]);
     const int64_t e = a.ne[0], n = a.ne[1], nq = a.ne[2];
@@ -266,8 +311,77 @@ __global__ void mix_kernel(const A a) {
     }
 }
 
+// rms_kernel's block.
+constexpr int RMS_THREADS = 256;
+
+// rms_kernel's scale from the block's sum of squares, the one expression of rms_kernel and
+// kv_kernel.
+__device__ __forceinline__ float rms_scale(double sum, int64_t d, float eps) {
+    return 1.0f / sqrtf((float) (sum / d) + eps);
+}
+
+// ---- ink_rms: params eps, whether w is a weight; sources x [d, rows] (contiguous), w [d] or
+// none (#1221 r6). glm5next.cu's rms_norm_kernel (glm_rms_norm) in its order: the same 256
+// threads, thread i summing (double) x² over elements i, i + 256, ... in turn, then block_sum's
+// tree (warp sums, then warp 0's sum of them, which every warp makes here: one barrier instead
+// of three), s = 1 / sqrt(sum / d + eps), x s w. A thread's K elements are loaded at once and
+// kept for the output, and w (a weight, params[1]) before pdl_wait: rms_norm_kernel has a memory
+// latency for every few of a thread's elements, twice. The same sums: the same bits. ----
+template <int K> __global__ void __launch_bounds__(RMS_THREADS) rms_kernel(const A a) {
+    const int64_t d = a.ne[0], r = blockIdx.x;
+    const float * w = (const float *) a.src[1];
+    float         wv[K];
+    if (w && a.params[1]) {
+#pragma unroll
+        for (int k = 0; k < K; k++) {
+            const int64_t i = threadIdx.x + (int64_t) k * RMS_THREADS;
+            wv[k] = i < d ? w[i] : 0.f;
+        }
+    }
+    pdl_wait();
+    if (w && !a.params[1]) {
+#pragma unroll
+        for (int k = 0; k < K; k++) {
+            const int64_t i = threadIdx.x + (int64_t) k * RMS_THREADS;
+            wv[k] = i < d ? w[i] : 0.f;
+        }
+    }
+    const float * x = (const float *) a.src[0] + r * d;
+    float         xv[K];
+#pragma unroll
+    for (int k = 0; k < K; k++) {
+        const int64_t i = threadIdx.x + (int64_t) k * RMS_THREADS;
+        xv[k] = i < d ? x[i] : 0.f;
+    }
+    double sum = 0.0;
+#pragma unroll
+    for (int k = 0; k < K; k++) {
+        if (threadIdx.x + (int64_t) k * RMS_THREADS < d) {
+            sum += (double) xv[k] * xv[k];
+        }
+    }
+    __shared__ double part[RMS_THREADS / 32];
+    sum = warp_sum(sum);
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    if (lane == 0) {
+        part[warp] = sum;
+    }
+    __syncthreads();
+    sum = warp_sum(lane < RMS_THREADS / 32 ? part[lane] : 0.0);
+    const float s = rms_scale(sum, d, pf(a.params[0]));
+    float *     o = (float *) a.dst + r * d;
+#pragma unroll
+    for (int k = 0; k < K; k++) {
+        const int64_t i = threadIdx.x + (int64_t) k * RMS_THREADS;
+        if (i < d) {
+            o[i] = w ? xv[k] * s * wv[k] : xv[k] * s;
+        }
+    }
+}
+
 // ---- ink_ctrl_in: params eps; sources cur, msg [e, n]; dst [2e, n] ----
 __global__ void ctrl_in_kernel(const A a) {
+    pdl_wait();
     const float   eps = pf(a.params[0]);
     const int64_t e   = a.ne[0] / 2;
     const int64_t t   = blockIdx.x;
@@ -289,6 +403,7 @@ __global__ void ctrl_in_kernel(const A a) {
 
 // ---- ink_ctrl_out: sources cur, msg, gain, forget (all [e, n]) ----
 __global__ void ctrl_out_kernel(const A a) {
+    pdl_wait();
     const int64_t n = a.ne[0] * a.ne[1];
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
@@ -299,6 +414,149 @@ __global__ void ctrl_out_kernel(const A a) {
     const float g = tanhf(((const float *) src(a, 2))[i]);
     const float f = tanhf(((const float *) src(a, 3))[i]);
     ((float *) a.dst)[i] = c - f * c + g * m;
+}
+
+// ---- ink_ctrl_gate (#1221 r5): a controller's gain and forget products and its output ----
+//
+// A controller's gain and forget products (F32 rows of `rank` values, glm_linear) and
+// ink_ctrl_out in one kernel at small steps, the bits of the three. At up to 8 tokens
+// glm_linear's F32 kernels (linear_mv_f32, _split, _xs in glm5next.cu; the same bits) sum row r
+// as a warp: lane L takes the 32-value blocks L + 32 q in order of q, each as two halves, a
+// 16-term FMA chain from 0 per half added to the lane's sum (from 0), then warp_sum (xor 16, 8,
+// 4, 2, 1), times the scale. With the rank at most 512 every lane has one block at most and
+// lanes 16-31 hold 0, so the xor-16 step gives lane L < 16 its sum plus 0, and the xor 8, 4, 2,
+// 1 steps make lane 0's result a balanced tree over lanes 0-15 in bit-reversed order (lane 0,
+// 8, 4, 12, 2, ...: pairs, then pairs of pairs). Here one thread makes that tree for one row:
+// its blocks' sums in that order, each plus a zero (a parameter, so the add stays), combined as
+// a binary counter; a lane without a block adds 0, which leaves a sum as it is.
+// The scale's product is __fmul_rn: glm_linear stores it, so it must not fuse into tanhf.
+
+// Rows a block of ink_ctrl_gate (its threads twice that: the gain rows, then the forget rows),
+// its tokens and its widest rank.
+constexpr int CTRL_ROWS = 32;
+constexpr int CTRL_TOK  = 8;
+constexpr int CTRL_RANK = 512;
+
+// ink_ctrl_gate: params gain scale, forget scale, a zero; sources cur, msg [e, n], d [k, n]
+// (the down projection), gain, forget F32 [k, e]; dst [e, n]: ink_ctrl_out's expression of
+// row r's gain and forget products. k a multiple of 32, at most CTRL_RANK; n at most CTRL_TOK.
+__global__ void __launch_bounds__(2 * CTRL_ROWS) ctrl_gate_kernel(const A a) {
+    const int64_t e = a.ne[0], n = a.ne[1], k = a.src_ne[2][0];
+    {
+        // this thread's gain or forget row, its 128-byte lines (l2_prefetch)
+        const int64_t r = (int64_t) blockIdx.x * CTRL_ROWS + threadIdx.x % CTRL_ROWS;
+        const int     g = threadIdx.x / CTRL_ROWS;
+        if (r < e) {
+            const char * row = src(a, 3 + g) + r * a.src_nb[3 + g][1];
+            for (int64_t b = 0; b < k * 4; b += 128) {
+                l2_prefetch(row + b);
+            }
+        }
+    }
+    pdl_wait();
+    const float   zero = pf(a.params[2]);
+    const int     nb = (int) (k / 32);
+    __shared__ float xs[CTRL_TOK * CTRL_RANK];
+    __shared__ float yf[CTRL_TOK][CTRL_ROWS];
+    for (int64_t i = threadIdx.x; i < n * k; i += blockDim.x) {
+        const int64_t t = i / k, j = i % k;
+        xs[i] = ((const float *) (src(a, 2) + t * a.src_nb[2][1]))[j];
+    }
+    __syncthreads();
+    const int     g  = threadIdx.x / CTRL_ROWS;  // 0 the gain row, 1 the forget row
+    const int     rl = threadIdx.x % CTRL_ROWS;
+    const int64_t r  = (int64_t) blockIdx.x * CTRL_ROWS + rl;
+    const bool    live = r < e;
+    // the binary counter's partial sums: 1, 2, 4 and 8 lanes
+    float s1[CTRL_TOK], s2[CTRL_TOK], s4[CTRL_TOK], s8[CTRL_TOK], y[CTRL_TOK];
+    if (live) {
+        const float4 * row = (const float4 *) (src(a, 3 + g) + r * a.src_nb[3 + g][1]);
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            // lane l of glm_linear's warp: i bit-reversed
+            const int l = ((i & 1) << 3) | ((i & 2) << 1) | ((i & 4) >> 1) | ((i & 8) >> 3);
+            float     c[CTRL_TOK];
+#pragma unroll
+            for (int t = 0; t < CTRL_TOK; t++) {
+                c[t] = 0.0f;
+            }
+            if (l < nb) {
+                float4 w[8];
+#pragma unroll
+                for (int q = 0; q < 8; q++) {
+                    w[q] = __ldg(row + l * 8 + q);
+                }
+#pragma unroll
+                for (int t = 0; t < CTRL_TOK; t++) {
+                    if (t < n) {
+                        float acc = 0.0f;
+#pragma unroll
+                        for (int h = 0; h < 2; h++) {
+                            const float v[16] = {w[4 * h].x,     w[4 * h].y,     w[4 * h].z,     w[4 * h].w,
+                                                 w[4 * h + 1].x, w[4 * h + 1].y, w[4 * h + 1].z, w[4 * h + 1].w,
+                                                 w[4 * h + 2].x, w[4 * h + 2].y, w[4 * h + 2].z, w[4 * h + 2].w,
+                                                 w[4 * h + 3].x, w[4 * h + 3].y, w[4 * h + 3].z, w[4 * h + 3].w};
+                            const float * x = xs + t * k + l * 32 + 16 * h;
+                            float         s = 0.0f;
+#pragma unroll
+                            for (int j = 0; j < 16; j++) {
+                                s += v[j] * x[j];
+                            }
+                            acc += s;
+                        }
+                        c[t] = acc + zero;  // warp_sum's xor 16: lane l + 16 holds 0
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < CTRL_TOK; t++) {
+                float v = c[t];
+                if ((i & 1) == 0) {
+                    s1[t] = v;
+                    continue;
+                }
+                v = s1[t] + v;
+                if ((i & 2) == 0) {
+                    s2[t] = v;
+                    continue;
+                }
+                v = s2[t] + v;
+                if ((i & 4) == 0) {
+                    s4[t] = v;
+                    continue;
+                }
+                v = s4[t] + v;
+                if ((i & 8) == 0) {
+                    s8[t] = v;
+                    continue;
+                }
+                y[t] = s8[t] + v;
+            }
+        }
+        const float sc = g ? pf(a.params[1]) : pf(a.params[0]);
+#pragma unroll
+        for (int t = 0; t < CTRL_TOK; t++) {
+            y[t] = __fmul_rn(y[t], sc);
+            if (g == 1 && t < n) {
+                yf[t][rl] = y[t];
+            }
+        }
+    }
+    __syncthreads();
+    if (!live || g != 0) {
+        return;
+    }
+#pragma unroll
+    for (int t = 0; t < CTRL_TOK; t++) {
+        if (t < n) {
+            const int64_t i  = t * e + r;
+            const float   c  = ((const float *) src(a, 0))[i];
+            const float   m  = ((const float *) src(a, 1))[i];
+            const float   gt = tanhf(y[t]);
+            const float   ft = tanhf(yf[t][rl]);
+            ((float *) a.dst)[i] = c - ft * c + gt * m;
+        }
+    }
 }
 
 // One output of ink_conv: win[0..K-1) the K - 1 inputs before this token's, oldest first (its
@@ -328,8 +586,18 @@ __device__ __forceinline__ float conv_out(
     return (xv + o) * scale;
 }
 
-// ---- ink_conv: params n_tok, off, has_dyn, scale; sources x [c, ng], w [K, c],
-// state [K - 1, width, n_seqs] (written back), dyn [K * heads, ng]. One thread per (sequence,
+// glm_add's `res + y` for ink_conv's residual (params[4], the source after the dynamic taps),
+// or y: an add of its own, never fused with conv_out's product.
+__device__ __forceinline__ float conv_res(const A & a, bool dyn, int64_t i, float y) {
+    if (a.params[4] == 0) {
+        return y;
+    }
+    return __fadd_rn(((const float *) src(a, dyn ? 4 : 3))[i], y);
+}
+
+// ---- ink_conv: params n_tok, off, has_dyn, scale, has_res; sources x [c, ng], w [K, c],
+// state [K - 1, width, n_seqs] (written back), dyn [K * heads, ng], the residual res [c, ng]
+// added to the output. One thread per (sequence,
 // channel), the window in registers, token after token: a decode step's. ----
 __global__ void conv_kernel(const A a) {
     const int64_t n_tok = a.params[0], off = a.params[1];
@@ -340,10 +608,15 @@ __global__ void conv_kernel(const A a) {
     const int64_t ch = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t s  = blockIdx.y;
     if (ch >= c) {
+        pdl_wait();
         return;
     }
+    // Formed only for live channels: past c they would point beyond the taps and the state.
     float * hist = (float *) ((char *) a.src[2] + s * a.src_nb[2][2] + (off + ch) * a.src_nb[2][1]);
     const float * w = (const float *) (src(a, 1) + ch * a.src_nb[1][1]);
+    l2_prefetch(w);
+    l2_prefetch(hist);
+    pdl_wait();
     float         tw[CONV_TAPS], win[CONV_TAPS];
 #pragma unroll
     for (int j = 0; j < CONV_TAPS; j++) {
@@ -361,7 +634,7 @@ __global__ void conv_kernel(const A a) {
         const int64_t t  = s * n_tok + i;
         const float   xv = x[t * c + ch];
         const float * dr = dyn ? (const float *) (src(a, 3) + t * a.src_nb[3][1]) + K * hh : nullptr;
-        out[t * c + ch]  = conv_out(tw, win, K, xv, dr, dyn, scale);
+        out[t * c + ch]  = conv_res(a, dyn, t * c + ch, conv_out(tw, win, K, xv, dr, dyn, scale));
 #pragma unroll
         for (int j = 0; j + 1 < CONV_TAPS; j++) {
             if (j + 1 < K) {
@@ -391,6 +664,7 @@ __device__ __forceinline__ float conv_in(
 // channel walking the tokens one by one (a few CTAs for the whole GPU, a memory latency a
 // token). The history is left as it was: conv_hist_kernel writes it next. ----
 __global__ void conv_prompt_kernel(const A a) {
+    pdl_wait();
     const int64_t n_tok = a.params[0], off = a.params[1];
     const bool    dyn   = a.params[2] != 0;
     const float   scale = pf(a.params[3]);
@@ -419,12 +693,13 @@ __global__ void conv_prompt_kernel(const A a) {
     const int64_t t  = s * n_tok + i;
     const float   xv = ((const float *) src(a, 0))[t * c + ch];
     const float * dr = dyn ? (const float *) (src(a, 3) + t * a.src_nb[3][1]) + K * hh : nullptr;
-    ((float *) a.dst)[t * c + ch] = conv_out(tw, win, K, xv, dr, dyn, scale);
+    ((float *) a.dst)[t * c + ch] = conv_res(a, dyn, t * c + ch, conv_out(tw, win, K, xv, dr, dyn, scale));
 }
 
 // ---- ink_conv's history after a prompt step: the last K - 1 inputs, as conv_kernel leaves
 // it. A thread per (channel, sequence), after conv_prompt_kernel read the old one. ----
 __global__ void conv_hist_kernel(const A a) {
+    pdl_wait();
     const int64_t n_tok = a.params[0], off = a.params[1];
     const int64_t c = a.ne[0];
     const int     K = (int) a.src_ne[1][0];
@@ -447,9 +722,50 @@ __global__ void conv_hist_kernel(const A a) {
     }
 }
 
+// ink_clip's factor for a row whose lane l holds elements l + 32 k in v[k] (0 past the row):
+// the one expression of clip_kernel and kv_kernel.
+__device__ __forceinline__ float clip_factor(const float (&v)[4], float thr) {
+    float ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        ss += v[k] * v[k];
+    }
+    ss               = warp_sum(ss);
+    const float norm = sqrtf(ss) + 1e-6f;
+    return fminf(fmaxf(thr / norm, 0.f), 1.f);
+}
+
 // ---- ink_clip: params thr, has_scale, has_tau, floor, alpha; sources x [d, h, n], scale [d, h],
 // pos [n]. One warp per row (d at most 128). ----
+// ink_clip of one row (lane l with elements l + 32 k): x times sc (if given) clipped to thr,
+// times the log-length factor of position p (if pos): the one expression of clip_kernel and
+// clip2_kernel.
+__device__ __forceinline__ void clip_row(
+    const float * x, const float * sc, int64_t d, float thr, const int32_t * pos, int64_t t,
+    float floor_, float alpha, float * o, int lane) {
+    float v[4];
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int64_t i = lane + 32 * k;
+        v[k]            = i < d ? x[i] * (sc ? sc[i] : 1.f) : 0.f;
+    }
+    float f = clip_factor(v, thr);
+    if (pos) {
+        const int32_t p = pos[t];
+        const float   r = fmaxf(((float) p + 1.f) * (1.f / floor_), 1.f);
+        f *= logf(r) * alpha + 1.f;
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int64_t i = lane + 32 * k;
+        if (i < d) {
+            o[i] = v[k] * f;
+        }
+    }
+}
+
 __global__ void clip_kernel(const A a) {
+    pdl_wait();
     const float thr       = pf(a.params[0]);
     const bool  has_scale = a.params[1] != 0, has_tau = a.params[2] != 0;
     const float floor_    = pf(a.params[3]), alpha = pf(a.params[4]);
@@ -459,31 +775,162 @@ __global__ void clip_kernel(const A a) {
     if (row >= rows) {
         return;
     }
-    const int64_t hd = row % h, t = row / h;
-    const float * x  = (const float *) src(a, 0) + row * d;
-    const float * sc = has_scale ? (const float *) src(a, 1) + hd * d : nullptr;
-    float         v[4];
-    float         ss = 0.f;
+    const int64_t   hd  = row % h, t = row / h;
+    const float *   x   = (const float *) src(a, 0) + row * d;
+    const float *   sc  = has_scale ? (const float *) src(a, 1) + hd * d : nullptr;
+    const int32_t * pos = has_tau ? (const int32_t *) src(a, 1 + (has_scale ? 1 : 0)) : nullptr;
+    clip_row(x, sc, d, thr, pos, t, floor_, alpha, (float *) a.dst + row * d, lane);
+}
+
+// ---- ink_clip2 (#1221 r6): ink_clip of two tensors in one launch. Params thr0, thr1, has_tau,
+// floor, alpha; sources x0 [d0, h0, n], scale0 [d0, h0], x1 [d1, h1, n], scale1 [d1, h1],
+// pos [n]; dst x0's rows, then x1's. A warp per row, as clip_kernel. ----
+__global__ void clip2_kernel(const A a) {
+    const bool    has_tau = a.params[2] != 0;
+    const float   floor_  = pf(a.params[3]), alpha = pf(a.params[4]);
+    const int64_t rows0 = a.src_ne[0][1] * a.src_ne[0][2];
+    const int64_t rows  = rows0 + a.src_ne[2][1] * a.src_ne[2][2];
+    const int     lane  = threadIdx.x % 32;
+    int64_t       row   = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const bool    live  = row < rows;
+    const int     j   = row >= rows0 ? 1 : 0;
+    const int64_t off = j ? rows0 * a.src_ne[0][0] : 0;
+    row -= j * rows0;
+    const int64_t   d = a.src_ne[2 * j][0], h = a.src_ne[2 * j][1];
+    const int64_t   hd = row % h, t = row / h;
+    const float *   sc  = (const float *) src(a, 2 * j + 1) + hd * d;
+    // the row's scale, a 128-byte line a lane (l2_prefetch)
+    if (live && 32 * lane < d) {
+        l2_prefetch(sc + 32 * lane);
+    }
+    pdl_wait();
+    if (!live) {
+        return;
+    }
+    const float *   x   = (const float *) src(a, 2 * j) + row * d;
+    const int32_t * pos = has_tau ? (const int32_t *) src(a, 4) : nullptr;
+    clip_row(x, sc, d, pf(a.params[j]), pos, t, floor_, alpha, (float *) a.dst + off + row * d, lane);
+}
+
+// ---- ink_kv (#1221 r6): a decode step's K and V, the nodes ink_conv (K, then V), ink_clip (K,
+// no scale or tau), ink_rms (V, no weight) and two ds4_cache_write (ratio 1) in one. Params:
+// base (the state channel of K's first; V's follow K's), has_dyn, the conv scale, the clip
+// threshold, rms eps, d; sources kp, vp [kvw, n], kw, vw [K, kvw], state [K - 1, width, n]
+// (written back), then without has_dyn kc, vc (F16 [row, cells], written) and cells I32 [n],
+// with it kdyn, vdyn [K * heads, n] and no cache writes (ggml takes 9 sources; ds4_cache_write
+// nodes write them); dst [kvw, n, 2] K then V. A warp per head row (d at most 128), lane l
+// with elements l + 32 k:
+// its conv outputs are conv_kernel's (conv_out), the clip clip_kernel's lanes (clip_factor), the
+// rms rms_kernel<1>'s sums (warp k of its block holds elements 32 k ..: their double warp sums,
+// then the sum of the 8 warps', 0 past the row) and rms_scale. ----
+__global__ void kv_kernel(const A a) {
+    const int64_t base = a.params[0];
+    const bool    dyn  = a.params[1] != 0;
+    const float   scale = pf(a.params[2]), thr = pf(a.params[3]), eps = pf(a.params[4]);
+    const int64_t d = a.params[5], kvw = a.ne[0], n = a.ne[1], nr = kvw / d;
+    const int     K    = (int) a.src_ne[2][0];
+    const int     lane = threadIdx.x % 32;
+    const int64_t row  = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const bool    live = row < 2 * nr * n;
+    const int64_t t = row / (2 * nr), hr = row % (2 * nr);
+    const int     vv = hr >= nr ? 1 : 0;
+    const int64_t head = hr - vv * nr;
+    // the lane's conv taps and history (l2_prefetch), read in the loop below
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int64_t ch = head * d + lane + 32 * k;
+        if (live && lane + 32 * k < d) {
+            l2_prefetch(src(a, 2 + vv) + ch * a.src_nb[2 + vv][1]);
+            l2_prefetch((const char *) a.src[4] + t * a.src_nb[4][2] + (base + vv * kvw + ch) * a.src_nb[4][1]);
+        }
+    }
+    pdl_wait();
+    if (!live) {
+        return;
+    }
+    const float * x    = (const float *) src(a, vv) + t * kvw;
+    const float * dr0  = dyn ? (const float *) (src(a, 5 + vv) + t * a.src_nb[5 + vv][1]) : nullptr;
+    const int64_t heads = dyn ? a.src_ne[5 + vv][0] / K : 1;
+    float         y[4];
 #pragma unroll
     for (int k = 0; k < 4; k++) {
         const int64_t i = lane + 32 * k;
-        v[k]            = i < d ? x[i] * (sc ? sc[i] : 1.f) : 0.f;
-        ss += v[k] * v[k];
+        y[k]            = 0.f;
+        if (i >= d) {
+            continue;
+        }
+        const int64_t ch   = head * d + i;
+        float *       hist = (float *) ((char *) a.src[4] + t * a.src_nb[4][2] +
+                                  (base + vv * kvw + ch) * a.src_nb[4][1]);
+        const float * w    = (const float *) (src(a, 2 + vv) + ch * a.src_nb[2 + vv][1]);
+        float         tw[CONV_TAPS], win[CONV_TAPS];
+#pragma unroll
+        for (int j = 0; j < CONV_TAPS; j++) {
+            tw[j]  = j < K ? w[j] : 0.f;
+            win[j] = j < K - 1 ? hist[j] : 0.f;
+        }
+        const int64_t hh = dyn ? ch / (kvw / heads) : 0;
+        const float * dr = dyn ? dr0 + K * hh : nullptr;
+        y[k]             = conv_out(tw, win, K, x[ch], dr, dyn, scale);
+#pragma unroll
+        for (int j = 0; j + 1 < CONV_TAPS; j++) {
+            if (j + 1 < K) {
+                win[j] = win[j + 1];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < CONV_TAPS; j++) {
+            if (j < K - 1) {
+                hist[j] = win[j];
+            }
+        }
     }
-    ss               = warp_sum(ss);
-    const float norm = sqrtf(ss) + 1e-6f;
-    float       f    = fminf(fmaxf(thr / norm, 0.f), 1.f);
-    if (has_tau) {
-        const int32_t p = ((const int32_t *) src(a, 1 + (has_scale ? 1 : 0)))[t];
-        const float   r = fmaxf(((float) p + 1.f) * (1.f / floor_), 1.f);
-        f *= logf(r) * alpha + 1.f;
+    float o[4];
+    if (!vv) {
+        float v[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            v[k] = lane + 32 * k < d ? y[k] * 1.f : 0.f;
+        }
+        const float f = clip_factor(v, thr);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            o[k] = v[k] * f;
+        }
+    } else {
+        double p[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            double sum = 0.0;
+            if (lane + 32 * k < d) {
+                sum += (double) y[k] * y[k];
+            }
+            p[k] = warp_sum(sum);
+        }
+        const double q = lane == 0 ? p[0] : lane == 1 ? p[1] : lane == 2 ? p[2] : lane == 3 ? p[3] : 0.0;
+        const float  s = rms_scale(warp_sum(q), d, eps);
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            o[k] = y[k] * s;
+        }
     }
-    float * o = (float *) a.dst + row * d;
+    float * out = (float *) a.dst + (vv * n + t) * kvw + head * d;
 #pragma unroll
     for (int k = 0; k < 4; k++) {
         const int64_t i = lane + 32 * k;
         if (i < d) {
-            o[i] = v[k] * f;
+            out[i] = o[k];
+        }
+    }
+    if (dyn) {
+        return;
+    }
+    __half * c = (__half *) ((char *) a.src[5 + vv] + (int64_t) ((const int32_t *) src(a, 7))[t] * a.src_nb[5 + vv][1]) + head * d;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const int64_t i = lane + 32 * k;
+        if (i < d) {
+            c[i] = __float2half(o[k]);
         }
     }
 }
@@ -504,6 +951,7 @@ __device__ __forceinline__ int64_t cell(const A & a, int ts, int64_t s, int64_t 
 // heads are padding (#1221). Each row's sums are the same either way. ----
 template <int DPL, int R>
 __global__ void attn_kernel(const A a) {
+    pdl_wait();
     static_assert(R <= ATTN_ROWS, "attn_kernel: rows");
     constexpr int D     = 32 * DPL;
     const int64_t n_tok = a.params[0];
@@ -740,6 +1188,7 @@ __global__ void attn_kernel(const A a) {
 
 // ---- ink_sigmul: x * sigmoid(g) ----
 __global__ void sigmul_kernel(const A a) {
+    pdl_wait();
     const int64_t n = a.ne[0] * a.ne[1] * a.ne[2] * a.ne[3];
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
@@ -748,8 +1197,9 @@ __global__ void sigmul_kernel(const A a) {
     ((float *) a.dst)[i] = ((const float *) src(a, 0))[i] * sigmoidf_(((const float *) src(a, 1))[i]);
 }
 
-// ---- ink_situ: params beta, lb; source y [2f, k, n] ----
+// ---- ink_situ: params beta, lb, bf16 (BF16 out, rounded to nearest even); source y [2f, k, n] ----
 __global__ void situ_kernel(const A a) {
+    pdl_wait();
     const float   beta = pf(a.params[0]), lb = pf(a.params[1]);
     const int64_t f = a.ne[0];
     const int64_t n = f * a.ne[1] * a.ne[2];
@@ -762,7 +1212,11 @@ __global__ void situ_kernel(const A a) {
     const float   g = y[c], u = y[f + c];
     const float   act = beta * tanhf(g / beta) * sigmoidf_(g);
     const float   uu  = lb > 0.f ? lb * tanhf(u / lb) : u;
-    ((float *) a.dst)[i] = act * uu;
+    if (a.params[2]) {
+        ((__nv_bfloat16 *) a.dst)[i] = __float2bfloat16_rn(act * uu);
+    } else {
+        ((float *) a.dst)[i] = act * uu;
+    }
 }
 
 // Element `lane` of 32-value group gi of row r of expert e of the stack in source 0, times its
@@ -1059,6 +1513,7 @@ static_assert((MM_BM / 8) * (MM_BN / 8) * 32 == MM_THREADS, "ink_mm_id: a warp p
 static_assert(MM_BN <= MM_THREADS && MM_LIST >= 2 * MM_THREADS, "ink_mm_id: list sizes");
 
 __global__ void __launch_bounds__(MM_THREADS) mm_id_kernel(const A a) {
+    pdl_wait();
     __shared__ __align__(16) float ws[MM_BM][MM_KC];
     __shared__ __align__(16) float xs[MM_BN][MM_KC];
     __shared__ int     list[MM_LIST];
@@ -1146,6 +1601,7 @@ template <int TY> __device__ __forceinline__ void mm_id_vec(const A & a) {
 }
 
 __global__ void mm_id_vec_kernel(const A a) {
+    pdl_wait();
     switch (a.src_type[0]) {
         case TYPE_Q8_0:
             mm_id_vec<TYPE_Q8_0>(a);
@@ -1165,8 +1621,218 @@ __global__ void mm_id_vec_kernel(const A a) {
     }
 }
 
+// mm_id_stage_kernel (#1221 r8), mm_id_vec_kernel's work for Q8_0 and MXFP8 stacks with the
+// weights staged: mm_id_vec's loads are a byte a lane (32 bytes a warp load, and MXFP8's scale
+// a load of its own), which kept the decode at ~140 GB/s (Q8_0) and ~90 GB/s (MXFP8) where the
+// NVFP4 experts read ~250. Here a warp copies its rows MMS_G groups at a time into its own ring
+// of MMS_STAGES shared-memory stages, 16-byte copies (cp.async on sm_80+) running MMS_STAGES - 1
+// stages ahead of the sums, which then read the bytes and scales from shared memory. Lane l
+// still sums w[32 gi + l] · x[32 gi + l] over the groups in order, the same value for each
+// weight (mm_w's), and warp_sum adds the lanes: the same bits as mm_id_vec.
+// A stage of a row is the 16-byte chunks covering its MMS_G groups (a Q8_0 row is only 2-byte
+// aligned): each chunk holds at least one of the row's bytes, so it is inside the stack's
+// memory. MXFP8: the weights' chunks, then the scales' at MMS_SCALES.
+constexpr int MMS_ROWS   = 4;
+constexpr int MMS_G      = 8;
+constexpr int MMS_STAGES = 4;
+constexpr int MMS_WARPS  = 8;
+constexpr int MMS_SCALES = (MMS_G * 34 + 15 + 15) / 16 * 16;
+constexpr int MMS_BYTES  = MMS_SCALES + (MMS_G * 4 + 12 + 15) / 16 * 16;
+static_assert((MMS_G * 32 + 15 + 15) / 16 * 16 <= MMS_SCALES, "MXFP8 weights before the scales");
+static_assert(MMS_SCALES / 16 <= 28 && (MMS_BYTES - MMS_SCALES) / 16 <= 4,
+              "a row's chunks: weights lanes 0-27, scales lanes 28-31");
+static_assert(MMS_ROWS == MM_VEC_ROWS && MMS_WARPS * 32 == MM_THREADS, "the vec kernel's grid");
+
+// A 16-byte copy from global memory to shared memory, asynchronous on sm_80+ (and then waited
+// for by mms_wait), a plain load and store below.
+__device__ __forceinline__ void mms_copy(void * s, const void * g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t sa = (uint32_t) __cvta_generic_to_shared(s);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa),
+                 "l"(__cvta_generic_to_global(g))
+                 : "memory");
+#else
+    *(uint4 *) s = *(const uint4 *) g;
+#endif
+}
+
+__device__ __forceinline__ void mms_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+// Until at most N of this thread's committed stages are still in flight.
+template <int N> __device__ __forceinline__ void mms_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#endif
+}
+
+// The 16-byte chunks covering [p, p + n): the first chunk's address, and p's offset in it.
+__device__ __forceinline__ const char * mms_chunks(const char * p, int64_t n, int & off,
+                                                   int & nch) {
+    const uintptr_t a = (uintptr_t) p, a0 = a & ~(uintptr_t) 15;
+    off = (int) (a - a0);
+    nch = (int) ((a + n - a0 + 15) / 16);
+    return (const char *) a0;
+}
+
+// mm_id_stage's PF (#1221 r9): one bulk L2 prefetch (sm_90+) of the 16-byte chunks covering
+// [p, p + n), from lane 0: DRAM reads a warp's rows as one run (the way nvfp4_mvs's PFT reads an
+// expert's row tiles) instead of as MMS_ROWS interleaved runs of a stage each. A hint: nothing
+// it moves reaches a register, so no sum changes.
+__device__ __forceinline__ void mms_prefetch(const char * p, int64_t n, int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    int          off, nch;
+    const char * c = mms_chunks(p, n, off, nch);
+    if (lane == 0) {
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(__cvta_generic_to_global(c)),
+                     "r"((uint32_t) nch * 16)
+                     : "memory");
+    }
+#else
+    (void) p;
+    (void) n;
+    (void) lane;
+#endif
+}
+
+template <int TY, bool PF>
+__device__ __forceinline__ void mm_id_stage(const A & a, char (*ring)[MMS_ROWS][MMS_BYTES]) {
+    static_assert(TY == TYPE_Q8_0 || TY == TYPE_I8, "staged stacks");
+    constexpr int BPG = TY == TYPE_Q8_0 ? 34 : 32;
+    const int64_t k = a.src_ne[0][0], E = a.src_ne[0][2];
+    const int64_t m = a.ne[0], n_used = a.ne[1];
+    const int64_t nx = a.src_ne[1][1];
+    const int64_t pr = blockIdx.y;
+    const int     lane = threadIdx.x % 32;
+    const int64_t r0 = ((int64_t) blockIdx.x * MMS_WARPS + threadIdx.x / 32) * MMS_ROWS;
+    if (r0 >= m) {
+        return;
+    }
+    const int     nr  = (int) min((int64_t) MMS_ROWS, m - r0);
+    float *       out = (float *) a.dst + pr * m + r0;
+    const int32_t e   = ((const int32_t *) src(a, 2))[pr];
+    if (e < 0 || e >= E) {
+        if (lane < nr) {
+            out[lane] = 0.f;
+        }
+        return;
+    }
+    const float * xr =
+        (const float *) src(a, 1) + (pr / n_used * nx + (nx == 1 ? 0 : pr % n_used)) * k;
+    const int64_t ng  = k / 32;
+    const int     nst = (int) ((ng + MMS_G - 1) / MMS_G);
+    const char *  w   = src(a, 0) + e * a.src_nb[0][2] + r0 * a.src_nb[0][1];
+    const float * sc  = TY == TYPE_I8 ? (const float *) src(a, 3) + (e * m + r0) * ng : nullptr;
+    if constexpr (PF) {
+        // the warp's rows are one run of the stack (and their MXFP8 scales another)
+        mms_prefetch(w, nr * a.src_nb[0][1], lane);
+        if constexpr (TY == TYPE_I8) {
+            mms_prefetch((const char *) sc, nr * ng * 4, lane);
+        }
+    }
+    // Stage st of row rr: its groups' bytes (and scales) and where they start in the stage.
+    auto issue = [&](int st) {
+        char(*buf)[MMS_BYTES] = ring[st % MMS_STAGES];
+        const int64_t g0 = (int64_t) st * MMS_G, gn = min((int64_t) MMS_G, ng - g0);
+#pragma unroll
+        for (int rr = 0; rr < MMS_ROWS; rr++) {
+            if (rr < nr) {
+                int          off, nch;
+                const char * c = mms_chunks(w + rr * a.src_nb[0][1] + g0 * BPG, gn * BPG, off, nch);
+                if (lane < nch) {
+                    mms_copy(buf[rr] + 16 * lane, c + 16 * lane);
+                }
+                if constexpr (TY == TYPE_I8) {
+                    const char * s =
+                        mms_chunks((const char *) (sc + rr * ng + g0), gn * 4, off, nch);
+                    const int j = lane - (32 - 4);
+                    if (j >= 0 && j < nch) {
+                        mms_copy(buf[rr] + MMS_SCALES + 16 * j, s + 16 * j);
+                    }
+                }
+            }
+        }
+    };
+    float acc[MMS_ROWS] = {};
+#pragma unroll
+    for (int s = 0; s < MMS_STAGES - 1; s++) {
+        if (s < nst) {
+            issue(s);
+        }
+        mms_commit();
+    }
+    for (int st = 0; st < nst; st++) {
+        mms_wait<MMS_STAGES - 2>();
+        // Every lane's copies of stage st are in, and every lane is done with stage st - 1,
+        // whose buffers stage st + MMS_STAGES - 1 takes.
+        __syncwarp();
+        if (st + MMS_STAGES - 1 < nst) {
+            issue(st + MMS_STAGES - 1);
+        }
+        mms_commit();
+        char(*buf)[MMS_BYTES] = ring[st % MMS_STAGES];
+        const int64_t g0 = (int64_t) st * MMS_G;
+        const int     gn = (int) min((int64_t) MMS_G, ng - g0);
+        int           woff[MMS_ROWS], soff[MMS_ROWS];
+#pragma unroll
+        for (int rr = 0; rr < MMS_ROWS; rr++) {
+            int nch;
+            mms_chunks(w + rr * a.src_nb[0][1] + g0 * BPG, 0, woff[rr], nch);
+            soff[rr] = 0;
+            if constexpr (TY == TYPE_I8) {
+                mms_chunks((const char *) (sc + rr * ng + g0), 0, soff[rr], nch);
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < MMS_G; g++) {
+            if (g < gn) {
+                const float xv = xr[(g0 + g) * 32 + lane];
+#pragma unroll
+                for (int rr = 0; rr < MMS_ROWS; rr++) {
+                    float v = 0.f;
+                    if (rr < nr) {
+                        const char * b = buf[rr] + woff[rr] + g * BPG;
+                        if constexpr (TY == TYPE_Q8_0) {
+                            const __half d = *(const __half *) b;
+                            v = __half2float(d) * (float) ((const int8_t *) (b + 2))[lane];
+                        } else {
+                            const float s =
+                                *(const float *) (buf[rr] + MMS_SCALES + soff[rr] + 4 * g);
+                            v = e4m3_bits(((const uint8_t *) b)[lane]) * s;
+                        }
+                    }
+                    acc[rr] += v * xv;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int rr = 0; rr < MMS_ROWS; rr++) {
+        const float s = warp_sum(acc[rr]);
+        if (lane == 0 && rr < nr) {
+            out[rr] = s;
+        }
+    }
+}
+
+// PF: mms_prefetch of the warp's rows first (#1221 r9, LEGION_DEBUG_INK_MM_STAGE=2).
+template <bool PF> __global__ void __launch_bounds__(MMS_WARPS * 32) mm_id_stage_kernel(const A a) {
+    pdl_wait();
+    __shared__ __align__(16) char ring[MMS_WARPS][MMS_STAGES][MMS_ROWS][MMS_BYTES];
+    char(*mine)[MMS_ROWS][MMS_BYTES] = ring[threadIdx.x / 32];
+    if (a.src_type[0] == TYPE_Q8_0) {
+        mm_id_stage<TYPE_Q8_0, PF>(a, mine);
+    } else {
+        mm_id_stage<TYPE_I8, PF>(a, mine);
+    }
+}
+
 // ---- ink_softcap: params cap; source x [v, n]; dst [n_out, n] ----
 __global__ void softcap_kernel(const A a) {
+    pdl_wait();
     const float   cap = pf(a.params[0]);
     const int64_t v = a.ne[0], n = a.ne[1];
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -1180,7 +1846,7 @@ __global__ void softcap_kernel(const A a) {
 
 }  // namespace
 
-extern "C" const void * const legion_ink_kernels[18] = {
+extern "C" const void * const legion_ink_kernels[27] = {
     reinterpret_cast<const void *>(&mix_kernel),
     reinterpret_cast<const void *>(&ctrl_in_kernel),
     reinterpret_cast<const void *>(&ctrl_out_kernel),
@@ -1199,4 +1865,13 @@ extern "C" const void * const legion_ink_kernels[18] = {
     reinterpret_cast<const void *>(&attn_kernel<2, ATTN_DECODE_ROWS>),
     reinterpret_cast<const void *>(&attn_kernel<4, ATTN_DECODE_ROWS>),
     reinterpret_cast<const void *>(&mm_id_vec_kernel),
+    reinterpret_cast<const void *>(&ctrl_gate_kernel),
+    reinterpret_cast<const void *>(&rms_kernel<1>),
+    reinterpret_cast<const void *>(&rms_kernel<3>),
+    reinterpret_cast<const void *>(&rms_kernel<9>),
+    reinterpret_cast<const void *>(&rms_kernel<16>),
+    reinterpret_cast<const void *>(&kv_kernel),
+    reinterpret_cast<const void *>(&clip2_kernel),
+    reinterpret_cast<const void *>(&mm_id_stage_kernel<false>),
+    reinterpret_cast<const void *>(&mm_id_stage_kernel<true>),
 };

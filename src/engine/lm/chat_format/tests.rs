@@ -41,12 +41,15 @@ fn check_parsers(format: &ChatFormat, reasoning: &str, call: &str) {
     assert_eq!(thought, "plan");
     assert_eq!(answer, "answer");
 
-    let mut parser = format.tool_parser(&[Tool {
-        name: "lookup".into(),
-        description: None,
-        parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
-        strict: false,
-    }]);
+    let mut parser = format.tool_parser(
+        &[Tool {
+            name: "lookup".into(),
+            description: None,
+            parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+            strict: false,
+        }],
+        false,
+    );
     let mut events = Vec::new();
     for c in call.chars() {
         events.extend(parser.push(&c.to_string()));
@@ -88,6 +91,47 @@ fn qwen_and_nemotron_keep_think_and_coder_parsers() {
             "<tool_call><function=lookup><parameter=n>3</parameter></function></tool_call>",
         );
     }
+}
+
+#[test]
+fn qwen_trims_content_only_after_a_closed_think_block() {
+    let tok = tokenizer(
+        &["<think>", "</think>", "<tool_call>", "</tool_call>"],
+        "qwen35",
+    );
+    let off = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    let on = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n";
+    // An earlier turn's closed thinking does not start this reply.
+    let earlier = "<|im_start|>assistant\n<think>a</think>\n\nb<|im_end|>\n<|im_start|>assistant\n";
+    for arch in ["qwen35", "qwen35moe", "qwen4exp"] {
+        let format = ChatFormat::detect(&tok).for_arch(Some(arch));
+        assert!(format.trims_content(off), "{arch}");
+        assert!(!format.trims_content(on), "{arch}");
+        assert!(!format.trims_content(earlier), "{arch}");
+        assert!(!format.trims_content(""), "{arch}");
+    }
+    // The same vocabulary under another architecture (or none) keeps the model's text.
+    for arch in [
+        Some("nemotron_h"),
+        Some("deepseek41"),
+        Some("glm5-next"),
+        None,
+    ] {
+        let format = ChatFormat::detect(&tok).for_arch(arch);
+        assert!(!format.trims_content(off), "{arch:?}");
+    }
+    assert!(!ChatFormat::detect(&tok).trims_content(off));
+    // A Qwen architecture over another format's vocabulary (no `<think>`, Gemma 4 channels).
+    let plain = tokenizer(&["<tool_call>", "</tool_call>"], "qwen35");
+    let format = ChatFormat::detect(&plain).for_arch(Some("qwen35"));
+    assert!(!format.trims_content(off));
+    let gemma = tokenizer(
+        &["<|channel>", "<channel|>", "<|tool_call>", "<think>"],
+        "qwen2",
+    );
+    let format = ChatFormat::detect(&gemma).for_arch(Some("qwen35"));
+    assert!(!format.trims_content("<|channel>thought<channel|>"));
+    assert!(!format.trims_content(off));
 }
 
 #[test]
@@ -232,7 +276,7 @@ fn inkling_markup_is_shown_and_parsed_on_every_reply() {
     }
     // Reasoning, then the framed answer, through both parsers.
     let mut reasoning = format.reasoning_parser(false);
-    let mut parser = format.tool_parser(&[]);
+    let mut parser = format.tool_parser(&[], false);
     let mut events = Vec::new();
     let reply = "<|message_model|><|content_thinking|>plan<|end_message|>\
                  <|message_model|><|content_text|>answer<|end_message|>";
@@ -257,5 +301,46 @@ fn inkling_markup_is_shown_and_parsed_on_every_reply() {
     assert_eq!((thought.as_str(), answer.as_str()), ("plan", "answer"));
     // Without all of the markup, the other formats.
     let tok = tokenizer(&markup[..6], "inkling2");
+    assert!(ChatFormat::detect(&tok).shown().is_empty());
+}
+
+#[test]
+fn muse_markup_is_shown_and_parsed_on_every_reply() {
+    use crate::engine::tool_parser::muse;
+    let mut vocab = vec!["<|endoftext|>"];
+    vocab.extend(muse::MARKUP);
+    vocab.push("<atem:function_calls>");
+    let tok = tokenizer(&vocab, "llama4");
+    let format = ChatFormat::detect(&tok);
+    // `<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`, `<atem:function_calls>`.
+    assert_eq!(format.shown(), [1, 2, 3, 4, 5]);
+    assert!(format.framed());
+    assert_eq!(format.strict_tools(), None);
+    // `<|eot|>` ends the turn; `<|eom|>` (one message of it) does not.
+    let stops = format.stop_tokens(&tok);
+    assert!(stops.contains(&4));
+    assert!(!stops.contains(&3));
+    assert_eq!(
+        format.prompt_reasoning("<|start|>user<|message|>Hi<|eot|><|start|>assistant"),
+        None
+    );
+    let mut parser = format.tool_parser(&[], false);
+    let mut events = Vec::new();
+    let reply = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>answer";
+    for c in reply.chars() {
+        events.extend(parser.push(&c.to_string()));
+    }
+    events.extend(parser.finish());
+    let (mut thought, mut answer) = (String::new(), String::new());
+    for ev in events {
+        match ev {
+            TokenEvent::Reasoning(t) => thought.push_str(&t),
+            TokenEvent::Text(t) => answer.push_str(&t),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!((thought.as_str(), answer.as_str()), ("plan", "answer"));
+    // Without all of the markup, the other formats.
+    let tok = tokenizer(&muse::MARKUP[..3], "llama4");
     assert!(ChatFormat::detect(&tok).shown().is_empty());
 }
