@@ -1538,3 +1538,37 @@ fn readers_read_up_to_the_end_of_an_odd_sized_shard() {
         assert!(e.contains("shard 0") && e.contains("end of file"), "{e}");
     }
 }
+
+/// A reader that cannot start (the system is out of threads) leaves none behind: those
+/// already started stop and are joined before the error returns, instead of waiting for
+/// work for ever.
+#[test]
+fn readers_already_started_stop_when_one_cannot_start() {
+    use super::io::Pool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    within(60, || {
+        let dir = scratch();
+        let path = dir.path().join("f.bin");
+        std::fs::write(&path, [0u8; 16]).unwrap();
+        let live = Arc::new(AtomicUsize::new(0));
+        let started = AtomicUsize::new(0);
+        let r = Pool::start(std::slice::from_ref(&path), 4, false, |i, body| {
+            if i == 2 {
+                return Err(std::io::Error::other("no more threads"));
+            }
+            started.fetch_add(1, Ordering::Relaxed);
+            let live = live.clone();
+            live.fetch_add(1, Ordering::SeqCst);
+            std::thread::Builder::new().spawn(move || {
+                body();
+                live.fetch_sub(1, Ordering::SeqCst);
+            })
+        });
+        let Err(e) = r else {
+            panic!("the third reader failed")
+        };
+        assert!(e.contains("no more threads"), "{e}");
+        assert_eq!(started.load(Ordering::Relaxed), 2);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    });
+}

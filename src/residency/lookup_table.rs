@@ -870,7 +870,8 @@ fn map_parts(path: &Path, parts: &Parts) -> io::Result<(memmap2::Mmap, u64)> {
     Ok((map, start))
 }
 
-/// `/proc/meminfo`'s totals in bytes (zeros where unreadable).
+/// The host memory this process may use, in bytes (zeros where unreadable): `/proc/meminfo`'s
+/// totals, within the process's memory cgroup limit or cpuset ([`crate::hw::mem_limit`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MemInfo {
     pub total: u64,
@@ -879,9 +880,28 @@ pub struct MemInfo {
 
 impl MemInfo {
     pub fn read() -> Self {
+        Self::read_host().within(crate::hw::mem_limit::bound())
+    }
+
+    /// The machine's own: `/proc/meminfo` alone.
+    pub fn read_host() -> Self {
         std::fs::read_to_string("/proc/meminfo")
             .map(|s| Self::parse(&s))
             .unwrap_or_default()
+    }
+
+    /// No more than `bound` lets the process use.
+    pub fn within(self, bound: Option<crate::hw::mem_limit::Bound>) -> Self {
+        match bound {
+            None => self,
+            Some(b) => {
+                log_bound(&self, &b);
+                Self {
+                    total: self.total.min(b.limit),
+                    available: self.available.min(b.headroom),
+                }
+            }
+        }
     }
 
     fn parse(s: &str) -> Self {
@@ -895,6 +915,24 @@ impl MemInfo {
             total: kib("MemTotal:"),
             available: kib("MemAvailable:"),
         }
+    }
+}
+
+/// Says once that a cgroup limit or cpuset holds the host memory below the machine's.
+fn log_bound(host: &MemInfo, b: &crate::hw::mem_limit::Bound) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if b.limit < host.total || b.headroom < host.available {
+        ONCE.call_once(|| {
+            let mib = |v: u64| v >> 20;
+            tracing::info!(
+                source = ?b.source,
+                limit_mib = mib(b.limit),
+                headroom_mib = mib(b.headroom),
+                host_total_mib = mib(host.total),
+                host_available_mib = mib(host.available),
+                "host memory: sized within the process's limit, not the machine's"
+            );
+        });
     }
 }
 
@@ -1478,19 +1516,18 @@ impl Direct {
             jobs: Mutex::new(Jobs::default()),
             ready: Condvar::new(),
         });
-        let workers = (0..inflight.max(1))
-            .map(|i| {
-                let (f, queue, cpus) = (f.clone(), queue.clone(), cpus.to_vec());
-                std::thread::Builder::new()
-                    .name(format!("table-io-{i}"))
-                    .spawn(move || {
-                        if !cpus.is_empty() {
-                            let _ = pin_current_thread(&cpus);
-                        }
-                        io_worker(&f, &queue)
-                    })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        // Until the table exists, an error stops and joins the threads already started.
+        let workers = IoWorkers::start(&queue, inflight.max(1), |i| {
+            let (f, queue, cpus) = (f.clone(), queue.clone(), cpus.to_vec());
+            std::thread::Builder::new()
+                .name(format!("table-io-{i}"))
+                .spawn(move || {
+                    if !cpus.is_empty() {
+                        let _ = pin_current_thread(&cpus);
+                    }
+                    io_worker(&f, &queue)
+                })
+        })?;
         let keep_awake = keep_awake
             .map(|k| {
                 keep_awake::KeepAwake::start(
@@ -1520,7 +1557,7 @@ impl Direct {
         Ok(Self {
             cache: Mutex::new(cache),
             queue,
-            workers,
+            workers: workers.keep(),
             stats: Arc::new(Mutex::new(TableStats::default())),
             aio,
             aio_max: aio_max.min(aio::DEPTH),
@@ -1699,13 +1736,56 @@ impl Drop for LookupTable {
 
 impl Drop for Direct {
     fn drop(&mut self) {
-        {
-            let mut q = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            q.closed = true;
+        close_workers(&self.queue, &mut self.workers);
+    }
+}
+
+/// Closes `queue` and joins its I/O threads.
+fn close_workers(queue: &Queue, workers: &mut Vec<std::thread::JoinHandle<()>>) {
+    {
+        let mut q = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+    }
+    queue.ready.notify_all();
+    for w in workers.drain(..) {
+        let _ = w.join();
+    }
+}
+
+/// The I/O threads of a table being opened: dropped before [`Self::keep`] (an error later in
+/// the open, or a thread that cannot start), they are closed and joined.
+struct IoWorkers {
+    queue: Arc<Queue>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl IoWorkers {
+    /// `n` threads taking `queue`'s reads, thread `i` started by `spawn(i)`.
+    fn start(
+        queue: &Arc<Queue>,
+        n: usize,
+        mut spawn: impl FnMut(usize) -> io::Result<std::thread::JoinHandle<()>>,
+    ) -> io::Result<Self> {
+        let mut w = Self {
+            queue: queue.clone(),
+            threads: Vec::with_capacity(n),
+        };
+        for i in 0..n {
+            w.threads.push(spawn(i)?);
         }
-        self.queue.ready.notify_all();
-        for w in self.workers.drain(..) {
-            let _ = w.join();
+        Ok(w)
+    }
+
+    /// The threads, now the table's to close ([`Direct`]'s drop).
+    fn keep(mut self) -> Vec<std::thread::JoinHandle<()>> {
+        std::mem::take(&mut self.threads)
+    }
+}
+
+impl Drop for IoWorkers {
+    fn drop(&mut self) {
+        if !self.threads.is_empty() {
+            close_workers(&self.queue, &mut self.threads);
         }
     }
 }

@@ -170,6 +170,21 @@ impl Pool {
         threads: usize,
         direct: bool,
     ) -> Result<Self, String> {
+        Self::start(files, threads, direct, |i, f| {
+            std::thread::Builder::new()
+                .name(format!("ssd-experts-{i}"))
+                .spawn(f)
+        })
+    }
+
+    /// [`Self::with_threads`], reader `i` started by `spawn(i, body)`. When one cannot start,
+    /// those already running stop and are joined before the error returns.
+    pub(super) fn start(
+        files: &[PathBuf],
+        threads: usize,
+        direct: bool,
+        mut spawn: impl FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self, String> {
         let mut opened = Vec::with_capacity(files.len());
         let mut all_direct = true;
         for p in files {
@@ -192,16 +207,19 @@ impl Pool {
             direct: direct && all_direct,
             read: AtomicU64::new(0),
         });
-        let threads = (0..threads)
-            .map(|i| {
-                let s = shared.clone();
-                std::thread::Builder::new()
-                    .name(format!("ssd-experts-{i}"))
-                    .spawn(move || worker(&s))
-                    .map_err(|e| format!("reader thread: {e}"))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { shared, threads })
+        // The pool exists before its readers: on an error its drop stops and joins those
+        // already started (else they would wait for work forever).
+        let mut pool = Self {
+            shared,
+            threads: Vec::with_capacity(threads),
+        };
+        for i in 0..threads {
+            let s = pool.shared.clone();
+            let t = spawn(i, Box::new(move || worker(&s)))
+                .map_err(|e| format!("reader thread: {e}"))?;
+            pool.threads.push(t);
+        }
+        Ok(pool)
     }
 
     /// The groups of the queued jobs, in the order the readers would take them (one entry per

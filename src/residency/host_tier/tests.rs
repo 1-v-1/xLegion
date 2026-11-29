@@ -695,3 +695,47 @@ fn the_memory_plan_leaves_an_mtp_heads_experts_beside_the_tier() {
     assert!(fewer == head / per_slot || fewer == head / per_slot + 1);
     assert!(q.slot_bytes + q.stage_bytes + q.margin + q.table + head <= m.available);
 }
+
+#[test]
+fn a_pass_names_the_ram_slots_it_loads_per_layer() {
+    use passes::{Held, load_slots};
+    let layers = vec![(3, vec![10, 11, 12]), (7, vec![4, 5])];
+    let held = vec![
+        vec![Held::Ram(0), Held::Load(2), Held::Stage],
+        vec![Held::Load(5), Held::Load(1)],
+    ];
+    assert_eq!(load_slots(&layers, &held), vec![(3, 2), (7, 5), (7, 1)]);
+    assert_eq!(load_slots(&layers, &[vec![Held::Stage; 3], vec![]]), vec![]);
+}
+
+#[test]
+fn a_failed_pass_empties_its_loads_and_its_failed_learned_slots() {
+    use passes::failed_slots;
+    let mut learned = vec![(7, 3)];
+    let lost = failed_slots(&[(3, 2), (7, 5)], &mut learned);
+    assert_eq!(lost, vec![(3, 2), (7, 5), (7, 3)]);
+    assert!(learned.is_empty());
+}
+
+#[test]
+fn an_emptied_slot_no_longer_names_its_expert() {
+    // A prefill (or pass) names its experts in their slots before the reads; when a read
+    // fails, dropping the slots leaves no cache entry pointing at bytes never written.
+    let mut cache = SlotCache::new(8, 3);
+    let loads = plan_prefill(&mut cache, &[6, 1]);
+    assert_eq!(loads, vec![(6, 0), (1, 1)]);
+    for &(_, s) in &loads {
+        cache.drop_slot(s);
+    }
+    assert_eq!(
+        (cache.slot(6), cache.slot(1), cache.filled()),
+        (None, None, 0)
+    );
+    // A failed learned read (a slot held 5, the pass read 4 over it): neither is cached.
+    cache.plan(&[5]);
+    let s = cache.slot(5).unwrap();
+    cache.drop_slot(s);
+    assert_eq!((cache.slot(5), cache.slot(4)), (None, None));
+    // The slots take experts again.
+    assert_eq!(plan_prefill(&mut cache, &[6, 1, 5]).len(), 3);
+}

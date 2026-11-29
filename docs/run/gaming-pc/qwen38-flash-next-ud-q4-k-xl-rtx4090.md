@@ -34,7 +34,8 @@ Greedy chats come out byte-identical to the command without the three `--spec` f
 64 and 32 GB: the same command without the three `--spec` flags (`--spec mtp` does not load yet when the experts
 do not all fit in RAM: the head's layer is not part of the bounded host tier), on the same PC, run in a systemd
 scope with `MemoryMax=58G` / `27G` and no swap, with the host tier sized to the limit
-(`LEGION_DEBUG_HOST_MEM_GIB=58` / `32:27`; on a machine with that much RAM it sizes itself). When not all
+(`LEGION_DEBUG_HOST_MEM_GIB=58` / `32:27`; on a machine with that much RAM it sizes itself, and so it does to a `MemoryMax=`
+limit alone, as a machine of that size). When not all
 the experts fit in RAM, the n-gram table keeps a 1 GiB row cache and the rest of the RAM holds experts.
 
 Measured 2026-11-26 (128 GB) and 2026-11-28 (64 and 32 GB). Decode is the tok/s of three single-user chats (prose, code, a list; temperature 0) right after the

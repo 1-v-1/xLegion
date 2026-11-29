@@ -439,6 +439,9 @@ struct Progress {
     claimed: Vec<Vec<bool>>,
     to_slots: Vec<Vec<(usize, usize)>>,
     learned: Vec<(usize, usize, usize)>,
+    /// `(layer, slot)`: the RAM slots a failed batch's routed reads wrote into ([`Learn`]):
+    /// their caches still name the experts they held, whose bytes a read may have overwritten.
+    lost: Vec<(usize, usize)>,
 }
 
 /// A gated pass's batch for its reader: its layer (position in the pass), the reads into RAM
@@ -474,6 +477,46 @@ pub(super) struct Pass {
     gated: Option<u64>,
     /// Per layer, its RAM-slot learning (empty: none, [`slot_learn`]).
     learn: Vec<Learn>,
+    /// `(layer, slot)`: the RAM slots the pass reads experts into ([`Held::Load`]), whose
+    /// caches name those experts from the start ([`load_slots`]).
+    filled: Vec<(usize, usize)>,
+}
+
+/// `(layer, slot)`: the RAM slots `held` (per pass layer, [`plan_step`]) reads into.
+pub(crate) fn load_slots(layers: &[(usize, Vec<u32>)], held: &[Vec<Held>]) -> Vec<(usize, usize)> {
+    layers
+        .iter()
+        .zip(held)
+        .flat_map(|((il, _), h)| {
+            h.iter().filter_map(move |h| match *h {
+                Held::Load(s) => Some((*il, s)),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// The RAM slots to empty after a pass's read failed: those it loaded ([`load_slots`]), read
+/// or not (which batch failed is not known once the pass is given up), and those its failed
+/// batch learned into (`learned`, taken).
+pub(crate) fn failed_slots(
+    filled: &[(usize, usize)],
+    learned: &mut Vec<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    let mut lost = filled.to_vec();
+    lost.append(learned);
+    lost
+}
+
+/// What a staged pass leaves the RAM slots' caches when it ends ([`Inner::settle`]).
+#[derive(Debug, Default)]
+pub(super) struct Settled {
+    /// `(layer, slot, expert)`: what the pass read into RAM slots in place of what they held
+    /// ([`Learn`]).
+    pub learned: Vec<(usize, usize, usize)>,
+    /// `(layer, slot)`: RAM slots a failed read may have left without a whole expert, to be
+    /// emptied: the pass's [`Held::Load`] slots and the slots its failed batch learned into.
+    pub lost: Vec<(usize, usize)>,
 }
 
 impl Pass {
@@ -667,7 +710,10 @@ impl Pass {
                     p.read = b + 1;
                     p.learned.append(&mut learned);
                 }
-                Some(e) => p.err = Some(e),
+                Some(e) => {
+                    p.lost.extend(learned.iter().map(|&(il, s, _)| (il, s)));
+                    p.err = Some(e);
+                }
             }
             self.moved.notify_all();
             if p.err.is_some() {
@@ -777,24 +823,46 @@ pub(super) type Running = (Arc<Pass>, JoinHandle<()>);
 impl Inner {
     /// Ends the staged pass under way, if any: its reader is done once the copy stream ran
     /// the pass's calls (a pass given up before that stops here). The staging places are
-    /// free again. Returns the `(layer, slot, expert)` the pass read into RAM slots in place of
-    /// what they held ([`Learn`]), for [`Self::settle_into`].
-    pub(super) fn settle(&self) -> Vec<(usize, usize, usize)> {
+    /// free again. Returns what the pass read into RAM slots in place of what they held
+    /// ([`Learn`]) and, when one of its reads failed (a pass the copy stream gave up before it
+    /// waited for that batch), the RAM slots to empty, for [`Self::settle_into`].
+    pub(super) fn settle(&self) -> Settled {
         let Some((pass, reader)) = self.pass.lock().unwrap().take() else {
-            return Vec::new();
+            return Settled::default();
         };
         pass.stop();
         if reader.join().is_err() {
             fatal("the staged pass reader panicked");
         }
         pass.log();
-        std::mem::take(&mut pass.progress.lock().unwrap().learned)
+        let mut guard = pass.progress.lock().unwrap();
+        let p = &mut *guard;
+        let learned = std::mem::take(&mut p.learned);
+        let lost = match &p.err {
+            None => Vec::new(),
+            Some(e) => {
+                tracing::warn!(
+                    error = e.as_str(),
+                    "host expert tier: a staged pass's read failed; the RAM slots it read into \
+                     are emptied"
+                );
+                failed_slots(&pass.filled, &mut p.lost)
+            }
+        };
+        Settled { learned, lost }
     }
 
-    /// [`Self::settle`], and the RAM slots' caches take what the pass read into them.
+    /// [`Self::settle`], and the RAM slots' caches take what the pass read into them; the
+    /// slots a failed read may have left without a whole expert (the pass's, and a small
+    /// step's whose reads landed with an error, [`Inner::land`]) are emptied.
     pub(super) fn settle_into(&self, st: &mut super::State) {
-        for (il, s, e) in self.settle() {
+        let Settled { learned, mut lost } = self.settle();
+        for (il, s, e) in learned {
             st.caches[il].learn(e, s);
+        }
+        lost.append(&mut self.lost.lock().unwrap());
+        for (il, s) in lost {
+            st.caches[il].drop_slot(s);
         }
     }
 }
@@ -855,7 +923,17 @@ impl HostTier {
                     .collect()
             })
             .collect();
-        let (mut srcs, mut batches) = plan_pass(&held, inner.slots, inner.places, inner.sets)?;
+        // The RAM slots the pass reads into: their caches name the experts already. A pass
+        // that does not start empties them again (they hold neither those nor what they held).
+        let filled = load_slots(layers, &held);
+        let undo = |st: &mut super::State, e: String| {
+            for &(il, s) in &filled {
+                st.caches[il].drop_slot(s);
+            }
+            e
+        };
+        let (mut srcs, mut batches) =
+            plan_pass(&held, inner.slots, inner.places, inner.sets).map_err(|e| undo(st, e))?;
         let first = inner.slots + GAP;
         let ring = if ring_mode() {
             let geo: Vec<Geo> = layers
@@ -870,7 +948,7 @@ impl HostTier {
                     }
                 })
                 .collect();
-            ring_places(&batches, &geo, inner.places, inner.sets)?
+            ring_places(&batches, &geo, inner.places, inner.sets).map_err(|e| undo(st, e))?
         } else {
             None
         };
@@ -880,7 +958,9 @@ impl HostTier {
                 let mut at = at.into_iter();
                 for (l, i, to) in batch.iter_mut() {
                     if let To::Place(_) = to {
-                        let q = at.next().ok_or("a staged pass ring lost a place")?;
+                        let q = at
+                            .next()
+                            .ok_or_else(|| undo(st, "a staged pass ring lost a place".into()))?;
                         *to = To::At(q);
                         srcs[*l][*i] = PassSrc::Read {
                             batch: b,
@@ -1029,6 +1109,7 @@ impl HostTier {
             started: Instant::now(),
             gated: gate.as_ref().map(|g| g.ahead),
             learn,
+            filled: filled.clone(),
         });
         let (p, i) = (pass.clone(), inner.clone());
         let ahead = gate.as_ref().map_or(0, |g| g.ahead);
@@ -1038,7 +1119,7 @@ impl HostTier {
                 Some(batches) => p.read_gated(&i, batches, ahead),
                 None => p.read(&i, jobs),
             })
-            .map_err(|e| format!("cannot start the staged pass reader: {e}"))?;
+            .map_err(|e| undo(st, format!("cannot start the staged pass reader: {e}")))?;
         *inner.pass.lock().unwrap() = Some((pass.clone(), reader));
         let route: Option<PassRoute> = gate.is_some().then(|| {
             let p = pass.clone();
