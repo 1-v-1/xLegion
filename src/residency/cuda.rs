@@ -279,6 +279,16 @@ fn rt(e: cudaError_t, what: &str) -> Result<(), String> {
     Err(format!("{what}: {msg}"))
 }
 
+/// Takes whatever this thread's CUDA last-error slot holds off it and drops it — for failures
+/// reported outside CUDA's own contract: ggml's `..._alloc_buffer` prints an OOM and returns
+/// null, and the left-over code waits in the slot to be blamed on the next op that checks
+/// (`cudaGetLastError` answers a kernel launcher of ours with `CUDA error 2` minutes after
+/// the allocation that earned it, the pattern [`rt`] and [`cu`] clear for our own failures).
+pub fn clear_thread_last_error() {
+    // SAFETY: reads and clears a thread-local; the code it returns is dropped here.
+    unsafe { cudaGetLastError() };
+}
+
 /// Waits for everything queued on `device`, kernels and copies of every stream.
 pub fn sync_device(device: usize) -> Result<(), String> {
     use_device(device)?;

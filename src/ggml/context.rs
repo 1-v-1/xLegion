@@ -2275,6 +2275,11 @@ impl ComputeAllocator {
         self.failed.set(!ok);
         if !ok {
             self.moved.set(true);
+            // The OOM this plan hit was reported by printing and returning null: it stays in
+            // this thread's CUDA last-error slot, and the next op that checks it - a kernel
+            // launch of ggml's, an external op's launcher - would be blamed for it. The
+            // failure is handled here, so take it off the slot (see `clear_cuda_last_error`).
+            clear_cuda_last_error();
         }
         ok
     }
@@ -2365,6 +2370,9 @@ impl ComputeAllocator {
         if ok {
             Ok(a)
         } else {
+            // The failed allocation was reported by printing and returning null: see
+            // [`ComputeAllocator::plan`] on the last-error slot it leaves behind.
+            clear_cuda_last_error();
             Err(GgmlError::Alloc {
                 bytes,
                 buffer: buft.name(),
@@ -2401,6 +2409,19 @@ impl ComputeAllocator {
         Ok(self)
     }
 }
+
+/// Takes whatever this thread's CUDA last-error slot holds off it: a plan's failure was
+/// reported to us (printed and returned as null by ggml's allocation), and a left-over code
+/// waits in the slot to be blamed on the next op that checks. See
+/// [`crate::residency::cuda::clear_thread_last_error`]; without CUDA there is no slot.
+#[cfg(feature = "cuda")]
+fn clear_cuda_last_error() {
+    crate::residency::cuda::clear_thread_last_error();
+}
+
+/// [`clear_cuda_last_error`] without a CUDA runtime.
+#[cfg(not(feature = "cuda"))]
+fn clear_cuda_last_error() {}
 
 /// The compute buffer `graph`'s intermediates need in `buft`, planned by a fresh allocator
 /// without allocating (what an allocation that failed asked for).
