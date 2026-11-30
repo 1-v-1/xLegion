@@ -111,6 +111,8 @@ pub enum GgmlError {
     ForeignGraph,
     #[error("external op failed: {0}")]
     External(String),
+    #[error("a kept graph's compute buffer was freed by a failed plan; its intermediates are gone")]
+    KeptStale,
 }
 
 /// Name of a ggml tensor type ("f32", "q4_K", ...).

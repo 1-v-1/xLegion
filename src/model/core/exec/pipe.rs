@@ -670,6 +670,16 @@ impl Executor {
     fn build_piped(&mut self, s: usize, shape: &[GroupShape]) -> Result<(), ModelError> {
         let keep = self.pipe_kept;
         let st = &mut self.stages[s];
+        // A kept graph of a pool whose shared buffer a failed plan freed would run over
+        // memory that is gone: drop those before the kept-hit below can take one as it is.
+        let poisoned = st
+            .piped_shared
+            .as_ref()
+            .is_some_and(|a| a.lock().unwrap_or_else(|e| e.into_inner()).poisoned());
+        if poisoned {
+            tracing::warn!("dropping kept group-step graphs: a failed plan freed their buffer");
+            st.piped.clear();
+        }
         if let Some(i) = st.piped.iter().position(|(x, _)| x == shape) {
             // Most recent last.
             let g = st.piped.remove(i);
@@ -708,9 +718,18 @@ impl Executor {
                 false,
                 stage.layers.clone(),
             )?;
-            if ctx.alloc_graph_shared(&graph, &shared)? {
-                // The buffer moved: the other kept graphs point into the old one.
-                stage.piped.clear();
+            match ctx.alloc_graph_shared(&graph, &shared) {
+                Ok(true) => {
+                    // The buffer moved: the other kept graphs point into the old one.
+                    stage.piped.clear();
+                }
+                Ok(false) => {}
+                // The failed plan freed the buffer itself: what is kept points into memory
+                // that is gone, and this graph does not exist to replace it.
+                Err(e) => {
+                    stage.piped.clear();
+                    return Err(e.into());
+                }
             }
             KeptParts::new(&graph, &inputs.list())
         };

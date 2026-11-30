@@ -205,6 +205,25 @@ impl Stage {
     fn kept(&self, shape: &[GroupShape]) -> Option<&KeptGraph> {
         kept_in(&self.decode, &self.mixed, shape)
     }
+
+    /// Drops the kept graphs whose kind's shared compute buffer a failed plan freed
+    /// ([`ComputeAllocator::poisoned`]): a run of one reads memory that is gone, the illegal
+    /// access of a buffer grow that failed surfacing at the step's first synchronization.
+    /// Call it wherever a kept graph would otherwise run as it is; the step builds a new one,
+    /// whose allocation gets the new addresses. The allocator keeps its flag: the first
+    /// allocation that succeeds still tells its caller the buffer moved, and that clear then
+    /// finds the list already empty.
+    fn drop_poisoned_kept(&mut self) {
+        for (shared, list) in self.shared.iter().zip([&mut self.decode, &mut self.mixed]) {
+            let poisoned = shared
+                .as_ref()
+                .is_some_and(|a| a.lock().unwrap_or_else(|e| e.into_inner()).poisoned());
+            if poisoned {
+                tracing::warn!("dropping kept step graphs: a failed plan freed their buffer");
+                list.clear();
+            }
+        }
+    }
 }
 
 /// Captured rows from this size on read back through pinned memory ([`read_rows`]).
@@ -2463,7 +2482,9 @@ impl Executor {
             &mut self.mtp_mixed
         };
         // A shape kept from an earlier pass runs as it is (the take-in's rows change with the
-        // accepted count, #289).
+        // accepted count, #289) — unless a failed plan freed the buffer it was kept in, when
+        // the pass builds the next graph instead.
+        slot.drop_poisoned();
         let t_pre = t_pass.elapsed();
         let built = !slot.touch(&shape);
         if built && ahead.spec {
@@ -4042,6 +4063,9 @@ impl Executor {
 
     /// [`Self::prepare`] without making the graph ready.
     fn build_kept(&mut self, s: usize, shape: &[GroupShape]) -> Result<(), ModelError> {
+        // A kept graph of a kind whose shared buffer a failed plan freed would run over
+        // memory that is gone: drop those before the kept-hit below can take one as it is.
+        self.stages[s].drop_poisoned_kept();
         if self.stages[s].kept(shape).is_some() {
             // Most recent last.
             let st = &mut self.stages[s];
@@ -4215,17 +4239,30 @@ impl Executor {
                     stage.layers.clone(),
                 )?;
                 match (&shared, allocator.take()) {
-                    (Some(shared), _) => {
-                        if ctx.alloc_graph_shared(&graph, shared)? {
-                            // The buffer moved: the kind's other kept graphs point into the old
-                            // one.
+                    (Some(shared), _) => match ctx.alloc_graph_shared(&graph, shared) {
+                        Ok(true) => {
+                            // The buffer moved: the kind's other kept graphs point into the
+                            // old one.
                             if decode {
                                 stage.decode.clear();
                             } else {
                                 stage.mixed.clear();
                             }
                         }
-                    }
+                        Ok(false) => {}
+                        // The failed plan freed the buffer itself: everything this kind keeps
+                        // points into memory that is gone, and this graph does not exist to
+                        // replace it. The step fails and retries, and must not run one as it
+                        // is in the meantime.
+                        Err(e) => {
+                            if decode {
+                                stage.decode.clear();
+                            } else {
+                                stage.mixed.clear();
+                            }
+                            return Err(e.into());
+                        }
+                    },
                     (None, Some(a)) => match ctx.alloc_graph(&graph, a).and_then(|()| {
                         // Only an allocation of its own (the buffer grew): a graph that fits
                         // the buffer it was given allocates nothing.

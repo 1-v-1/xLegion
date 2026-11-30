@@ -499,6 +499,19 @@ impl Backend {
     /// alternate without it. Call it before setting the inputs of a kept graph that may not be
     /// the last one run; [`Self::compute_kept`] calls it too.
     pub fn ready_kept(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
+        if kept.allocator_poisoned() {
+            // Last net: the places that choose between running a kept graph and building one
+            // drop those of a poisoned allocator first (a failed plan freed the buffer they
+            // point into). Reaching a run this way means one was missed: fail the step with
+            // the graph's serial rather than run over memory that is gone, which the CUDA
+            // backend would pay for with an illegal access at its first synchronization.
+            tracing::error!(
+                serial = kept.serial(),
+                "a kept graph was run after a failed plan freed its compute buffer: \
+                 rebuilt by its caller's next build"
+            );
+            return Err(GgmlError::KeptStale);
+        }
         if !self.is_meta() {
             return Ok(());
         }

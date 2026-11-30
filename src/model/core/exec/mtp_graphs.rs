@@ -111,6 +111,22 @@ impl MtpGraphs {
         self.kept.iter().find(|(s, _)| s == shape).map(|(_, g)| g)
     }
 
+    /// Drops the kept graphs if the shared allocator is [`ComputeAllocator::poisoned`] — a
+    /// plan that failed since the last one succeeded freed the buffer they point into, and
+    /// running one reads memory that is gone. Call it before [`Self::touch`]: the step
+    /// builds the next graph in the new buffer. The allocator keeps its flag for the first
+    /// allocation that succeeds to report, as without this.
+    pub(super) fn drop_poisoned(&mut self) {
+        let poisoned = self
+            .shared
+            .as_ref()
+            .is_some_and(|a| a.lock().unwrap_or_else(|e| e.into_inner()).poisoned());
+        if poisoned {
+            tracing::warn!("dropping kept MTP graphs: a failed plan freed their buffer");
+            self.kept.clear();
+        }
+    }
+
     /// Marks the kept graph of `shape` most recently used; false if there is none.
     pub(super) fn touch(&mut self, shape: &[GroupShape]) -> bool {
         let Some(i) = self.kept.iter().position(|(s, _)| s == shape) else {
@@ -143,10 +159,21 @@ impl MtpGraphs {
                 std::sync::Arc::new(std::sync::Mutex::new(ComputeAllocator::new(buft)))
             })
             .clone();
-        if ctx.alloc_graph_shared(graph, &shared)? {
-            self.kept.clear();
+        match ctx.alloc_graph_shared(graph, &shared) {
+            Ok(moved) => {
+                // The buffer moved: the graphs kept so far point into the old one.
+                if moved {
+                    self.kept.clear();
+                }
+                Ok(())
+            }
+            // The failed plan freed the buffer itself: what is kept points into memory that
+            // is gone, and this graph does not exist to replace it.
+            Err(e) => {
+                self.kept.clear();
+                Err(e)
+            }
         }
-        Ok(())
     }
 
     /// Keeps `kept` as the graph of `shape` (built and allocated by [`Self::alloc`] after

@@ -1496,6 +1496,18 @@ impl KeptGraph {
         self.serial
     }
 
+    /// Whether this graph's intermediates live in a shared compute buffer that a failed plan
+    /// has since freed ([`ComputeAllocator::poisoned`]): a run would read memory that is
+    /// gone, and the caller must rebuild the graph instead. A graph with an allocator of its
+    /// own is never stale that way: the allocator moved into the kept graph with it, and no
+    /// other plan runs over it.
+    pub fn allocator_poisoned(&self) -> bool {
+        match &*self.ctx.allocator.borrow() {
+            Some(Alloc::Shared(a)) => a.lock().unwrap_or_else(|e| e.into_inner()).poisoned(),
+            _ => false,
+        }
+    }
+
     /// The graph as a run of it sees it: its serial and its stage-graph slot
     /// ([`super::stage_graph::kept_words::KeptSlot`]).
     pub(crate) fn kept_run(&self) -> super::stage_graph::kept_words::KeptRun<'_> {
@@ -2265,6 +2277,15 @@ impl ComputeAllocator {
             self.moved.set(true);
         }
         ok
+    }
+
+    /// Whether a plan has failed since the last one succeeded: the failed plan freed the
+    /// buffer it could not grow (and a later plan may have given it another, elsewhere), so
+    /// the kept graphs allocated from here point into memory that is gone. They must not run
+    /// before the next successful [`Context::alloc_graph_shared`] tells its caller, as it
+    /// does, that the buffer moved and they may be dropped. Reads without clearing.
+    pub fn poisoned(&self) -> bool {
+        self.failed.get() || self.moved.get()
     }
 
     /// This allocator taking `r` on every graph it allocates (whatever its buffer type), as
