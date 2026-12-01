@@ -1678,7 +1678,11 @@ __global__ void __launch_bounds__(TK_T) topk_kernel(legion_qsa_topk p) {
         if constexpr (PER > 0) {
             return reg[j];
         } else {
-            return topk_key(src[i0 + j]);
+            // In-range only: the histogram's count() evaluates this before its `in` guard,
+            // and a row ending at the last mapped page of the buffer turns the past-the-end
+            // read into an illegal access. The value stands for nothing: out-of-range
+            // entries are `in` false in the histogram and bounded away from tally/emit.
+            return i0 + j < i1 ? topk_key(src[i0 + j]) : 0;
         }
     };
     // Loops over this thread's entries j < per; uniform trip counts across the warp (per is the
