@@ -123,6 +123,7 @@ pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
 pub use exec::{
     ChainOutput, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, Pool, PromptNext,
     Remote, StateCapture, StepPart, TpLead, default_verify_budget, from_wire, from_wire_with,
+    prompt_buffer_reserve, prompt_buffers, prompt_buffers_sharing, prompt_graphs_as_reserved,
     set_mtp_kept_graphs, set_prompt_buffer_reserve, set_prompt_build_ahead, set_prompt_step_stats,
     set_verify_kept_graphs, verify_kept_graphs,
 };

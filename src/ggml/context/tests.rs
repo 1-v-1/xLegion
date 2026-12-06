@@ -473,6 +473,29 @@ fn shared_buffer_freed_by_a_failed_plan_moved() {
     AS_BUILT.set(true);
 }
 
+/// A graph shares the allocator it was allocated from, no other one; a graph with its own
+/// allocator shares none (#836).
+#[test]
+fn shares_names_the_allocator_a_graph_came_from() {
+    let buft = Backend::cpu().unwrap().buffer_type();
+    let new = || {
+        std::sync::Arc::new(std::sync::Mutex::new(
+            ComputeAllocator::new(buft).with_fresh_plans(true),
+        ))
+    };
+    let (a, b) = (new(), new());
+    let in_a = Context::new(64, 64);
+    let g = step(&in_a, 8);
+    in_a.alloc_graph_shared(&g, &a).unwrap();
+    assert!(in_a.shares(&a));
+    assert!(!in_a.shares(&b));
+    assert_eq!(in_a.allocator_size(), a.lock().unwrap().buffer_size());
+    let own = Context::new(64, 64);
+    let g = step(&own, 2);
+    own.alloc_graph(&g, ComputeAllocator::new(buft)).unwrap();
+    assert!(!own.shares(&a) && !own.shares(&b));
+}
+
 /// A placement is current only where each of its buffers' tensors sit in one buffer of their
 /// own: tensors of two buffers now in one are not where they were.
 #[test]
