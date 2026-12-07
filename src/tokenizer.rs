@@ -101,6 +101,8 @@ fn pre_regex(pre: &str) -> Option<(&'static str, bool)> {
     match pre {
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "megrez" => Some((RE_QWEN2, false)),
         "qwen35" => Some((RE_QWEN35, false)),
+        // Qwen4's: Qwen3.5's regex, and in-vocabulary pre-tokens skip the merges.
+        "qwen4" => Some((RE_QWEN35, true)),
         // Nemotron-H's tokenizer is `pixtral`.
         "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "pixtral" | "midm-2.0" | "lfm2"
         | "jina-v5-nano" | "glm4" | "glm5" => Some((RE_LLAMA3, true)),
@@ -704,6 +706,11 @@ impl Tokenizer {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Whether the detokenizer hides `id` by default (a control or unknown token).
+    pub(crate) fn hides(&self, id: u32) -> bool {
+        self.hidden(id)
     }
 
     fn hidden(&self, id: u32) -> bool {

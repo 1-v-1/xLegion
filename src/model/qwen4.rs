@@ -146,6 +146,9 @@ pub struct PleParams {
     /// The table holds FP8 E4M3 bytes (an `I8` tensor) with this per-tensor scale, as a
     /// ModelOpt checkpoint ships it; `None` for ggml types.
     pub fp8_scale: Option<f32>,
+    /// The table tensor's type, for a table the weights leave out
+    /// ([`ngram_table_gathered`]); `None` without the tensor.
+    pub table_type: Option<crate::ggml::ffi::ggml_type>,
 }
 
 /// Metadata keys of a table read from a safetensors checkpoint ([`crate::hf`]), which stores
@@ -170,6 +173,17 @@ impl PleBlocks {
         let (b, i) = (r / self.rows, r % self.rows);
         self.position[b as usize] as u64 * self.rows + i
     }
+}
+
+/// The per-layer n-gram table's tensor.
+pub const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
+
+/// Whether `g`'s n-gram table is a gather of ranges over several files (a safetensors
+/// checkpoint's shards spread over its files, [`crate::hf`]): the weights leave it out (they
+/// would read it into memory), and only [`Model::ngram_table_info`]'s parts read it, in place.
+pub fn ngram_table_gathered(g: &GgufFile) -> bool {
+    g.tensor(NGRAM_TABLE).is_some()
+        && matches!(g.recipe(NGRAM_TABLE), Some(crate::gguf::Recipe::Gather(_)))
 }
 
 /// One table row of `ty` (`dim` elements, `src` its bytes) as f32: E4M3 codes times
@@ -247,6 +261,9 @@ pub struct QsaParams {
     pub kpool: usize,
     /// Per layer: its compress ratio, 0 for dense attention.
     pub ratios: Vec<u32>,
+    /// The MTP head's layer index (`block_count` minus the MTP layers): the head attends
+    /// sparsely when its ratio is above 0 (Qwen4-35B-A3B's; Flash-Next's head file has 0).
+    pub head: usize,
 }
 
 impl QsaParams {
@@ -336,6 +353,7 @@ fn parse_params(g: &GgufFile, arch: &str) -> Result<Qwen4Params, ModelError> {
                             as f32,
                     ),
                 },
+                table_type: g.tensor(NGRAM_TABLE).map(|t| t.ggml_type),
             };
             if ngram < 2
                 || n_heads == 0
@@ -385,6 +403,9 @@ fn parse_params(g: &GgufFile, arch: &str) -> Result<Qwen4Params, ModelError> {
                 top_k: u("attention.indexer.top_k")? as usize,
                 kpool: kpool as usize,
                 ratios,
+                head: (u("block_count")?)
+                    .saturating_sub(g.get_u64(&key("nextn_predict_layers")).unwrap_or(0))
+                    as usize,
             };
             if q.n_head == 0 || q.head_dim == 0 || q.top_k == 0 {
                 return Err(missing("attention.indexer.*"));
@@ -1767,20 +1788,42 @@ impl Model {
         Ok(true)
     }
 
-    /// Where the per-layer n-gram table is in the model file (`(tensor, type, row elements)`),
-    /// for [`Self::set_ngram_table`]; `None` for models without one.
+    /// Where the per-layer n-gram table is in the model's files, for [`Self::set_ngram_table`]:
+    /// one range of one file, or (a safetensors checkpoint whose shards are spread over several
+    /// files, [`ngram_table_gathered`]) the ranges of its gather, in order; `None` for models
+    /// without one.
     pub fn ngram_table_info(
         gguf: &crate::gguf::GgufFile,
-    ) -> Option<crate::residency::lookup_table::TableFile> {
-        let t = gguf.tensor("per_layer_token_embd.weight")?;
-        let path = gguf.shard_paths().nth(t.file_index)?.to_path_buf();
+    ) -> Option<Vec<crate::residency::lookup_table::TableFile>> {
+        use crate::residency::lookup_table::TableFile;
+        let t = gguf.tensor(NGRAM_TABLE)?;
         let (dim, n_rows) = (*t.shape.first()?, *t.shape.get(1)?);
-        Some(crate::residency::lookup_table::TableFile {
-            path,
-            offset: t.offset,
-            n_rows,
-            row_bytes: crate::ggml::row_size(t.ggml_type, dim as usize),
-        })
+        let row_bytes = crate::ggml::row_size(t.ggml_type, dim as usize);
+        let path = |file: usize| Some(gguf.shard_paths().nth(file)?.to_path_buf());
+        match gguf.recipe(NGRAM_TABLE) {
+            None => Some(vec![TableFile {
+                path: path(t.file_index)?,
+                offset: t.offset,
+                n_rows,
+                row_bytes,
+            }]),
+            Some(crate::gguf::Recipe::Gather(ranges)) => {
+                let parts = ranges
+                    .iter()
+                    .map(|r| {
+                        (row_bytes > 0 && r.len.is_multiple_of(row_bytes as u64)).then_some(())?;
+                        Some(TableFile {
+                            path: path(r.file)?,
+                            offset: r.offset,
+                            n_rows: r.len / row_bytes as u64,
+                            row_bytes,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (parts.iter().map(|p| p.n_rows).sum::<u64>() == n_rows).then_some(parts)
+            }
+            Some(crate::gguf::Recipe::Computed(_)) => None,
+        }
     }
 
     /// Reads the per-layer n-gram table's rows through `table` (opened on
@@ -1982,14 +2025,18 @@ impl Model {
         let ple = params(&self.hp)
             .and_then(|p| p.ple.as_ref())
             .expect("per-layer embedding");
-        let table = self
-            .weights
-            .get("per_layer_token_embd.weight")
-            .expect("per_layer_token_embd.weight");
-        let ty = table.ty();
+        // A table the weights left out ([`ngram_table_gathered`]) is read through the store.
+        let table = self.weights.get(NGRAM_TABLE);
+        let (ty, n_rows) = match (table, &self.ngram) {
+            (Some(t), _) => (t.ty(), t.ne()[1] as usize),
+            (None, Some(store)) => (
+                ple.table_type.expect("the n-gram table's type"),
+                store.n_rows() as usize,
+            ),
+            (None, None) => panic!("{NGRAM_TABLE}: neither loaded nor read through a store"),
+        };
         let dim = ple.head_dim as usize;
         let row_bytes = crate::ggml::row_size(ty, dim);
-        let n_rows = table.ne()[1] as usize;
         assert!(
             rows.iter().all(|&r| (r as usize) < n_rows),
             "n-gram row outside the {n_rows}-row table"
@@ -2008,7 +2055,7 @@ impl Model {
             }
             None => (
                 table
-                    .host_bytes()
+                    .and_then(|t| t.host_bytes())
                     .expect("per_layer_token_embd.weight must be in host memory"),
                 rows.iter().map(|&r| r as usize).collect(),
             ),
@@ -2041,6 +2088,20 @@ impl Model {
             });
         }
         out
+    }
+}
+
+/// `w` times `h` as the indexer's projections take it: ggml's matmuls; from the F16 copy of
+/// `h` the mixer wrote, where it did (#774), or the BF16 cast of `h` the step's projections
+/// share, where there is one (#1176: a BF16 all-gather of `h`, so the widened `h` need not be
+/// written for these).
+fn qsa_mm<'a>(ctx: &'a Context, w: Tensor<'a>, h: Tensor<'a>) -> Tensor<'a> {
+    match crate::model::core::f16_joined(ctx, w, h) {
+        Some((w16, h16)) => ctx.mul_mat(w16, h16),
+        None => match crate::model::core::bf16_cast_joined(ctx, w, h) {
+            Some(hb) => ctx.mul_mat(w, hb),
+            None => ctx.mul_mat(w, h),
+        },
     }
 }
 
@@ -2099,17 +2160,26 @@ impl Model {
         };
         let (ctx, n) = (pass.ctx, pass.n);
         let d = q.head_dim;
-        // ggml's matmuls; from the F16 copy of `h` the mixer wrote, where it did (#774), or the
-        // BF16 cast of `h` the step's projections share, where there is one (#1176: a BF16
-        // all-gather of `h`, so the widened `h` need not be written for these).
-        let mm = |w: Tensor<'a>| match crate::model::core::f16_joined(ctx, w, h) {
-            Some((w16, h16)) => ctx.mul_mat(w16, h16),
-            None => match crate::model::core::bf16_cast_joined(ctx, w, h) {
-                Some(hb) => ctx.mul_mat(w, hb),
-                None => ctx.mul_mat(w, h),
-            },
-        };
-        let k_raw = mm(self.lw(il, "indexer.k_proj.weight")?);
+        self.qsa_raw_keys(pass, il, h)?;
+        let qi = qsa_mm(ctx, self.lw(il, "indexer.q_proj.weight")?, h);
+        let qi = ctx.reshape_3d(qi, d, q.n_head, n);
+        let w = self.lw(il, "indexer.q_norm.weight")?;
+        Ok(Some(self.norm_rope(ctx, qi, w, pass.pos)))
+    }
+
+    /// For sparse-attention layer `il`: caches this step's raw indexer keys of `h`'s tokens
+    /// (with a zero pool-key slot, as llama.cpp writes them), [`Self::qsa_prepare`] without
+    /// the query.
+    fn qsa_raw_keys<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<(), ModelError> {
+        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
+        let (ctx, n) = (pass.ctx, pass.n);
+        let d = q.head_dim;
+        let k_raw = qsa_mm(ctx, self.lw(il, "indexer.k_proj.weight")?, h);
         let direct = pass
             .kv
             .direct_idx(il)
@@ -2124,11 +2194,24 @@ impl Model {
             pass.kv
                 .idx_write(ctx, &mut pass.graph.borrow_mut(), il, rows, pass.cells);
         }
+        Ok(())
+    }
 
-        let qi = mm(self.lw(il, "indexer.q_proj.weight")?);
-        let qi = ctx.reshape_3d(qi, d, q.n_head, n);
-        let w = self.lw(il, "indexer.q_norm.weight")?;
-        Ok(Some(self.norm_rope(ctx, qi, w, pass.pos)))
+    /// A take-in pass of the sparse MTP head's layer `il` (no output rows, so no attention):
+    /// what its attention would leave in the indexer cache, its rows' raw keys
+    /// ([`Self::qsa_raw_keys`]) and the pool keys of the pools it completes
+    /// ([`Self::qsa_pool_keys`], every group), for later draft passes to score and pool.
+    fn qsa_take_in<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<(), ModelError> {
+        self.qsa_raw_keys(pass, il, h)?;
+        for gi in 0..pass.group.len() {
+            self.qsa_pool_keys(pass, il, gi)?;
+        }
+        Ok(())
     }
 
     /// Group `gi`'s pool keys in sparse-attention layer `il`: those of the pools this step
@@ -2550,6 +2633,12 @@ impl Qwen4Params {
 impl Arch for Qwen4Params {
     fn name(&self) -> &'static str {
         "qwen4exp"
+    }
+
+    /// The head's layer is a sparse-attention layer (its ratio above 0): its passes take the
+    /// per-group inputs as the target's sparse layers do.
+    fn mtp_sparse(&self) -> bool {
+        self.qsa.as_ref().is_some_and(|q| q.layer(q.head))
     }
 
     fn default_spec_k(&self) -> Option<usize> {

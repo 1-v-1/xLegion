@@ -81,6 +81,15 @@ impl Model {
         let n: i64 = shape.iter().map(|g| g.tokens() as i64).sum();
         let n_out: i64 = shape.iter().map(|g| g.out_rows() as i64).sum();
         let mut inputs = self.new_inputs(ctx, shape, false);
+        // A sparse head's per-group inputs (`Arch::mtp_sparse`); not the target's other
+        // extras (the per-layer embedding rows are the target's alone).
+        if hp.arch.mtp_sparse() {
+            inputs.group = shape
+                .iter()
+                .enumerate()
+                .map(|(i, g)| hp.arch.group_inputs(ctx, g, i))
+                .collect();
+        }
         let h = ctx
             .new_tensor(types::F32, &[e * hc, n])
             .named("mtp_h")
@@ -124,7 +133,7 @@ impl Model {
             attn: inputs.attn.clone(),
             out_rows: inputs.out_rows,
             ple: None,
-            group: Vec::new(),
+            group: inputs.group.clone(),
             seq_ids: None,
             n,
             exclusive: false,
@@ -200,11 +209,20 @@ impl Model {
             // No row gives an output (a prompt's take-in before its last piece): the head is
             // one layer, so its K/V rows are all the pass leaves behind.
             self.write_kv(&pass, il, x)?;
+            // A sparse head's indexer cache too, as its attention would write it: the rows'
+            // raw keys and the keys of the pools they complete, which later drafts score.
+            if sparse {
+                self.qsa_take_in(&pass, il, x)?;
+            }
             let mut graph = pass.graph.into_inner();
             // The attention inputs the pass does not read, allocated all the same: the step
             // fills them (as a dependency node's sources: the mask grows with the context).
-            let attn: Vec<_> = inputs.attn.iter().flat_map(|a| a.list()).collect();
-            graph.expand_unread(&attn);
+            if sparse {
+                inputs.expand_unread_into(&mut graph);
+            } else {
+                let attn: Vec<_> = inputs.attn.iter().flat_map(|a| a.list()).collect();
+                graph.expand_unread(&attn);
+            }
             return Ok((
                 graph,
                 MtpGraph {
@@ -244,6 +262,11 @@ impl Model {
         let res = self.hc_combine(ctx, res, ffn, inject.expect("inject"), gpu);
 
         let mut graph = pass.graph.into_inner();
+        // A sparse head's inputs the pass does not read (the pool bias where every pool is
+        // picked, the paged path's lengths), allocated all the same: the step fills them all.
+        if sparse {
+            inputs.expand_unread_into(&mut graph);
+        }
         let flat = ctx.reshape_2d(res, e * hc, n);
         let h_out = flat.as_output();
         let (x, _) = self.hc_mix(

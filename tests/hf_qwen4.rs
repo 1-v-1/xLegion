@@ -24,7 +24,9 @@ use legion::ggml::{self, Backend, types};
 use legion::gguf::{GgufFile, Recipe, TensorInfo, Value};
 use legion::hf::nvfp4::{e4m3_to_f32, f32_to_bf16, repack_nvfp4};
 use legion::model::core::{Hparams, Model};
-use legion::model::qwen4::{KEY_PLE_BLOCK_ORDER, KEY_PLE_BLOCK_ROWS, KEY_PLE_FP8_SCALE};
+use legion::model::qwen4::{
+    KEY_PLE_BLOCK_ORDER, KEY_PLE_BLOCK_ROWS, KEY_PLE_FP8_SCALE, NGRAM_TABLE, ngram_table_gathered,
+};
 use legion::residency::lookup_table::{self, LookupTable, TableIo, TableOptions};
 use legion::weights::Weights;
 use serde_json::json;
@@ -587,6 +589,18 @@ fn checkpoint(dir: &Path, order: [usize; PARTS]) -> Ckpt {
 
 /// [`checkpoint`] with the MTP head's routed experts FP8 (`fp8_mtp`) or F32.
 fn checkpoint_with(dir: &Path, order: [usize; PARTS], fp8_mtp: bool) -> Ckpt {
+    checkpoint_split(dir, order, fp8_mtp, None)
+}
+
+/// [`checkpoint_with`] with the FP8 file's tensors (the table's scale, the shards in file order,
+/// the MTP experts) split over two files after the first `split` of them (Qwen4-35B-A3B's
+/// checkpoint spreads its shards over five), when given.
+fn checkpoint_split(
+    dir: &Path,
+    order: [usize; PARTS],
+    fp8_mtp: bool,
+    split: Option<usize>,
+) -> Ckpt {
     let mut c = tensors(fp8_mtp);
     let mut ple: Vec<T> = Vec::new();
     let mut shards: Vec<Option<T>> = c.ple.drain(1..).map(Some).collect();
@@ -598,13 +612,21 @@ fn checkpoint_with(dir: &Path, order: [usize; PARTS], fp8_mtp: bool) -> Ckpt {
     let n_ple = ple.len();
     ple.append(&mut c.mtp_fp8);
     write_safetensors(&dir.join("model-00001-of-00002.safetensors"), &c.main);
-    write_safetensors(&dir.join("model-fp8-mtp-ple.safetensors"), &ple);
+    let k = split.unwrap_or(ple.len());
+    let files = [
+        "model-fp8-mtp-ple.safetensors",
+        "model-fp8-mtp-ple2.safetensors",
+    ];
+    write_safetensors(&dir.join(files[0]), &ple[..k]);
+    if split.is_some() {
+        write_safetensors(&dir.join(files[1]), &ple[k..]);
+    }
     let mut map = serde_json::Map::new();
     for t in &c.main {
         map.insert(t.name.clone(), json!("model-00001-of-00002.safetensors"));
     }
-    for t in &ple {
-        map.insert(t.name.clone(), json!("model-fp8-mtp-ple.safetensors"));
+    for (i, t) in ple.iter().enumerate() {
+        map.insert(t.name.clone(), json!(files[usize::from(i >= k)]));
     }
     c.mtp_fp8 = ple.split_off(n_ple);
     std::fs::write(
@@ -867,7 +889,10 @@ fn nvfp4_qwen4_runs_the_same_with_any_shard_order() {
     assert!(runs[0].iter().all(|x| x.is_finite()));
     assert_eq!(runs[0], runs[1]);
     let (_, g) = &dirs[0];
-    let file = Model::ngram_table_info(g).unwrap();
+    let parts = Model::ngram_table_info(g).unwrap();
+    let [file] = &parts[..] else {
+        panic!("one file range: {parts:?}")
+    };
     assert_eq!(file.row_bytes, PLE_DIM);
     assert_ne!(file.offset % 512, 0);
     for io in [TableIo::Mmap, TableIo::Direct] {
@@ -885,6 +910,71 @@ fn nvfp4_qwen4_runs_the_same_with_any_shard_order() {
         model.set_ngram_table(LookupTable::open(file.clone(), &opts, None).unwrap());
         let got = model.prompt_logits_all(&mut backend, PROMPT).unwrap();
         assert_eq!(got, runs[0], "{io:?}");
+    }
+}
+
+/// The n-gram shards spread over two files (Qwen4-35B-A3B's checkpoint spreads its 128 over
+/// five), stored out of index order: the table is a gather of its two file ranges, which the
+/// n-gram store reads as parts, each from its own file. The model runs the same as with the
+/// shards in one file: the table gathered with the weights (a CPU run's), or left out of them
+/// and read through the store in every tier.
+#[test]
+fn nvfp4_qwen4_runs_the_same_with_the_shards_over_two_files() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    let one = tempfile::tempdir().unwrap();
+    checkpoint(one.path(), SHUFFLED);
+    let g1 = GgufFile::open(one.path()).unwrap();
+    let want = Model::load(&g1, |_| backend.buffer_type())
+        .unwrap()
+        .prompt_logits_all(&mut backend, PROMPT)
+        .unwrap();
+    assert!(!ngram_table_gathered(&g1));
+    let dir = tempfile::tempdir().unwrap();
+    // The scale and shards 2 and 0 in the first file, shards 3 and 1 (and the MTP experts) in
+    // the second.
+    checkpoint_split(dir.path(), SHUFFLED, true, Some(3));
+    let g = GgufFile::open(dir.path()).unwrap();
+    assert!(ngram_table_gathered(&g));
+    assert_eq!(
+        ints(&g, KEY_PLE_BLOCK_ORDER),
+        ints(&g1, KEY_PLE_BLOCK_ORDER)
+    );
+    assert_eq!(ints(&g, KEY_PLE_BLOCK_ORDER), [1, 3, 0, 2]);
+    let parts = Model::ngram_table_info(&g).unwrap();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert_ne!(parts[0].path, parts[1].path);
+    assert!(parts.iter().all(|p| p.n_rows == 2 * PART_ROWS as u64));
+    // Gathered with the weights.
+    let got = Model::load(&g, |_| backend.buffer_type())
+        .unwrap()
+        .prompt_logits_all(&mut backend, PROMPT)
+        .unwrap();
+    assert_eq!(got, want);
+    // Left out of the weights, as the engine does, and read through the store.
+    let skip = [NGRAM_TABLE.to_string()];
+    for (io, cache) in [
+        (TableIo::Mmap, None),
+        (TableIo::Ram, None),
+        (TableIo::Direct, Some(0)),
+        (TableIo::Direct, Some(1 << 20)),
+    ] {
+        let mut load = legion::load_io::Options::with_threads(4);
+        load.skip = &skip;
+        let mut model = Model::load_with(&g, |_| backend.buffer_type(), &load).unwrap();
+        let opts = TableOptions {
+            io,
+            ram: Default::default(),
+            ram_cache_bytes: cache,
+            inflight: 4,
+            aio_max: lookup_table::DEFAULT_AIO_MAX,
+            keep_awake_ms: 0,
+            node: None,
+            unified: false,
+        };
+        model.set_ngram_table(LookupTable::open_parts(parts.clone(), &opts, None).unwrap());
+        let got = model.prompt_logits_all(&mut backend, PROMPT).unwrap();
+        assert_eq!(got, want, "{io:?}");
     }
 }
 
@@ -1234,8 +1324,9 @@ fn real_checkpoint_matches_the_gguf() {
         node: None,
         unified: false,
     };
-    let open =
-        |g: &GgufFile| LookupTable::open(Model::ngram_table_info(g).unwrap(), &opts, None).unwrap();
+    let open = |g: &GgufFile| {
+        LookupTable::open_parts(Model::ngram_table_info(g).unwrap(), &opts, None).unwrap()
+    };
     let (ta, tb) = (open(&ours), open(&want));
     let ty = |g: &GgufFile| g.tensor("per_layer_token_embd.weight").unwrap().ggml_type;
     let (ya, yb) = (ty(&ours), ty(&want));
@@ -1336,10 +1427,18 @@ fn gpu_logits(g: &GgufFile, prompts: &[Vec<u32>]) -> Vec<Vec<f32>> {
         .unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let t = std::time::Instant::now();
-    let mut model = Model::load(g, |info| match Model::placement(&info.name, false) {
-        Placement::Host => host,
-        Placement::Device => backend.buffer_type(),
-    })
+    // The table is left out of the weights, as the engine does, so its rows come from the store.
+    let skip = [NGRAM_TABLE.to_string()];
+    let mut load = legion::load_io::Options::with_threads(8);
+    load.skip = &skip;
+    let mut model = Model::load_with(
+        g,
+        |info| match Model::placement(&info.name, false) {
+            Placement::Host => host,
+            Placement::Device => backend.buffer_type(),
+        },
+        &load,
+    )
     .unwrap();
     let opts = TableOptions {
         io: TableIo::Direct,
@@ -1352,7 +1451,7 @@ fn gpu_logits(g: &GgufFile, prompts: &[Vec<u32>]) -> Vec<Vec<f32>> {
         unified: true,
     };
     model.set_ngram_table(
-        LookupTable::open(Model::ngram_table_info(g).unwrap(), &opts, None).unwrap(),
+        LookupTable::open_parts(Model::ngram_table_info(g).unwrap(), &opts, None).unwrap(),
     );
     eprintln!("loaded in {:.1} s", t.elapsed().as_secs_f64());
     prompts

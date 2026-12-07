@@ -376,6 +376,7 @@ fn ngram_rows_follow_llama_cpp_hash() {
         vocab_sizes: vec![97, 89, 83, 79],
         blocks: None,
         fp8_scale: None,
+        table_type: None,
     };
     const NO: u32 = u32::MAX;
     let rows = |tok, prev: [u32; 2]| {
@@ -438,6 +439,7 @@ fn ngram_rows_follow_the_block_order() {
         vocab_sizes: vec![97, 89, 83, 79],
         blocks: None,
         fp8_scale: None,
+        table_type: None,
     };
     let blocks = PleBlocks {
         rows: 50,
@@ -736,7 +738,7 @@ fn ngram_table_tiers_change_nothing() {
             node: topo.as_ref().map(|t| t.nodes[0].id),
             unified: false,
         };
-        model.set_ngram_table(LookupTable::open(file.clone(), &opts, topo.as_ref()).unwrap());
+        model.set_ngram_table(LookupTable::open_parts(file.clone(), &opts, topo.as_ref()).unwrap());
         for round in 0..2 {
             let got = model.prompt_logits_all(&mut backend, TINY_PROMPT).unwrap();
             assert_eq!(

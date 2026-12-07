@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::Tool;
 use crate::engine::tool_parser::HermesParser;
-use crate::gguf::{GgufFile, GgufWriter};
+use crate::gguf::{GgufFile, GgufWriter, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 /// The tiny models' byte-level tokenizer: token `b` is byte `b`.
@@ -45,6 +45,7 @@ fn spec(kind: &Kind) -> (TextSpec, UnboundedReceiver<TokenEvent>) {
         stop: StopMatcher::new(kind.stop.clone()),
         logprobs: kind.logprobs,
         shown: Vec::new(),
+        think_tags: None,
         out,
     };
     (spec, rx)
@@ -429,4 +430,95 @@ fn trimmed_content_drops_only_its_leading_whitespace() {
             ..
         })
     ));
+}
+
+/// A reply's `<think>`/`</think>` (control tokens, ids 0 and 1, when `control`) and `a`, `b`
+/// (ids 2 and 3) through a text state whose reasoning parser starts inside, its tags shown as
+/// the engine shows them for a model of architecture `arch`: the reasoning and the content it
+/// streams.
+fn think_reply(control: bool, arch: &str, ids: &[u32]) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vocab.gguf");
+    let tokens = ["<think>", "</think>", "a", "b"];
+    let kind = if control { 3 } else { 1 };
+    let types = (0..tokens.len())
+        .map(|i| Value::I32(if i < 2 { kind } else { 1 }))
+        .collect();
+    let mut w = GgufWriter::new();
+    for (key, value) in [
+        ("tokenizer.ggml.model", Value::String("gpt2".into())),
+        ("tokenizer.ggml.pre", Value::String("qwen35".into())),
+        (
+            "tokenizer.ggml.tokens",
+            Value::Array(tokens.iter().map(|t| Value::String((*t).into())).collect()),
+        ),
+        ("tokenizer.ggml.token_type", Value::Array(types)),
+        ("tokenizer.ggml.merges", Value::Array(vec![])),
+    ] {
+        w.set(key, &value).unwrap();
+    }
+    w.write(&path).unwrap();
+    let tok = Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap();
+    let format = super::super::chat_format::ChatFormat::detect(&tok).for_arch(Some(arch));
+    let (out, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let spec = TextSpec {
+        grammar: false,
+        reasoning: Some(ReasoningParser::new("<think>", "</think>", true)),
+        trim_content: false,
+        tools: None,
+        stop: StopMatcher::new(Vec::new()),
+        logprobs: None,
+        shown: format.shown_for(true, false),
+        think_tags: format.think_tags(),
+        out,
+    };
+    let mut text = TextState::new(&tok, spec);
+    for &id in ids {
+        assert_eq!(text.token(id, None, true), None);
+    }
+    text.flush();
+    drop(text);
+    let (mut r, mut t) = (String::new(), String::new());
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TokenEvent::Reasoning(s) => r.push_str(&s),
+            TokenEvent::Text(s) => t.push_str(&s),
+            _ => {}
+        }
+    }
+    (r, t)
+}
+
+/// qwen4exp: a control-token `</think>` shows where it closes the reasoning; a stray `<think>`
+/// inside it or `</think>` after it stays hidden, as the detokenizer hides control tokens.
+/// Tags the vocabulary does not mark control always print, as before.
+#[test]
+fn stray_control_think_tags_stay_hidden() {
+    let ids = [2, 0, 3, 1, 2, 1, 3];
+    assert_eq!(
+        think_reply(true, "qwen4exp", &ids),
+        ("ab".into(), "ab".into())
+    );
+    assert_eq!(
+        think_reply(false, "qwen4exp", &ids),
+        ("a<think>b".into(), "a</think>b".into())
+    );
+}
+
+/// Every other architecture (a Qwen3.5 file with control-token tags here) keeps the split it
+/// had: the control tags stay hidden, so the reasoning never closes.
+#[test]
+fn other_archs_keep_control_think_tags_hidden() {
+    let ids = [2, 0, 3, 1, 2, 1, 3];
+    for arch in ["qwen35", "qwen35moe", "gemma4", "glm5next"] {
+        assert_eq!(
+            think_reply(true, arch, &ids),
+            ("abab".into(), "".into()),
+            "{arch}"
+        );
+    }
+    assert_eq!(
+        think_reply(false, "qwen35", &ids),
+        ("a<think>b".into(), "a</think>b".into())
+    );
 }

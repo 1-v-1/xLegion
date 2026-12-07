@@ -33,6 +33,7 @@ fn ple_params(conv_kernel: i64, ngram: usize) -> PleParams {
         vocab_sizes: Vec::new(),
         blocks: None,
         fp8_scale: None,
+        table_type: None,
     }
 }
 
@@ -335,4 +336,43 @@ fn the_qsa_share_cut_gives_the_later_tokens_fewer() {
     // Every share keeps at least 8 tokens.
     let c = qsa_share_cut(16, 64, 4);
     assert!(c == 0 || c == 8, "{c}");
+}
+
+/// The MTP head attends sparsely when its own layer's ratio is above 0 (Qwen4-35B-A3B's file
+/// gives block 40 of 41 ratio 4), not when it is 0 (Flash-Next's head file) or absent.
+#[test]
+fn the_mtp_head_is_sparse_by_its_own_ratio() {
+    use crate::gguf::{GgufFile, GgufWriter, Value};
+    let params = |ratios: &[u32], blocks: u32, nextn: Option<u32>| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let mut g = GgufWriter::new();
+        let mut key = |k: &str, v: Value| {
+            g.set(&format!("qwen4exp.{k}"), &v).unwrap();
+        };
+        key("hyper_connection.count", Value::U32(4));
+        key("hyper_connection.low_rank", Value::U32(8));
+        key("attention.indexer.top_k", Value::U32(64));
+        key("attention.indexer.head_count", Value::U32(2));
+        key("attention.indexer.key_length", Value::U32(16));
+        key("block_count", Value::U32(blocks));
+        key(
+            "attention.compress_ratios",
+            Value::Array(ratios.iter().map(|&r| Value::U32(r)).collect()),
+        );
+        if let Some(n) = nextn {
+            key("nextn_predict_layers", Value::U32(n));
+        }
+        g.write(&path).unwrap();
+        parse_params(&GgufFile::open(&path).unwrap(), "qwen4exp").unwrap()
+    };
+    let sparse_head = params(&[0, 0, 0, 4, 4], 5, Some(1));
+    assert_eq!(sparse_head.qsa.as_ref().unwrap().head, 4);
+    assert!(sparse_head.mtp_sparse());
+    let dense_head = params(&[0, 0, 0, 4, 0], 5, Some(1));
+    assert!(!dense_head.mtp_sparse());
+    // No head in the file (Flash-Next's model file): the last layer is the target's.
+    let no_head = params(&[0, 0, 0, 4], 4, None);
+    assert_eq!(no_head.qsa.as_ref().unwrap().head, 4);
+    assert!(!no_head.mtp_sparse());
 }

@@ -15,10 +15,14 @@
 //! - the hash constants (`layer_multipliers`, `ngram_heads_offsets/vocab_sizes`, I64 tensors)
 //!   become metadata, read exactly;
 //! - the n-gram table's shards (`ngram_embedding.shard_<i>`) are one `per_layer_token_embd`
-//!   in index order. Here the table is not copied: the shards lie back to back in one file,
-//!   so the tensor is that file range as shipped (FP8 E4M3 bytes as `I8`, or BF16), read row
-//!   by row from the file by the n-gram reader like a GGUF's table (never loaded, never in
-//!   VRAM). Rows of shards stored out of index order are found through
+//!   in index order. Here the table is not copied: where the shards lie back to back in one
+//!   file (Flash-Next's checkpoint), the tensor is that file range as shipped (FP8 E4M3 bytes
+//!   as `I8`, or BF16), read row by row from the file by the n-gram reader like a GGUF's table
+//!   (never loaded, never in VRAM). Where they are spread over several files (Qwen4-35B-A3B's
+//!   checkpoint: 128 shards over 5 files), the tensor is a [`crate::gguf::Recipe::Gather`] of
+//!   those ranges, which the n-gram reader reads in place as the parts of one table, each from
+//!   its own file ([`crate::model::core::Model::ngram_table_info`]); the weights leave it out.
+//!   Rows of shards stored out of index order are found through
 //!   [`crate::model::qwen4::KEY_PLE_BLOCK_ORDER`]; an FP8 table's scale is
 //!   [`crate::model::qwen4::KEY_PLE_FP8_SCALE`].
 //!
@@ -34,7 +38,7 @@ use serde_json::Value as Json;
 use super::qwen35::{linear_attention, text_config, v_order};
 use super::{Builder, num_f, num_u};
 use crate::ggml::types;
-use crate::gguf::Value;
+use crate::gguf::{FileRange, Value};
 use crate::model::qwen4::{KEY_PLE_BLOCK_ORDER, KEY_PLE_BLOCK_ROWS, KEY_PLE_FP8_SCALE};
 use crate::safetensors::Dtype;
 
@@ -657,37 +661,23 @@ fn ple(
         let (file, t) = b.source(&name)?;
         shards.push((name, file, t));
     }
-    let (_, file, first) = &shards[0];
-    let (file, dtype, shape) = (*file, first.dtype.clone(), first.shape.clone());
+    let (_, _, first) = &shards[0];
+    let (dtype, shape) = (first.dtype.clone(), first.shape.clone());
     let [rows, dim] = shape[..] else {
         return Err(format!("n-gram shard 0: shape {shape:?}, expected 2-D"));
     };
-    let bytes = first.nbytes() as u64;
-    for (name, f, t) in &shards {
-        if *f != file || t.dtype != dtype || t.shape != shape {
+    for (name, _, t) in &shards {
+        if t.dtype != dtype || t.shape != shape {
             return Err(format!(
-                "`{name}`: the n-gram shards must share one file, dtype and shape"
+                "`{name}`: the n-gram shards must share one dtype and shape"
             ));
         }
     }
-    // Back to back in the file, in some order: block `i`'s position in it.
-    let mut by_offset: Vec<(u64, usize)> = shards
-        .iter()
-        .enumerate()
-        .map(|(i, (_, _, t))| (t.data_range.start as u64, i))
-        .collect();
-    by_offset.sort_unstable();
-    let start = by_offset[0].0;
-    let mut position = vec![0u64; shards.len()];
-    for (p, &(off, i)) in by_offset.iter().enumerate() {
-        if off != start + p as u64 * bytes {
-            return Err(format!(
-                "`{}`: the n-gram shards are not back to back in their file",
-                shards[i].0
-            ));
-        }
-        position[i] = p as u64;
-    }
+    let (position, runs) = ngram_runs(
+        shards
+            .iter()
+            .map(|(_, f, t)| (*f, t.data_range.start as u64, t.nbytes() as u64)),
+    );
     let ty = match dtype {
         Dtype::F8E4M3 => {
             let scale =
@@ -713,14 +703,42 @@ fn ple(
         )?;
     }
     b.set(&k("embedding_length_per_layer_input"), u(dim as u64))?;
-    b.push(
-        "per_layer_token_embd.weight",
-        ty,
-        vec![dim as u64, rows as u64 * n_parts],
-        file,
-        start,
-    );
+    let shape = vec![dim as u64, rows as u64 * n_parts];
+    match runs[..] {
+        // One file range (Flash-Next's checkpoint): the tensor is that range.
+        [run] => b.push(
+            "per_layer_token_embd.weight",
+            ty,
+            shape,
+            run.file,
+            run.offset,
+        ),
+        // Over several files or ranges: the ranges in that order, which the n-gram reader
+        // reads in place, each from its own file (never gathered into memory on a GPU).
+        _ => b.gather("per_layer_token_embd.weight", ty, shape, runs)?,
+    }
     Ok(())
+}
+
+/// The n-gram shards (per shard in index order: file, byte offset, bytes) as stored: ordered by
+/// file and offset, back-to-back shards of one file joined into one range. Returns each shard's
+/// position in that order (its block in the table the ranges make, back to back) and the
+/// ranges.
+fn ngram_runs(shards: impl Iterator<Item = (usize, u64, u64)>) -> (Vec<u64>, Vec<FileRange>) {
+    let shards: Vec<(usize, u64, u64)> = shards.collect();
+    let mut order: Vec<usize> = (0..shards.len()).collect();
+    order.sort_unstable_by_key(|&i| (shards[i].0, shards[i].1));
+    let mut position = vec![0u64; shards.len()];
+    let mut runs: Vec<FileRange> = Vec::new();
+    for (p, &i) in order.iter().enumerate() {
+        position[i] = p as u64;
+        let (file, offset, len) = shards[i];
+        match runs.last_mut() {
+            Some(r) if r.file == file && r.offset + r.len == offset => r.len += len,
+            _ => runs.push(FileRange { file, offset, len }),
+        }
+    }
+    (position, runs)
 }
 
 /// An integer tensor's values, exactly (the hash constants are 45-bit).
@@ -751,3 +769,6 @@ fn int_constants(b: &Builder, src: &str) -> Result<Vec<u64>, String> {
         .map(|x| u64::try_from(x).map_err(|_| format!("`{src}`: negative value {x}")))
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

@@ -69,7 +69,7 @@ fn check_parsers(format: &ChatFormat, reasoning: &str, call: &str) {
 #[test]
 fn qwen_and_nemotron_keep_think_and_coder_parsers() {
     // Qwen3.5/3.6 and Qwen4 use the Qwen pre-tokenizers, Nemotron-H uses pixtral.
-    for pre in ["qwen35", "qwen2", "pixtral"] {
+    for pre in ["qwen35", "qwen4", "qwen2", "pixtral"] {
         let tok = tokenizer(&["<think>", "</think>", "<tool_call>", "</tool_call>"], pre);
         let format = ChatFormat::detect(&tok);
         for (prompt, inside) in [
@@ -259,7 +259,7 @@ fn inkling_markup_is_shown_and_parsed_on_every_reply() {
     vocab.extend(markup);
     let tok = tokenizer(&vocab, "inkling2");
     let format = ChatFormat::detect(&tok);
-    assert_eq!(format.shown(), [4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(format.shown_for(false, false), [4, 5, 6, 7, 8, 9, 10]);
     assert!(format.framed());
     assert_eq!(format.strict_tools(), None);
     assert_eq!(
@@ -301,7 +301,7 @@ fn inkling_markup_is_shown_and_parsed_on_every_reply() {
     assert_eq!((thought.as_str(), answer.as_str()), ("plan", "answer"));
     // Without all of the markup, the other formats.
     let tok = tokenizer(&markup[..6], "inkling2");
-    assert!(ChatFormat::detect(&tok).shown().is_empty());
+    assert!(ChatFormat::detect(&tok).shown_for(false, false).is_empty());
 }
 
 #[test]
@@ -313,7 +313,7 @@ fn muse_markup_is_shown_and_parsed_on_every_reply() {
     let tok = tokenizer(&vocab, "llama4");
     let format = ChatFormat::detect(&tok);
     // `<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`, `<atem:function_calls>`.
-    assert_eq!(format.shown(), [1, 2, 3, 4, 5]);
+    assert_eq!(format.shown_for(false, false), [1, 2, 3, 4, 5]);
     assert!(format.framed());
     assert_eq!(format.strict_tools(), None);
     // `<|eot|>` ends the turn; `<|eom|>` (one message of it) does not.
@@ -342,5 +342,59 @@ fn muse_markup_is_shown_and_parsed_on_every_reply() {
     assert_eq!((thought.as_str(), answer.as_str()), ("plan", "answer"));
     // Without all of the markup, the other formats.
     let tok = tokenizer(&muse::MARKUP[..3], "llama4");
-    assert!(ChatFormat::detect(&tok).shown().is_empty());
+    assert!(ChatFormat::detect(&tok).shown_for(false, false).is_empty());
+}
+
+/// The Qwen format prints its tags even where the vocabulary marks them control tokens
+/// (Qwen4-35B-A3B's GGUF), but only for the parsers a reply runs: the `<think>` tags with a
+/// reasoning parser, the `<tool_call>` tags with a tool parser.
+#[test]
+fn qwen_tags_are_shown_for_their_parsers() {
+    let tok = tokenizer(
+        &["a", "<think>", "</think>", "<tool_call>", "</tool_call>"],
+        "qwen4",
+    );
+    let format = ChatFormat::detect(&tok).for_arch(Some("qwen4exp"));
+    assert!(format.shown_for(false, false).is_empty());
+    assert_eq!(format.shown_for(true, false), [1, 2]);
+    assert_eq!(format.shown_for(false, true), [3, 4]);
+    assert_eq!(format.shown_for(true, true), [1, 2, 3, 4]);
+    assert_eq!(format.think_tags(), Some((1, 2)));
+    let tok = tokenizer(&["a", "b"], "qwen4");
+    let format = ChatFormat::detect(&tok).for_arch(Some("qwen4exp"));
+    assert!(format.shown_for(true, true).is_empty());
+    assert_eq!(format.think_tags(), None);
+}
+
+/// Other architectures never print the tags: their replies stay as before.
+#[test]
+fn qwen_tags_stay_hidden_for_other_archs() {
+    let tok = tokenizer(
+        &["a", "<think>", "</think>", "<tool_call>", "</tool_call>"],
+        "qwen35",
+    );
+    for arch in [None, Some("qwen35"), Some("qwen35moe"), Some("glm5next")] {
+        let format = ChatFormat::detect(&tok).for_arch(arch);
+        assert!(format.shown_for(true, true).is_empty(), "{arch:?}");
+        assert_eq!(format.think_tags(), None, "{arch:?}");
+    }
+}
+
+/// Gemma 4's reasoning is its channel: no `<think>` tags are shown for it.
+#[test]
+fn gemma_has_no_think_tags() {
+    let tok = tokenizer(
+        &[
+            "a",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call>",
+            "<think>",
+            "</think>",
+        ],
+        "qwen2",
+    );
+    let format = ChatFormat::detect(&tok).for_arch(Some("qwen4exp"));
+    assert_eq!(format.think_tags(), None);
+    assert!(format.shown_for(true, false).is_empty());
 }
