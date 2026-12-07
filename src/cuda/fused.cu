@@ -162,7 +162,7 @@ int legion_hc_post_norm_moe_launch(const legion_hc_post_norm * p, const legion_m
 
 // hc_post_norm_fold (#836, folded before the graph is planned again,
 // src/model/core/node_fuse/fold.rs): the
-// rebuilt BF16-xn hc_post_norm (sm_80+, qwen4exp's 4 x 2560 streams, 4 inject outputs, xnb and
+// rebuilt BF16-xn hc_post_norm (sm_80+, 4 x 2560 or 4 x 2048 streams, 4 inject outputs, xnb and
 // scale_at, no xq / xn16) whose block output `out` is a MoE layer's tail made here instead of
 // written by the tail's kernels and read back: the routed experts' weighted sum, rounded as the
 // graph's own nodes round it in that layer (fma: ggml-cuda's fused moe_weighted_reduction, the
@@ -1597,9 +1597,11 @@ __device__ __forceinline__ void moe_fold_row(const legion_moe_fold & f, int64_t 
 // PRE (#1183, lazy streams, p.pre_out): res holds the streams before the previous block's
 // combine, which is made first per value as hc_post_norm_v70_kernel made it in that block's
 // norm (the same inject expressions and the same FMA, so the same bits).
-template <bool FMA, bool W, bool X16 = false, bool PRE = false>
+// PS: values per thread and stream (qwen4exp's 2560-wide streams 10, Qwen4-35B-A3B's 2048-wide
+// ones 8, #1236; see hc_reg_ps).
+template <bool FMA, bool W, bool X16 = false, bool PRE = false, int PS = 10>
 __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_fold_kernel(legion_hc_post_norm p, legion_moe_fold f) {
-    constexpr int HC = 4, NINJ = 4, PS = 10, PER = HC * PS;
+    constexpr int HC = 4, NINJ = 4, PER = HC * PS;
     __shared__ float red[HC_MAX][HC_THREADS / 32];
     const int64_t t = blockIdx.x;
     const float * res = p.res + t * p.res_ld;
@@ -1993,6 +1995,16 @@ void legion_hc_post_norm_set_generic(int on) {
     __atomic_store_n(&g_hc_generic, on, __ATOMIC_RELAXED);
 }
 
+// The register kernels' values per thread and stream (hc_post_norm_v70_kernel's and
+// hc_post_norm_fold_kernel's PS) for 4 streams with 4 inject outputs: 10 for qwen4exp's
+// 2560-wide streams, 8 for Qwen4-35B-A3B's 2048-wide ones (#1236); 0 for any other shape.
+static int hc_reg_ps(const legion_hc_post_norm * p) {
+    if (p->hc != 4 || p->n_inj != 4) {
+        return 0;
+    }
+    return p->e == 10 * HC_THREADS ? 10 : p->e == 8 * HC_THREADS ? 8 : 0;
+}
+
 // Q: the variants that also write p->xq (sm_80+ only, so no sm_70 ones).
 template <bool Q>
 static void hc_post_norm_dispatch(const legion_hc_post_norm * p, cudaStream_t st, int major, int minor) {
@@ -2037,7 +2049,7 @@ int legion_hc_post_norm_launch(const legion_hc_post_norm * p, void * stream) {
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     if (p->xnb != nullptr) {
-        // The BF16 xn (#469): sm_80+, alone. qwen4exp's 4 x 2560 streams take the register
+        // The BF16 xn (#469): sm_80+, alone. 4 x 2560 and 4 x 2048 streams take the register
         // kernel's B16 variant, everything else (and the generic switches) the generic kernel.
         if (major < 8 || p->xq != nullptr || p->xn16 != nullptr) {
             return -1;
@@ -2045,13 +2057,21 @@ int legion_hc_post_norm_launch(const legion_hc_post_norm * p, void * stream) {
         if (p->scale_at != 0) {
             // The scales instead of xn (#836, hc_mix16.cu rebuilds xn): the register kernel at
             // qwen4exp's shape only, the generic switches aside (the generic kernel writes xn).
-            if (p->hc != 4 || p->n_inj != 4 || p->e != 10 * HC_THREADS) {
+            const int ps = hc_reg_ps(p);
+            if (ps == 0) {
                 return -1;
             }
             if (p->no_res != 0) {
                 // Lazy streams (#1183): the new streams not written.
-                hc_post_norm_v70_kernel<4, 4, 10, true, false, true, true, false, true>
-                    <<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+                if (ps == 8) {
+                    hc_post_norm_v70_kernel<4, 4, 8, true, false, true, true, false, true>
+                        <<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+                } else {
+                    hc_post_norm_v70_kernel<4, 4, 10, true, false, true, true, false, true>
+                        <<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+                }
+            } else if (ps == 8) {
+                hc_post_norm_v70_kernel<4, 4, 8, true, false, true, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
             } else {
                 hc_post_norm_v70_kernel<4, 4, 10, true, false, true, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
             }
@@ -2061,8 +2081,11 @@ int legion_hc_post_norm_launch(const legion_hc_post_norm * p, void * stream) {
             return -1;
         }
         const bool all_generic = __atomic_load_n(&g_hc_generic, __ATOMIC_RELAXED) != 0;
-        if (t_hc_generic == 0 && !all_generic && p->hc == 4 && p->n_inj == 4 && p->e == 10 * HC_THREADS) {
+        const int ps = t_hc_generic == 0 && !all_generic ? hc_reg_ps(p) : 0;
+        if (ps == 10) {
             hc_post_norm_v70_kernel<4, 4, 10, true, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+        } else if (ps == 8) {
+            hc_post_norm_v70_kernel<4, 4, 8, true, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
         } else {
             hc_post_norm_kernel<false><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
         }
@@ -2073,11 +2096,15 @@ int legion_hc_post_norm_launch(const legion_hc_post_norm * p, void * stream) {
     }
     if (p->xq == nullptr && p->scale_at != 0) {
         // The scales instead of xn, with xn16 (#774): the V100 kernel at qwen4exp's shape only.
-        if (major != 7 || minor != 0 || p->hc != 4 || p->n_inj != 4 || p->e != 10 * HC_THREADS ||
-            p->xn16 == nullptr) {
+        const int ps = hc_reg_ps(p);
+        if (major != 7 || minor != 0 || ps == 0 || p->xn16 == nullptr) {
             return -1;
         }
-        hc_post_norm_v70_kernel<4, 4, 10, false, false, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+        if (ps == 8) {
+            hc_post_norm_v70_kernel<4, 4, 8, false, false, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+        } else {
+            hc_post_norm_v70_kernel<4, 4, 10, false, false, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+        }
         return (int) cudaGetLastError();
     }
     if (p->xq != nullptr) {
@@ -2101,12 +2128,18 @@ int legion_hc_post_norm_rs_launch(const legion_hc_post_norm * p, void * stream) 
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     // The rebuilt BF16-xn form legion_hc_post_norm_launch takes for xnb with scale_at.
-    if (major < 8 || p->hc != 4 || p->n_inj != 4 || p->e != 10 * HC_THREADS || p->xnb == nullptr ||
+    const int ps = hc_reg_ps(p);
+    if (major < 8 || ps == 0 || p->xnb == nullptr ||
         p->scale_at == 0 || p->xq != nullptr || p->xn16 != nullptr || p->rs == nullptr || p->n_tok < 1) {
         return -1;
     }
-    hc_post_norm_v70_kernel<4, 4, 10, true, false, true, true, true>
-        <<<p->n_tok, HC_THREADS, 0, (cudaStream_t) stream>>>(*p);
+    if (ps == 8) {
+        hc_post_norm_v70_kernel<4, 4, 8, true, false, true, true, true>
+            <<<p->n_tok, HC_THREADS, 0, (cudaStream_t) stream>>>(*p);
+    } else {
+        hc_post_norm_v70_kernel<4, 4, 10, true, false, true, true, true>
+            <<<p->n_tok, HC_THREADS, 0, (cudaStream_t) stream>>>(*p);
+    }
     return (int) cudaGetLastError();
 }
 
@@ -2162,10 +2195,18 @@ int legion_hc_post_norm_moe_launch(const legion_hc_post_norm * p, const legion_m
     return (int) cudaGetLastError();
 }
 
-// hc_post_norm_fold_kernel<FMA, W, X16>, its lazy-streams form for p->pre_out.
+// hc_post_norm_fold_kernel<FMA, W, X16>, its lazy-streams form for p->pre_out, at the streams'
+// width (hc_reg_ps: 10 or 8 values per thread and stream).
 template <bool FMA, bool W, bool X16>
 static void hc_post_norm_fold_go(const legion_hc_post_norm * p, const legion_moe_fold * f, cudaStream_t st) {
-    if (p->pre_out != nullptr) {
+    const bool pre = p->pre_out != nullptr;
+    if (hc_reg_ps(p) == 8) {
+        if (pre) {
+            hc_post_norm_fold_kernel<FMA, W, X16, true, 8><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *f);
+        } else {
+            hc_post_norm_fold_kernel<FMA, W, X16, false, 8><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *f);
+        }
+    } else if (pre) {
         hc_post_norm_fold_kernel<FMA, W, X16, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *f);
     } else {
         hc_post_norm_fold_kernel<FMA, W, X16><<<p->n_tok, HC_THREADS, 0, st>>>(*p, *f);
@@ -2176,7 +2217,7 @@ int legion_hc_post_norm_fold_launch(const legion_hc_post_norm * p, const legion_
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    if (major < 8 || p->hc != 4 || p->n_inj != 4 || p->e != 10 * HC_THREADS || p->xnb == nullptr ||
+    if (major < 8 || hc_reg_ps(p) == 0 || p->xnb == nullptr ||
         p->scale_at == 0 || p->xq != nullptr || p->xn16 != nullptr || p->n_tok < 1 || f->k < 1 ||
         f->sh == nullptr || (f->w == nullptr && f->fma != 0) || (f->x == nullptr) == (f->x16 == nullptr) ||
         (f->x16 != nullptr && f->w == nullptr) || p->no_res != 0 || (p->pre_out == nullptr) != (p->pre_inj == nullptr)) {
