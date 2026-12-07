@@ -360,8 +360,10 @@ fn full_attention(
 /// - `nextn.enorm` / `nextn.hnorm`: `pre_fc_norm_embedding` / `pre_fc_norm_hidden`, `+ 1`;
 /// - `nextn.hc_head_*`: the head's output mixer (`mtp.hyper_connection_mixer`).
 ///
-/// Its routed experts stay as shipped too: block-scaled FP8 ones (`FP8_BLOCK_SCALES`, the
-/// NVFP4 checkpoint's) as I8 E4M3 bytes plus an F32 scale grid ([`crate::model::fp8_block`]).
+/// Its routed experts stay as shipped too: block-scaled FP8 ones (`FP8_BLOCK_SCALES`,
+/// Flash-Next NVFP4's) as I8 E4M3 bytes plus an F32 scale grid ([`crate::model::fp8_block`]),
+/// BF16 ones fused over all experts (Qwen4-35B-A3B NVFP4's) as row ranges of the fused
+/// tensors ([`fused_experts`]).
 /// The head layer's attention is dense (`compress_ratios` 0), as in the released head GGUF.
 pub(super) fn build_mtp(b: &mut Builder, config: &Json) -> Result<(), String> {
     let tc = text_config(config);
@@ -548,8 +550,8 @@ fn stack_fp8_blocks(
     b.add_computed(&out, types::F32, grid, compute)
 }
 
-/// One MoE block: router (F32), routed experts (ModelOpt NVFP4 repacked and stacked, or
-/// stacked as shipped), the gated shared expert.
+/// One MoE block: router (F32), routed experts (per expert: ModelOpt NVFP4 repacked and
+/// stacked, or stacked as shipped; or fused, as shipped), the gated shared expert.
 fn moe(
     b: &mut Builder,
     s: &dyn Fn(&str) -> String,
@@ -564,6 +566,90 @@ fn moe(
         vec![n_embd, n_expert],
         |x| x,
     )?;
+    // The per-expert layout wins when it is there, so a checkpoint that also carries fused
+    // copies loads as it did before; the fused one is used only when it is the only one.
+    if b.has(&s("mlp.experts.gate_up_proj")) && !b.has(&s("mlp.experts.0.gate_proj.weight")) {
+        fused_experts(b, s, d, n_embd, n_expert, ff)?;
+    } else {
+        per_expert(b, s, d, n_embd, n_expert, ff)?;
+    }
+    for (g, h) in [
+        ("ffn_gate_shexp", "gate_proj"),
+        ("ffn_up_shexp", "up_proj"),
+        ("ffn_down_shexp", "down_proj"),
+    ] {
+        b.direct(
+            &d(&format!("{g}.weight")),
+            &s(&format!("mlp.shared_expert.{h}.weight")),
+            None,
+        )?;
+    }
+    b.computed_f32(
+        &d("ffn_gate_inp_shexp.weight"),
+        &s("mlp.shared_expert_gate.weight"),
+        vec![n_embd],
+        |x| x,
+    )
+}
+
+/// Routed experts fused over all experts, as transformers 5 stores them (Qwen4-35B-A3B's MTP
+/// head, BF16): `experts.gate_up_proj` `[n_expert, 2 ff, n_embd]`, each expert's gate rows and
+/// then its up rows, and `experts.down_proj` `[n_expert, n_embd, ff]`. Read as shipped: the
+/// gate and up halves are row ranges of the fused tensor, the down projection is it whole.
+fn fused_experts(
+    b: &mut Builder,
+    s: &dyn Fn(&str) -> String,
+    d: &dyn Fn(&str) -> String,
+    n_embd: u64,
+    n_expert: u64,
+    ff: u64,
+) -> Result<(), String> {
+    let (gu, down) = (s("mlp.experts.gate_up_proj"), s("mlp.experts.down_proj"));
+    let (e, f, n) = (n_expert as usize, ff as usize, n_embd as usize);
+    if e == 0 || f == 0 || n == 0 {
+        return Err(format!(
+            "`{gu}`: fused experts need non-zero dimensions, got {e} experts of {f} x {n}"
+        ));
+    }
+    let f2 = f
+        .checked_mul(2)
+        .ok_or_else(|| format!("`{gu}`: expert size {f} is too large"))?;
+    for (src, want) in [(&gu, [e, f2, n]), (&down, [e, n, f])] {
+        let (_, t) = b.source(src)?;
+        if t.shape != want || !matches!(t.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
+            return Err(format!(
+                "`{src}`: {} {:?}, expected fused BF16/F16/F32 experts {want:?}",
+                t.dtype.name(),
+                t.shape
+            ));
+        }
+    }
+    for (g, half) in [("ffn_gate_exps", 0), ("ffn_up_exps", ff)] {
+        let rows: Vec<(u64, u64)> = (0..n_expert).map(|x| (x * 2 * ff + half, ff)).collect();
+        b.gather_rows(
+            &d(&format!("{g}.weight")),
+            &gu,
+            &rows,
+            vec![n_embd, ff, n_expert],
+        )?;
+    }
+    b.direct(
+        &d("ffn_down_exps.weight"),
+        &down,
+        Some(vec![ff, n_embd, n_expert]),
+    )
+}
+
+/// Routed experts one tensor per expert and projection: ModelOpt NVFP4 repacked and stacked,
+/// block-scaled FP8 or plain ones stacked as shipped.
+fn per_expert(
+    b: &mut Builder,
+    s: &dyn Fn(&str) -> String,
+    d: &dyn Fn(&str) -> String,
+    n_embd: u64,
+    n_expert: u64,
+    ff: u64,
+) -> Result<(), String> {
     for (g, h, shape) in [
         ("ffn_gate_exps", "gate_proj", vec![n_embd, ff, n_expert]),
         ("ffn_up_exps", "up_proj", vec![n_embd, ff, n_expert]),
@@ -583,23 +669,7 @@ fn moe(
             b.stack(&name, &srcs, shape)?;
         }
     }
-    for (g, h) in [
-        ("ffn_gate_shexp", "gate_proj"),
-        ("ffn_up_shexp", "up_proj"),
-        ("ffn_down_shexp", "down_proj"),
-    ] {
-        b.direct(
-            &d(&format!("{g}.weight")),
-            &s(&format!("mlp.shared_expert.{h}.weight")),
-            None,
-        )?;
-    }
-    b.computed_f32(
-        &d("ffn_gate_inp_shexp.weight"),
-        &s("mlp.shared_expert_gate.weight"),
-        vec![n_embd],
-        |x| x,
-    )
+    Ok(())
 }
 
 /// The per-layer n-gram embedding's metadata and table (see the module docs).

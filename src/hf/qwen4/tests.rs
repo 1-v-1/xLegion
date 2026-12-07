@@ -207,3 +207,149 @@ fn ngram_runs_join_back_to_back_shards_of_a_file() {
     let r = |file, offset, len| FileRange { file, offset, len };
     assert_eq!(runs, [r(0, 10, 20), r(1, 100, 20), r(1, 130, 10)]);
 }
+
+const E: usize = 3;
+const FF: usize = 2;
+const N: usize = 4;
+
+/// BF16 bytes of `rows x cols` distinct values, `tag` apart per tensor.
+fn bf16(tag: u16, rows: usize, cols: usize) -> Vec<u8> {
+    (0..rows * cols)
+        .flat_map(|i| (tag * 256 + i as u16).to_le_bytes())
+        .collect()
+}
+
+/// A one-file checkpoint of `tensors` plus the MoE block's router and shared expert, its
+/// block converted alone.
+fn convert_moe(dir: &Path, mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)>) -> GgufFile {
+    let p = "mtp.layers.0.mlp.";
+    for (name, shape, tag) in [
+        ("gate.weight", vec![E, N], 40),
+        ("shared_expert.gate_proj.weight", vec![FF, N], 41),
+        ("shared_expert.up_proj.weight", vec![FF, N], 42),
+        ("shared_expert.down_proj.weight", vec![N, FF], 43),
+        ("shared_expert_gate.weight", vec![1, N], 44),
+    ] {
+        let bytes = bf16(tag, shape[0], shape[1]);
+        tensors.push((format!("{p}{name}"), "BF16", shape, bytes));
+    }
+    let file = "model-00001-of-00001.safetensors";
+    write_file(&dir.join(file), &tensors);
+    let index: serde_json::Map<_, _> = tensors.iter().map(|t| (t.0.clone(), json!(file))).collect();
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({"metadata": {}, "weight_map": index})).unwrap(),
+    )
+    .unwrap();
+    let ckpt = Arc::new(Checkpoint::open(dir).unwrap());
+    let mut b = Builder::new(ckpt.clone());
+    let s = |t: &str| format!("mtp.layers.0.{t}");
+    let d = |t: &str| format!("blk.9.{t}");
+    moe(&mut b, &s, &d, N as u64, E as u64, FF as u64).unwrap();
+    let files = ckpt
+        .shards()
+        .iter()
+        .map(|s| s.path().to_path_buf())
+        .collect();
+    GgufFile::synthetic(b.meta, dir.to_path_buf(), files, b.tensors, b.recipes).unwrap()
+}
+
+/// `name`'s type, shape and bytes as `g` describes them (one range or a gather).
+fn described(g: &GgufFile, name: &str) -> (crate::ggml::ffi::ggml_type, Vec<u64>, Vec<u8>) {
+    let t = g.tensor(name).unwrap();
+    let files: Vec<_> = g.shard_paths().map(|p| p.to_path_buf()).collect();
+    let read = |file: usize, offset: u64, len: u64| {
+        std::fs::read(&files[file]).unwrap()[offset as usize..][..len as usize].to_vec()
+    };
+    let bytes = match g.recipe(name) {
+        None => read(t.file_index, t.offset, t.size),
+        Some(Recipe::Gather(ranges)) => ranges
+            .iter()
+            .flat_map(|r| read(r.file, r.offset, r.len))
+            .collect(),
+        Some(r) => panic!("{r:?}"),
+    };
+    (t.ggml_type, t.shape.clone(), bytes)
+}
+
+/// Qwen4-35B-A3B's MTP head: routed experts fused (`experts.gate_up_proj`, each expert's gate
+/// rows then its up rows, and `experts.down_proj`) load as the same stacked tensors, byte for
+/// byte, as the per-expert layout Flash-Next ships, with no copy of the weights.
+#[test]
+fn fused_head_experts_load_as_the_per_expert_layout() {
+    let p = "mtp.layers.0.mlp.experts.";
+    let (gate, up, down) = (
+        |e: usize| bf16(e as u16, FF, N),
+        |e: usize| bf16(10 + e as u16, FF, N),
+        |e: usize| bf16(20 + e as u16, N, FF),
+    );
+    let mut split = Vec::new();
+    for e in 0..E {
+        for (h, shape, bytes) in [
+            ("gate_proj", vec![FF, N], gate(e)),
+            ("up_proj", vec![FF, N], up(e)),
+            ("down_proj", vec![N, FF], down(e)),
+        ] {
+            split.push((format!("{p}{e}.{h}.weight"), "BF16", shape, bytes));
+        }
+    }
+    let gate_up: Vec<u8> = (0..E).flat_map(|e| [gate(e), up(e)].concat()).collect();
+    let downs: Vec<u8> = (0..E).flat_map(down).collect();
+    let fused = vec![
+        (
+            format!("{p}gate_up_proj"),
+            "BF16",
+            vec![E, 2 * FF, N],
+            gate_up,
+        ),
+        (format!("{p}down_proj"), "BF16", vec![E, N, FF], downs),
+    ];
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (convert_moe(d1.path(), split), convert_moe(d2.path(), fused));
+    for g in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+        let name = format!("blk.9.{g}.weight");
+        let (want, got) = (described(&a, &name), described(&b, &name));
+        assert_eq!(want.0, types::BF16, "{name}");
+        assert_eq!(want, got, "{name}");
+    }
+    assert_eq!(
+        described(&b, "blk.9.ffn_gate_exps.weight").1,
+        [N as u64, FF as u64, E as u64]
+    );
+    // The down projection is the fused tensor itself, a direct range.
+    assert!(b.recipe("blk.9.ffn_down_exps.weight").is_none());
+}
+
+/// A fused tensor of the wrong shape is refused with its name.
+#[test]
+fn fused_head_experts_of_the_wrong_shape_are_refused() {
+    let p = "mtp.layers.0.mlp.experts.";
+    let dir = tempfile::tempdir().unwrap();
+    let file = "model-00001-of-00001.safetensors";
+    let tensors = vec![
+        (
+            format!("{p}gate_up_proj"),
+            "BF16",
+            vec![E, FF, N],
+            bf16(1, E * FF, N),
+        ),
+        (
+            format!("{p}down_proj"),
+            "BF16",
+            vec![E, N, FF],
+            bf16(2, E * N, FF),
+        ),
+    ];
+    write_file(&dir.path().join(file), &tensors);
+    let index: serde_json::Map<_, _> = tensors.iter().map(|t| (t.0.clone(), json!(file))).collect();
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({"metadata": {}, "weight_map": index})).unwrap(),
+    )
+    .unwrap();
+    let mut b = Builder::new(Arc::new(Checkpoint::open(dir.path()).unwrap()));
+    let s = |t: &str| format!("mtp.layers.0.{t}");
+    let d = |t: &str| format!("blk.9.{t}");
+    let err = fused_experts(&mut b, &s, &d, N as u64, E as u64, FF as u64).unwrap_err();
+    assert!(err.contains("gate_up_proj"), "{err}");
+}
