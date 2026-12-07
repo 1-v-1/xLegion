@@ -17,7 +17,7 @@ is no other choice (ggml provides the quantized kernels underneath).
 - **Models.** First-class: [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (Qwen4 architecture),
   [GLM5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) and [DeepSeek4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
   Also supported: [Gemma 4](https://huggingface.co/google/gemma-4-31B-it), [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) and smaller
-  MoEs such as [Nemotron3.5-30B-A3B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16),
+  MoEs such as [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Qwen4 architecture), [Nemotron3.5-30B-A3B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16),
   [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) and [Gemma4-26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B-it).
 - **Hardware.** Built for unified memory: very good support for the IBM AC922 (V100
   over NVLink 2.0 + ATS) and the DGX Spark (GB10). Gaming PCs with one RTX card too: a MoE
@@ -212,6 +212,22 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 
 ### Qwen4-35B-A3B
 
+#### DGX Spark
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | none ²³ | 37-38 | 112.5 | 263.8 | 4,288 | 4,422 | 3,994 |
+| vLLM 0.35.0rc1 ²⁴ | NVFP4 | none | 40-41 | 120.3 | 283.1 | 4,606 | 4,859 | 5,324 |
+| Legion | NVFP4 | MTP ²⁵ | **55-63** | — | — | — | — | — |
+| vLLM 0.35.0rc1 ²⁴ | NVFP4 | MTP n=2 | 54-66 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 |
+
+Long context on the same DGX Spark, one request each, no drafting ²⁶:
+
+| Engine | Weights | Decode at 128K | 262K | 524K | 1M | Prefill 128K | 262K | 524K | 1M |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| Legion | NVFP4 | 34.5 | 33.2 | 31.1 | 28.0 | 3,997 | 3,653 | 2,913 | 2,123 |
+| vLLM 0.35.0rc1 ²⁴ | NVFP4 | 39.3 | 38.5 | 37.4 | 35.4 | 5,527 | 5,178 | 4,435 | 3,020 |
+
 #### RTX 4090 gaming PC
 
 | RAM | Engine | Weights | Drafting | Decode, 1 user | Prefill 8K | 32K |
@@ -281,7 +297,28 @@ without drafting at near ties (the verify steps run the batched matmuls). 16 use
 
 ²² One RTX 4090 (24 GB, desktop session on it) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~7,800 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table read from the SSD (all automatic). The file's own MTP layer (`--spec mtp`), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-06); prefill one request each, tok/s to the first token. No other engine measured yet.
 
-Measured 2026-10-20 to 2026-11-28. Each new speed record is added here.
+²³ This section's client, the same for both engines (16 sequences, prefix caching off, thinking off): 1 user is three
+greedy chats of 384 tokens, 4 and 16 users the total over two rounds of 256-token essays, prefill one request each of
+8,253, 32,730 and 122,217 tokens, tok/s to the first token. Legion measured 2026-12-06 with the prompt-step fix for this
+model's 2048-wide streams; the later long-context changes give the same output and were within noise at 8K (1 user 36.5
+against 35.8 tok/s), but 4 and 16 users were not rerun with them.
+
+²⁴ vLLM nightly 0.35.0rc1.dev329+gca91696c6: 0.34.0 does not have this checkpoint's architecture. MTP with 2 draft
+tokens (mean accepted length about 2.0).
+
+²⁵ The checkpoint's own MTP head with `--spec-k 3` and `--deterministic` (see the run command): 76-81% of the drafts
+accepted, mean accepted length 2.2-2.5, the same up to 32K-token prompts. Greedy text differs from the row without
+drafting after a few hundred characters (the verify steps round differently). Only 1 user was measured with drafting
+(2026-12-06, the build before the prompt-step fix, which does not change decode); 4 and 16 users and prefill with the
+head loaded were not measured on these prompts (that build prefilled a 32,027-token prompt at 3,758 tok/s).
+
+²⁶ 2026-12-07, `--ctx-size 1048576` (vLLM `--max-model-len 1048576`), one request at a time. The prompt is text from four
+public-domain novels with a passphrase inserted at 40-60% depth and a question about it at the end; 256 tokens out.
+Decode is the 255 tokens after the first, at that depth; prefill is the prompt tokens over the time to the first token.
+Prompts of 130,984, 261,985, 524,003 and about 1,039,500 tokens (vLLM's run: 130,983 to 1,039,982, a slightly different
+copy of the text). Both engines answered with the passphrase at every length.
+
+Measured 2026-10-20 to 2026-12-07. Each new speed record is added here.
 
 ## Roadmap
 
@@ -322,6 +359,7 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [Gemma 4 31B NVFP4 (RedHatAI), 2x Spark (tensor parallel)](docs/run/spark/gemma-4-31b-nvfp4-2x-tp.md)
 - [Inkling-2-Mini UD-Q4_K_XL and NVFP4, 1x Spark](docs/run/spark/inkling-2-mini-1x.md)
 - [Muse Glimmer 30B UD-Q4_K_XL, 1x Spark](docs/run/spark/muse-glimmer-1x.md)
+- [Qwen4-35B-A3B NVFP4 (RadixArk), 1x Spark](docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md)
 
 **IBM AC922**
 

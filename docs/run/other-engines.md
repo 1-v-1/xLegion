@@ -320,3 +320,9 @@ so the README has no llama.cpp row for Inkling-2-Mini.
 llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf --port 8090 --jinja \
   -ngl 99 -fa on -np 16 -kvu --no-cache-prompt -c 65536
 ```
+
+## Qwen4-35B-A3B
+
+Legion and vLLM, NVFP4 (RadixArk), 1x DGX Spark: [qwen4-35b-a3b-nvfp4-1x.md](spark/qwen4-35b-a3b-nvfp4-1x.md), both
+commands on one page. vLLM 0.34.0 does not have this checkpoint's architecture, so its rows use the nightly
+0.35.0rc1.dev329+gca91696c6, measured by a smaller client than the other models' rows (described on that page).
