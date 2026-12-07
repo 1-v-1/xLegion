@@ -6,7 +6,7 @@ use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
 use crate::model::core::{KvPool, KvType, KvTypes, cols};
 
-pub(super) use super::bench::{f16_bytes, hparams, noise};
+pub(super) use super::bench::{f16_bytes, hparams, noise, topk_scores};
 
 fn bytes(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_ne_bytes()).collect()
@@ -860,27 +860,6 @@ fn top_k_row_takes_the_threshold_rule() {
     assert_eq!(out, [2, 0]);
 }
 
-/// Score rows as the indexer makes them: -inf outside each row's visible range, ties when
-/// `levels` > 0 (values rounded to that many steps), and zeros.
-fn topk_scores(n: usize, rows: usize, levels: u32, seed: u64) -> Vec<f32> {
-    let mut v = noise(n * rows, seed);
-    for (r, row) in v.chunks_mut(n).enumerate() {
-        let (first, end) = (r % 13, n - (3 * r) % (n / 2));
-        for (j, x) in row.iter_mut().enumerate() {
-            *x = if j < first || j >= end {
-                f32::NEG_INFINITY
-            } else if levels > 0 {
-                (x.abs() * levels as f32).floor()
-            } else if j % 17 == 0 {
-                0.0
-            } else {
-                x.abs()
-            };
-        }
-    }
-    v
-}
-
 /// [`top_k`] (and ggml's `top_k`) of `scores` (`[n, rows]`) on `backend`, with the time of each
 /// over `reps` runs.
 fn topk_case(
@@ -942,7 +921,7 @@ fn cpu_top_k_keeps_ggmls_pools() {
     );
 }
 
-/// On CUDA: the kernel equals the CPU rule exactly (registers and the re-reading path, with
+/// On CUDA: the kernel equals the CPU rule exactly (registers and the wide-row path, with
 /// ties), keeps ggml's finite picks where nothing ties at the threshold, and its time against
 /// ggml's at a 4K chunk of a 123K context (about 31K pools, 512 picks).
 #[cfg(feature = "cuda")]
@@ -964,6 +943,12 @@ fn cuda_top_k_matches_cpu_and_ggml() {
         (31000, 64, 512, 1000),
         (70000, 48, 512, 0),
         (70000, 48, 512, 300),
+        // topk_wide_kernel (#1240): unaligned rows (scalar loads, a ragged last tile), and a
+        // 1M context's 262K pools.
+        (70001, 48, 512, 0),
+        (70001, 48, 512, 300),
+        (262144, 32, 512, 0),
+        (262144, 32, 512, 300),
     ];
     for (i, &(n, rows, k, levels)) in cases.iter().enumerate() {
         let scores = topk_scores(n, rows, levels, 11 + i as u64);

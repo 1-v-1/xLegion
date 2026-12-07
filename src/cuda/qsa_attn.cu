@@ -1595,7 +1595,8 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
 }
 
 // ---- qsa_topk: one CTA of TK_T threads per row. Thread t owns the row's entries
-// [t * per, (t + 1) * per), in registers (PER >= per) or read again on every pass (PER == 0).
+// [t * per, (t + 1) * per), in registers (PER >= per) or read again on every pass (PER == 0;
+// the launcher takes topk_wide_kernel, below, for rows of more than 64 entries a thread).
 // Three radix passes (11, 11 and 10 bits) find the k-th largest key with warp-aggregated
 // shared-memory histograms; one block scan then places each thread's entries above the
 // threshold and its tied ones (the lowest indexes first) in index order.
@@ -1783,6 +1784,147 @@ __global__ void __launch_bounds__(TK_T) topk_kernel(legion_qsa_topk p) {
         for (int j = i0; j < i1; j++) {
             emit(j - i0);
         }
+    }
+}
+
+// ---- qsa_topk for wide rows (#1240): more than 64 entries a thread (over 32K pools, prompt
+// steps past 128K of context). topk_kernel<0> read each thread's own contiguous range from
+// global memory on all five sweeps (32 lines per warp access, and the rows of a 4K step are
+// gigabytes: 1 s a 4K step at 512K of context). Here every sweep goes over the row in tiles of
+// TK_T * TW_V entries, thread t taking entries t * TW_V .. t * TW_V + TW_V - 1 of each (a warp
+// reads 1 KB in a row). The radix passes count the same entries (a histogram does not depend on
+// the order), so the threshold and `need` are topk_kernel's; the entries above it are then
+// k - need, so there is no tally sweep; the emit takes the tiles in order with one block scan
+// each and stops once every pick is placed. The output is topk_kernel's to the bit: the entries
+// above the threshold in index order, then the first `need` at it.
+
+constexpr int TW_V = 8;
+constexpr int TW_TILE = TK_T * TW_V;
+
+// Keys of entries i .. i + TW_V - 1 of a row of n (0 past the end).
+__device__ __forceinline__ void tw_load(const float * src, int n, int i, bool vec, uint32_t * k) {
+    if (vec && i + TW_V <= n) {
+        const float4 a = *reinterpret_cast<const float4 *>(src + i);
+        const float4 b = *reinterpret_cast<const float4 *>(src + i + 4);
+        k[0] = topk_key(a.x);
+        k[1] = topk_key(a.y);
+        k[2] = topk_key(a.z);
+        k[3] = topk_key(a.w);
+        k[4] = topk_key(b.x);
+        k[5] = topk_key(b.y);
+        k[6] = topk_key(b.z);
+        k[7] = topk_key(b.w);
+    } else {
+#pragma unroll
+        for (int j = 0; j < TW_V; j++) {
+            k[j] = i + j < n ? topk_key(src[i + j]) : 0;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(TK_T) topk_wide_kernel(legion_qsa_topk p) {
+    __shared__ int hist[TK_BINS];
+    __shared__ int sw[TK_T / 32];
+    __shared__ uint32_t s_digit;
+    __shared__ int s_need;
+
+    const int row = blockIdx.x, t = threadIdx.x, lane = t % 32;
+    const float * src = (const float *) ((const char *) p.score + row * p.score_nb1);
+    const bool vec = ((uintptr_t) src & 15) == 0;
+
+    uint32_t prefix = 0, pmask = 0;
+    int need = p.k;
+    const int shifts[3] = {21, 10, 0};
+    const int widths[3] = {11, 11, 10};
+    for (int pass = 0; pass < 3; pass++) {
+        const int shift = shifts[pass];
+        const uint32_t nb = 1u << widths[pass];
+        for (int i = t; i < TK_BINS; i += TK_T) {
+            hist[i] = 0;
+        }
+        __syncthreads();
+        // The same trip count on every thread, so the warp intrinsics see every lane.
+        for (int base = 0; base < p.n; base += TW_TILE) {
+            const int i = base + t * TW_V;
+            uint32_t k[TW_V];
+            tw_load(src, p.n, i, vec, k);
+#pragma unroll
+            for (int j = 0; j < TW_V; j++) {
+                const bool in = i + j < p.n && (k[j] & pmask) == prefix;
+                const unsigned act = __ballot_sync(0xffffffff, in);
+                if (in) {
+                    const int bin = (int) ((k[j] >> shift) & (nb - 1));
+                    const unsigned peers = __match_any_sync(act, bin);
+                    if (lane == __ffs(peers) - 1) {
+                        atomicAdd(&hist[bin], __popc(peers));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        // As topk_kernel: the largest digit whose bins and those above hold `need` entries.
+        constexpr int BPT = TK_BINS / TK_T;
+        const int b_hi = (int) nb - 1 - t * BPT;
+        int mine = 0;
+#pragma unroll
+        for (int b = 0; b < BPT; b++) {
+            mine += b_hi - b >= 0 ? hist[b_hi - b] : 0;
+        }
+        int total;
+        const int before = topk_scan(mine, sw, &total);
+        if (before < need && before + mine >= need) {
+            int acc = before;
+            for (int b = 0; b < BPT; b++) {
+                const int c = hist[b_hi - b];
+                if (acc + c >= need) {
+                    s_digit = (uint32_t) (b_hi - b);
+                    s_need = need - acc;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        __syncthreads();
+        prefix |= s_digit << shift;
+        pmask |= (nb - 1) << shift;
+        need = s_need;
+        __syncthreads();
+    }
+    // prefix is the k-th largest key: the k - need entries above it, then the first `need` at it.
+    const int n_above = p.k - need;
+    int32_t * dst = (int32_t *) ((char *) p.dst + row * p.dst_nb1);
+    int a_base = 0, e_base = 0;
+    for (int base = 0; base < p.n && (a_base < n_above || e_base < need); base += TW_TILE) {
+        const int i = base + t * TW_V;
+        uint32_t k[TW_V];
+        tw_load(src, p.n, i, vec, k);
+        int above = 0, eq = 0;
+#pragma unroll
+        for (int j = 0; j < TW_V; j++) {
+            above += i + j < p.n && k[j] > prefix;
+            eq += i + j < p.n && k[j] == prefix;
+        }
+        if (__syncthreads_or(above + eq) == 0) {
+            continue;
+        }
+        int tile_a, tile_e;
+        int a = a_base + topk_scan(above, sw, &tile_a);
+        int e = e_base + topk_scan(eq, sw, &tile_e);
+#pragma unroll
+        for (int j = 0; j < TW_V; j++) {
+            if (i + j < p.n) {
+                if (k[j] > prefix) {
+                    dst[a++] = i + j;
+                } else if (k[j] == prefix) {
+                    if (e < need) {
+                        dst[n_above + e] = i + j;
+                    }
+                    e++;
+                }
+            }
+        }
+        a_base += tile_a;
+        e_base += tile_e;
     }
 }
 
@@ -1983,7 +2125,7 @@ int legion_qsa_topk_launch(const legion_qsa_topk * p, void * stream) {
     } else if (per <= 64) {
         topk_kernel<64><<<p->rows, TK_T, 0, st>>>(*p);
     } else {
-        topk_kernel<0><<<p->rows, TK_T, 0, st>>>(*p);
+        topk_wide_kernel<<<p->rows, TK_T, 0, st>>>(*p);
     }
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }

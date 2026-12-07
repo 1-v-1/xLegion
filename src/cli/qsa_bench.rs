@@ -45,6 +45,11 @@ pub struct QsaBenchArgs {
     /// GB10 issues about 71.
     #[arg(long, default_value_t = 71.0)]
     peak_tflops: f64,
+    /// Instead of the attention kernels: the indexer's top-k over score rows of these many pools
+    /// (comma separated; a pool is 4 positions, so 262144 is a 1M context), --tokens rows and
+    /// 512 picks, timed and checked against the CPU rule, without and with ties.
+    #[arg(long, value_delimiter = ',')]
+    topk: Vec<usize>,
 }
 
 #[cfg(feature = "cuda")]
@@ -52,6 +57,26 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
     use legion::model::core::KvTypes;
     use legion::model::qwen4::{PromptKernel, qsa_bench};
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
+    if !args.topk.is_empty() {
+        let mut differ = 0;
+        for &n in &args.topk {
+            anyhow::ensure!(n >= 1024, "--topk {n}: at least 1024 pools");
+            for levels in [0, 300] {
+                let (ms, bad) =
+                    qsa_bench::topk_ms(&mut gpu, n, args.tokens, 512, levels, args.reps);
+                println!(
+                    "top-k: {n} pools x {} rows, 512 picks, ties {}: {ms:.3} ms/call, {:.0} GB/s of \
+                     scores, {bad} rows differ from the CPU rule",
+                    args.tokens,
+                    if levels > 0 { "yes" } else { "no" },
+                    (n * args.tokens * 4) as f64 / ms * 1e-6
+                );
+                differ += bad;
+            }
+        }
+        anyhow::ensure!(differ == 0, "{differ} top-k rows differ from the CPU rule");
+        return Ok(());
+    }
     let kernels = args
         .kernels
         .iter()

@@ -49,6 +49,83 @@ pub(crate) fn noise(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// Score rows as the indexer makes them: -inf outside each row's visible range, ties when
+/// `levels` > 0 (values rounded to that many steps), and zeros.
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn topk_scores(n: usize, rows: usize, levels: u32, seed: u64) -> Vec<f32> {
+    let mut v = noise(n * rows, seed);
+    for (r, row) in v.chunks_mut(n).enumerate() {
+        let (first, end) = (r % 13, n - (3 * r) % (n / 2));
+        for (j, x) in row.iter_mut().enumerate() {
+            *x = if j < first || j >= end {
+                f32::NEG_INFINITY
+            } else if levels > 0 {
+                (x.abs() * levels as f32).floor()
+            } else if j % 17 == 0 {
+                0.0
+            } else {
+                x.abs()
+            };
+        }
+    }
+    v
+}
+
+/// [`top_k`] of `k` over `rows` score rows of `n` pools ([`topk_scores`] with `levels`) on
+/// `backend` (`legion qsa-bench --topk`, #1240): the best time of a call over `reps` calls, and
+/// how many rows differ from the CPU rule ([`top_k_row`], the order included).
+#[cfg(feature = "cuda")]
+pub fn topk_ms(
+    backend: &mut Backend,
+    n: usize,
+    rows: usize,
+    k: usize,
+    levels: u32,
+    reps: usize,
+) -> (f64, usize) {
+    use crate::ggml::ComputeAllocator;
+    let scores = topk_scores(n, rows, levels, 11 + n as u64);
+    let ctx = Context::new(8, 8);
+    let s = ctx
+        .new_tensor(types::F32, &[n as i64, rows as i64])
+        .as_input();
+    let top = top_k(&ctx, s, k as i64).as_output();
+    let mut graph = ctx.new_graph(8);
+    graph.expand(top);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    s.set_f32(&scores);
+    backend.compute(&graph).unwrap();
+    let mut ms = f64::INFINITY;
+    for _ in 0..reps.max(1) {
+        let t0 = std::time::Instant::now();
+        backend.compute(&graph).unwrap();
+        ms = ms.min(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    let got = top.to_i32();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let per = rows.div_ceil(threads);
+    let differ = std::thread::scope(|sc| {
+        let jobs: Vec<_> = (0..rows)
+            .step_by(per)
+            .map(|r0| {
+                let (scores, got) = (&scores, &got);
+                sc.spawn(move || {
+                    let mut want = vec![0i32; k];
+                    (r0..(r0 + per).min(rows))
+                        .filter(|&r| {
+                            top_k_row(&scores[r * n..(r + 1) * n], &mut want);
+                            want[..] != got[r * k..(r + 1) * k]
+                        })
+                        .count()
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).sum()
+    });
+    (ms, differ)
+}
+
 pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
     let mut h = vec![0u16; v.len()];
     // SAFETY: equal lengths.
