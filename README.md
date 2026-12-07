@@ -349,6 +349,8 @@ legion completions bash > ~/.local/share/bash-completion/completions/legion
 legion completions fish > ~/.config/fish/completions/legion.fish
 ```
 
+Without `--device`, `legion serve` and `legion run` use CUDA when the binary was built with `--features cuda` and a CUDA GPU is present, else the CPU; the startup log says which one it picked.
+
 **Web UI:** accessible at [http://localhost:8090/](http://localhost:8090/) after `legion serve`.
 Features:
 - conversation sidebar with search, rename and delete (stored in the browser's IndexedDB)

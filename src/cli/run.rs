@@ -49,7 +49,9 @@ pub struct RunArgs {
 }
 
 pub async fn run(args: RunArgs) -> anyhow::Result<()> {
-    let m = args.model;
+    let mut m = args.model;
+    m.resolve_device();
+    m.log_device();
     let residency = m.residency();
     let model_path = m.resolve_model()?;
     anyhow::ensure!(m.ctx_size != Some(0), "--ctx-size must be at least 1");

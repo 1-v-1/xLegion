@@ -449,21 +449,21 @@ fn numa_flag() {
     let argv = ["legion", "serve", "--numa", "eight"];
     assert!(Cli::try_parse_from(argv).is_err());
     // The mock engine and the CPU bind nothing (no GPUs to follow).
-    assert!(bind_numa(&serve_args(&[])).unwrap().is_none());
-    let cpu = serve_args(&["--model", "m.gguf", "--numa", "0"]);
-    assert!(bind_numa(&cpu).unwrap().is_none());
+    assert!(bind_numa(&mut serve_args(&[])).unwrap().is_none());
+    let mut cpu = serve_args(&["--model", "m.gguf", "--device", "cpu", "--numa", "0"]);
+    assert!(bind_numa(&mut cpu).unwrap().is_none());
 }
 
 #[test]
 fn glm_parallel_decode_runs_without_cuda_graphs() {
-    let args = serve_args(&[
+    let mut args = serve_args(&[
         "--model",
         "m.gguf",
         "--device",
         "cpu",
         "--glm-parallel-decode",
     ]);
-    assert!(bind_numa(&args).unwrap().is_none());
+    assert!(bind_numa(&mut args).unwrap().is_none());
     assert!(std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some());
     assert!(std::env::var_os("CUDA_MODULE_LOADING").is_some());
 }
@@ -605,9 +605,9 @@ fn replica_node_needs_one_node() {
 #[test]
 fn pair_tp_flag() {
     assert!(!serve_args(&[]).engine.model.pair_tp, "off by default");
-    let args = serve_args(&["--model", "m.gguf", "--device", "cpu", "--pair-tp"]);
+    let mut args = serve_args(&["--model", "m.gguf", "--device", "cpu", "--pair-tp"]);
     assert!(args.engine.model.pair_tp);
-    assert!(bind_numa(&args).unwrap().is_none());
+    assert!(bind_numa(&mut args).unwrap().is_none());
     assert!(std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some());
 }
 
@@ -815,7 +815,7 @@ fn stage_graphs_flag() {
             .into_iter()
             .chain(flags.iter().copied())
             .collect();
-        let args = serve_args(&argv);
+        let mut args = serve_args(&argv);
         assert!(args.engine.model.stage_graphs(), "{flags:?}");
         assert_eq!(
             args.engine.model.served_switches().stage_graphs,
@@ -823,7 +823,7 @@ fn stage_graphs_flag() {
             "{flags:?}"
         );
         // ggml's own CUDA graphs go off for them.
-        assert!(bind_numa(&args).unwrap().is_none());
+        assert!(bind_numa(&mut args).unwrap().is_none());
         assert!(std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some());
     }
     assert!(serve_args(&[]).engine.model.stage_graphs());

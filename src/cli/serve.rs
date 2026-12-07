@@ -30,6 +30,7 @@ use super::report::{ColorChoice, StartupReport, StatusLineChoice, TermEnv};
 use super::{hfmodel, model_path, statusline, version};
 
 mod adaptive_settings;
+mod device;
 mod draft_settings;
 mod pipe_split;
 mod switches;
@@ -99,8 +100,9 @@ impl SpecArg {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(super) enum DeviceArg {
+    #[default]
     Cpu,
     /// CUDA GPUs (`--gpus`); the weights must fit their memory, the routed experts of a MoE
     /// model aside (`--experts`).
@@ -144,9 +146,16 @@ pub(super) struct ModelArgs {
     /// Text only: do not load the vision tower an HF checkpoint ships.
     #[arg(long)]
     pub no_mmproj: bool,
-    /// Where the model runs.
-    #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
+    /// Where the model runs. Default: `cuda` when this binary was built with CUDA and the
+    /// driver shows a CUDA device, else `cpu`.
+    #[arg(long = "device", value_enum, value_name = "DEVICE")]
+    pub device_flag: Option<DeviceArg>,
+    /// `--device` resolved ([`ModelArgs::resolve_device`]); `cpu` until then.
+    #[arg(skip)]
     pub device: DeviceArg,
+    /// Whether [`ModelArgs::resolve_device`] picked `device` (no `--device` given).
+    #[arg(skip)]
+    pub device_auto: bool,
     /// Max tokens per sequence (prompt + output). Default: the model's native context, in
     /// full: an error if the KV cache cannot hold it (the message lists what fits).
     #[arg(long)]
@@ -2066,8 +2075,9 @@ impl ServerArgs {
 
 /// Applies `--numa` for a model on CUDA GPUs (#422); `None` for the mock engine and the CPU.
 /// Runs before the async runtime starts, so its threads inherit the binding.
-pub fn bind_numa(args: &ServeArgs) -> anyhow::Result<Option<Placement>> {
-    let e = &args.engine;
+/// Resolves `--device` for the model engine first ([`ModelArgs::resolve_device`]).
+pub fn bind_numa(args: &mut ServeArgs) -> anyhow::Result<Option<Placement>> {
+    let e = &mut args.engine;
     // GLM's parallel decode spins in a kernel on each GPU until the others reach the same
     // exchange. With CUDA's lazy module loading, a GPU's host thread loading a kernel on its
     // first launch can wait behind those spinning kernels: every first step of a new size stalled
@@ -2097,7 +2107,12 @@ pub fn bind_numa(args: &ServeArgs) -> anyhow::Result<Option<Placement>> {
     } else {
         EngineKind::Mock
     }) == EngineKind::Model;
-    if !model || !matches!(e.model.device, DeviceArg::Cuda) {
+    if !model {
+        return Ok(None);
+    }
+    // After the environment above: the probe initializes the driver.
+    e.model.resolve_device();
+    if !matches!(e.model.device, DeviceArg::Cuda) {
         return Ok(None);
     }
     // `off` does not even ask the driver.
@@ -2118,6 +2133,7 @@ pub async fn run(
     color_choice: ColorChoice,
 ) -> anyhow::Result<()> {
     tracing::info!(version = version::full(), "legion starting");
+    args.engine.model.log_device();
     if let Some(numa) = &numa {
         match numa.plan {
             legion::hw::numa_bind::Plan::Skip(_) => tracing::debug!("{}", numa.summary()),
