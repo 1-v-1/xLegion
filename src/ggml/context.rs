@@ -395,7 +395,10 @@ impl Context {
         placements: &[(&str, u64)],
     ) -> Result<Vec<usize>, GgmlError> {
         // SAFETY: see above; the file is only read through the mapping.
-        let map = unsafe { memmap2::MmapOptions::new().map_copy(file) }
+        // No swap reserved: only the few padding bytes written below ever get private copies,
+        // and with the reservation the kernel's default overcommit check refuses a file bigger
+        // than RAM + swap (a 38.6 GB model on a 16 GB box streaming its experts from the SSD).
+        let map = unsafe { memmap2::MmapOptions::new().no_reserve_swap().map_copy(file) }
             .map_err(|e| GgmlError::Map(e.to_string()))?;
         let mut map = map;
         // Ask for readahead of the whole mapping; best effort.

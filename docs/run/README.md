@@ -52,3 +52,4 @@ on current kernels), the recommended setup; see [ac922.md](../ac922.md) for the 
 ## Gaming PCs
 
 - [Qwen3.8-Flash-Next UD-Q4_K_XL, one RTX 4090 with 128 / 64 / 32 GB of RAM](gaming-pc/qwen38-flash-next-ud-q4-k-xl-rtx4090.md)
+- [Qwen4-35B-A3B Q5_K_M, one RTX 4090, experts streamed from RAM](gaming-pc/qwen4-35b-a3b-q5-k-m-rtx4090.md)

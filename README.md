@@ -210,6 +210,14 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 | Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF) | MTP k=2 ¹³ | **39-44** | **42.7** | 55.4 | **1,198** | **1,171** | 1,120 |
 | llama.cpp b12062 | UD-Q4_K_XL GGUF | MTP n=2 ¹⁵ | 3-4 | 3.4 | — | 25 | — | — |
 
+### Qwen4-35B-A3B
+
+#### RTX 4090 gaming PC
+
+| RAM | Engine | Weights | Drafting | Decode, 1 user | Prefill 8K | 32K |
+|---|---|---|---|--:|--:|--:|
+| ~120 GB DDR5-4800 | Legion | Q5_K_M GGUF | MTP ²² | 144-152 | 5,803 | 6,591 |
+
 ### Muse Glimmer 30B
 
 #### DGX Spark
@@ -271,6 +279,8 @@ llama.cpp row yet.
 ²¹ The repo's own DFlash drafter, `dflash-kquant.gguf` (see the run command). Greedy text can differ from the row
 without drafting at near ties (the verify steps run the batched matmuls). 16 users are faster without it.
 
+²² One RTX 4090 (24 GB, desktop session on it) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~7,800 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table read from the SSD (all automatic). The file's own MTP layer (`--spec mtp`), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-06); prefill one request each, tok/s to the first token. No other engine measured yet.
+
 Measured 2026-10-20 to 2026-11-28. Each new speed record is added here.
 
 ## Roadmap
@@ -325,6 +335,7 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 **Gaming PCs**
 
 - [Qwen3.8-Flash-Next UD-Q4_K_XL, RTX 4090 + Ryzen 9 7950X3D, 128 / 64 / 32 GB DDR5-4800](docs/run/gaming-pc/qwen38-flash-next-ud-q4-k-xl-rtx4090.md)
+- [Qwen4-35B-A3B Q5_K_M, RTX 4090 + Ryzen 9 7950X3D](docs/run/gaming-pc/qwen4-35b-a3b-q5-k-m-rtx4090.md)
 
 ## Build
 
