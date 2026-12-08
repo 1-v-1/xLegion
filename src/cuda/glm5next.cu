@@ -4241,7 +4241,8 @@ __global__ void router_w_kernel(const A a) {
     for (int64_t j = 0; j < k; j++) {
         sum += sigm(lg[ids[j]]);
     }
-    sum = a.params[0] ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
+    // RouterNorm (glm5next/ops.rs): 0 off, 1 clamped at 2^-14, 2 plus 1e-20 (Kimi).
+    sum = a.params[0] == 0 ? 1.0f : a.params[0] == 2 ? sum + 1e-20f : fmaxf(sum, 6.103515625e-5f);
     const float scale = pf(a, 1);
     float * out = (float *) a.dst + t * k;
     for (int64_t j = 0; j < k; j++) {

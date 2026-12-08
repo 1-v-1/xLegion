@@ -1491,6 +1491,34 @@ pub fn router_w<'a>(
     norm: bool,
     scale: f32,
 ) -> Tensor<'a> {
+    let norm = if norm {
+        RouterNorm::Clamped
+    } else {
+        RouterNorm::Off
+    };
+    router_w_norm(ctx, logits, ids, norm, scale)
+}
+
+/// How [`router_w_norm`] divides the picked weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum RouterNorm {
+    /// Not at all.
+    Off = 0,
+    /// By their sum, at least 2^-14 (GLM's, [`router_w`]).
+    Clamped = 1,
+    /// By their sum plus 1e-20 (Kimi-Linear's `moe_renormalize`).
+    SumPlusTiny = 2,
+}
+
+/// [`router_w`] with the normalization `norm`.
+pub fn router_w_norm<'a>(
+    ctx: &'a Context,
+    logits: Tensor<'a>,
+    ids: Tensor<'a>,
+    norm: RouterNorm,
+    scale: f32,
+) -> Tensor<'a> {
     ctx.external_with(
         &ROUTER_W,
         types::F32,
@@ -2553,7 +2581,7 @@ unsafe fn cpu_router_w(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let (l, ids) = (all_f32(&*dst.src[0]), &*dst.src[1]);
         let p = external_params(dst);
-        let (norm, scale) = (p[0] != 0, f32_param(p[1]));
+        let (norm, scale) = (p[0], f32_param(p[1]));
         let (k, n) = (dst.ne[0] as usize, dst.ne[1] as usize);
         let e = l.len() / n;
         let out = out_f32(dst, k * n);
@@ -2561,10 +2589,11 @@ unsafe fn cpu_router_w(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let w: Vec<f32> = (0..k)
                 .map(|j| sigm(l[t * e + at::<i32>(ids, t * k + j) as usize]))
                 .collect();
-            let sum = if norm {
-                w.iter().sum::<f32>().max(6.103_515_6e-5)
-            } else {
-                1.0
+            // RouterNorm: 0 off, 1 clamped at 2^-14, 2 plus 1e-20.
+            let sum = match norm {
+                0 => 1.0,
+                2 => w.iter().sum::<f32>() + 1e-20,
+                _ => w.iter().sum::<f32>().max(6.103_515_6e-5),
             };
             for j in 0..k {
                 out[t * k + j] = w[j] / sum * scale;

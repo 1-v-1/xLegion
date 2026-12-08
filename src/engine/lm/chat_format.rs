@@ -5,7 +5,8 @@ use super::think_budget::Marks;
 use crate::engine::Tool;
 use crate::engine::reasoning::ReasoningParser;
 use crate::engine::tool_parser::{
-    Gemma4Parser, GlmParser, InklingParser, MuseParser, Qwen3CoderParser, ToolParser, inkling, muse,
+    Gemma4Parser, GlmParser, InklingParser, KimiParser, MuseParser, Qwen3CoderParser, ToolParser,
+    inkling, kimi, muse,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -109,6 +110,30 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
+            };
+        }
+        // Kimi-K3: XTML, `<|open|>think<|sep|>...<|close|>think<|sep|>` then
+        // `<|open|>response<|sep|>...` and the calls, each message closed by
+        // `<|close|>message<|sep|>` and ended by `<|end_of_msg|>`. The reasoning markers are
+        // several tokens each, so a thinking budget has no tokens to follow.
+        let markup: Option<Vec<u32>> = kimi::MARKUP.iter().map(|t| tok.token_id(t)).collect();
+        if let (Some(shown), Some(end)) = (markup, tok.token_id(kimi::END_OF_MSG)) {
+            return Self {
+                reasoning: (kimi::THINK_OPEN, kimi::THINK_CLOSE),
+                prompt_reasoning: PromptReasoning::OpenAtEnd,
+                tools: |tools, call_undeclared| Box::new(KimiParser::new(tools, call_undeclared)),
+                extra_stop_tokens: vec![end],
+                not_stop: Vec::new(),
+                strict_tools: None,
+                shown,
+                think_tags: None,
+                tool_tags: Vec::new(),
+                show_tags: false,
+                framed: true,
+                qwen_think: false,
+                think: None,
+                stray_close: None,
+                stop_on_close: false,
             };
         }
         // Muse Glimmer: messages `<|start|>assistant to=RECIPIENT<|message|>...` ending in

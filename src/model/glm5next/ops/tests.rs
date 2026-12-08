@@ -185,6 +185,33 @@ fn router_picks_biased_top_k_and_weighs_unbiased() {
     );
 }
 
+/// Two picked logits near -16: GLM's clamp at 2^-14 leaves the weights far below 1, Kimi's
+/// sum plus 1e-20 normalizes them.
+#[test]
+fn router_w_norm_modes_on_tiny_weights() {
+    let logits = vec![-16.0f32, -16.5, 3.0];
+    let ids = vec![0i32, 1];
+    let w = |norm| {
+        run(
+            &[
+                (&[3, 1], Data::F32(logits.clone())),
+                (&[2, 1], Data::I32(ids.clone())),
+            ],
+            move |ctx, t| router_w_norm(ctx, t[0], t[1], norm, 1.0),
+        )
+    };
+    let (a, b) = (sigm(-16.0), sigm(-16.5));
+    close(
+        &w(RouterNorm::SumPlusTiny),
+        &[a / (a + b), b / (a + b)],
+        1e-6,
+    );
+    let floor = 6.103_515_6e-5f32;
+    close(&w(RouterNorm::Clamped), &[a / floor, b / floor], 1e-6);
+    // The weights are ~1e-7: a tolerance below them, so zeros fail.
+    close(&w(RouterNorm::Off), &[a, b], 1e-9);
+}
+
 #[test]
 fn route_bias_favours_cached_experts_in_selection_only() {
     let (ne, k) = (6usize, 2i64);
