@@ -250,6 +250,17 @@ pub fn set_ggml_paths(scores: bool, topk: bool) {
     TOPK_GGML.store(topk, Relaxed);
 }
 
+/// Tokens a CTA of [`scores_dec`] takes (#1251; 0 lets the launcher pick). The kernel's bits do
+/// not depend on it; `legion qsa-bench --scores-dec` sets it to time the layouts.
+#[cfg(feature = "cuda")]
+static SCORES_DEC_TPC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Sets [`scores_dec`]'s tokens per CTA (0: the launcher picks), for `legion qsa-bench`.
+#[cfg(feature = "cuda")]
+pub(crate) fn set_scores_dec_tpc(tpc: i32) {
+    SCORES_DEC_TPC.store(tpc, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether [`scores_exact`] takes a step's pool scores: the indexer shape its kernel is written
 /// for (4 heads of 128 dims) and a prompt chunk (at least ggml's 8-token tile, below which ggml
 /// takes another kernel with another summation order), unless [`set_ggml_paths`] asked for
@@ -553,6 +564,7 @@ unsafe fn cuda_scores_dec(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             dst_nb1: dst.nb[1] as i64,
             n_pool: dst.ne[0] as i32,
             ng: dst.ne[1] as i32,
+            tpc: SCORES_DEC_TPC.load(std::sync::atomic::Ordering::Relaxed),
         };
         launched(
             "qsa_scores_dec",
@@ -1984,6 +1996,7 @@ mod cuda {
         pub dst_nb1: i64,
         pub n_pool: i32,
         pub ng: i32,
+        pub tpc: i32,
     }
 
     #[repr(C)]

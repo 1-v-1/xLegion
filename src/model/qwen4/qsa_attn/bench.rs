@@ -139,19 +139,34 @@ fn block_mult(blocks: usize) -> usize {
     (7919..).find(|&m| gcd(m, blocks) == 1).unwrap()
 }
 
+/// One layout of [`scores_dec`] in [`scores_dec_ms`]: tokens a CTA takes (0: the launcher's
+/// pick), best ms per call, entries whose bits differ from ggml's chain, from the CPU rule, and
+/// from the one-token-a-CTA layout (#1245's kernel).
+#[cfg(feature = "cuda")]
+pub struct ScoresDecRun {
+    pub tpc: i32,
+    pub ms: f64,
+    pub differ_chain: usize,
+    pub differ_cpu: usize,
+    pub differ_tpc1: usize,
+}
+
 /// [`scores_dec`] against ggml's chain on `backend` for a decode step of `ng` tokens over
-/// `n_pool` listed pools (`legion qsa-bench --scores-dec`, #1245): F16 keys in an indexer-cache
-/// layout (raw and pooled halves, each pool's key in its last member's row, 64-row blocks in a
-/// scrambled order), token `t` seeing all but its last `t * 7` pools. Returns the best ms per
-/// call of the chain and of the op over `reps` calls, the entries where the op's bits differ
-/// from the chain's, and where they differ from the CPU rule ([`score_dec_row`]).
+/// `n_pool` listed pools (`legion qsa-bench --scores-dec`, #1245, #1251): F16 keys in an
+/// indexer-cache layout (raw and pooled halves, each pool's key in its last member's row, 64-row
+/// blocks in a scrambled order), token `t` seeing pools `t * 13 .. n_pool - t * 7` (every token
+/// another range, as an MTP verify step's tokens or a batch's sequences). Each of `tpcs` (tokens
+/// a CTA; the first should be 1) is run over `reps` calls, in rounds that put the chain and each
+/// layout in every position once (round r runs them rotated by r), so clock ramp or heat favours
+/// none; each one's time is its best call. Returns the chain's best ms per call and the op's runs.
 #[cfg(feature = "cuda")]
 pub fn scores_dec_ms(
     backend: &mut Backend,
     n_pool: usize,
     ng: usize,
     reps: usize,
-) -> (f64, f64, usize, usize) {
+    tpcs: &[i32],
+) -> (f64, Vec<ScoresDecRun>) {
     use crate::ggml::ComputeAllocator;
     let (d, nh) = (128usize, 4usize);
     let blocks = (4 * n_pool).div_ceil(64) + 1;
@@ -168,10 +183,15 @@ pub fn scores_dec_ms(
     let q = noise(d * nh * ng, 22);
     let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
     let vis: Vec<i32> = (0..ng)
-        .flat_map(|t| [0, n_pool.saturating_sub(t * 7) as i32])
+        .flat_map(|t| {
+            [
+                (t * 13).min(n_pool) as i32,
+                n_pool.saturating_sub(t * 7) as i32,
+            ]
+        })
         .collect();
     let bias: Vec<f32> = (0..n_pool).map(|j| j as f32 * 1e-30).collect();
-    let run = |backend: &mut Backend, fused: bool| -> (f64, Vec<f32>) {
+    let run = |backend: &mut Backend, fused: bool, reps: usize| -> (f64, Vec<f32>) {
         let ctx = Context::new(16, 16);
         let idx = ctx
             .new_tensor(types::F16, &[2 * d as i64, rows as i64])
@@ -217,21 +237,37 @@ pub fn scores_dec_ms(
         }
         (ms, got)
     };
-    // Two rounds in alternating order (chain, op, op, chain) so neither variant always runs
-    // on the state the other left (clocks, temperature, caches); best of both rounds.
-    let (c1, chain) = run(backend, false);
-    let (o1, op) = run(backend, true);
-    let (o2, _) = run(backend, true);
-    let (c2, _) = run(backend, false);
-    let (chain_ms, op_ms) = (c1.min(c2), o1.min(o2));
-    let differ = chain
-        .iter()
-        .zip(&op)
-        .filter(|(a, b)| a.to_bits() != b.to_bits())
-        .count();
+    // None: ggml's chain; Some(tpc): the op with that layout. The bits compared below are each
+    // one's first output.
+    let ways: Vec<Option<i32>> = std::iter::once(None)
+        .chain(tpcs.iter().map(|&t| Some(t)))
+        .collect();
+    let n = ways.len();
+    let mut best = vec![f64::INFINITY; n];
+    let mut outs: Vec<Option<Vec<f32>>> = vec![None; n];
+    for r in 0..n {
+        for k in 0..n {
+            let v = (r + k) % n;
+            if let Some(tpc) = ways[v] {
+                set_scores_dec_tpc(tpc);
+            }
+            let (ms, got) = run(backend, ways[v].is_some(), reps.max(1).div_ceil(n));
+            set_scores_dec_tpc(0);
+            best[v] = best[v].min(ms);
+            outs[v].get_or_insert(got);
+        }
+    }
+    let mut outs = outs.into_iter().map(Option::unwrap);
+    let (chain_ms, chain) = (best[0], outs.next().unwrap());
+    let differ = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count()
+    };
     // The CPU rule from the same F16 keys.
     let mut keyf = vec![0f32; d];
-    let mut cpu_differ = 0;
+    let mut cpu = vec![0f32; ng * n_pool];
     for t in 0..ng {
         let (first, end) = (vis[2 * t] as usize, vis[2 * t + 1] as usize);
         for j in 0..n_pool {
@@ -251,10 +287,23 @@ pub fn scores_dec_ms(
                 );
                 (s + 0.0) + bias[j]
             };
-            cpu_differ += (want.to_bits() != op[t * n_pool + j].to_bits()) as usize;
+            cpu[t * n_pool + j] = want;
         }
     }
-    (chain_ms, op_ms, differ, cpu_differ)
+    let mut runs = Vec::new();
+    let mut first: Option<Vec<f32>> = None;
+    for ((&tpc, op), &ms) in tpcs.iter().zip(outs).zip(&best[1..]) {
+        let differ_tpc1 = first.as_deref().map_or(0, |f| differ(f, &op));
+        runs.push(ScoresDecRun {
+            tpc,
+            ms,
+            differ_chain: differ(&chain, &op),
+            differ_cpu: differ(&cpu, &op),
+            differ_tpc1,
+        });
+        first.get_or_insert(op);
+    }
+    (chain_ms, runs)
 }
 
 /// [`scores_prompt_ms`]'s result: ms per call of each way to a prompt chunk's indexer scores and

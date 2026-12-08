@@ -241,6 +241,9 @@ struct legion_qsa_scores_dec {
     float * dst;          // [n_pool][ng]: token t at dst + t * dst_nb1 (bytes)
     int64_t dst_nb1;
     int32_t n_pool, ng;
+    // Tokens a CTA takes (#1251; same bits for any): 0 picks (all of them from 4096 pools, one
+    // below, where few CTAs would leave the GPU idle).
+    int32_t tpc;
 };
 
 int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream);
@@ -2434,69 +2437,107 @@ int scores_mma_splits(int dev, int token_tiles, int pool_tiles) {
     return best;
 }
 
-// ---- qsa_scores_dec (see the declaration). A CTA: 8 warps x 8 pools of one token (ggml's
-// vec kernel's 64 keys a block); a lane: dims 4l..4l+3 of each of its warp's keys.
+// ---- qsa_scores_dec (see the declaration). A CTA: 8 warps x 8 pools (ggml's vec kernel's 64
+// keys a block) for tokens t0..t0+tpc-1 of the step (#1251: an MTP verify step's 4-5 tokens read
+// each listed key once, not once per token); a lane: dims 4l..4l+3 of each of its warp's keys.
+// Each token's sums are ggml's, in the same tree: the same bits for any tpc.
 
 constexpr int SD_W = 8, SD_K = 8;  // warps a CTA, pools a warp
+// Tiles from which a CTA takes every token (tpc 0): on a GB10 one token a CTA is as fast up to
+// 2048 pools (32 tiles), every token a CTA faster from 4096 (qsa-bench --scores-dec, #1251).
+constexpr int SD_TPC_TILES = 64;
 
-__global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_scores_dec p) {
-    const int t = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+__global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_scores_dec p, int tpc) {
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int t0 = blockIdx.y * tpc, t1 = min(t0 + tpc, p.ng);
     const int j0 = blockIdx.x * (SD_W * SD_K) + warp * SD_K;
-    const int32_t * v = p.vis + 2 * t;
-    const int first = max(v[0], j0), end = min(v[1], min(j0 + SD_K, p.n_pool));
-    float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
-    // Pools the token does not see: ggml's (score + -inf) + bias, -inf for every finite score.
-    for (int k = lane; k < SD_K; k += 32) {
-        const int j = j0 + k;
-        if (j < p.n_pool && (j < first || j >= end)) {
-            out[j] = -INFINITY;
+    const int jn = min(j0 + SD_K, p.n_pool);
+    // The warp's pools any of its tokens sees (bit k: pool j0 + k); the others are never read.
+    unsigned need = 0;
+    for (int t = t0; t < t1; t++) {
+        const int32_t * v = p.vis + 2 * t;
+        const int first = max(v[0], j0), end = min(v[1], jn);
+        float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+        // Pools the token does not see: ggml's (score + -inf) + bias, -inf for every finite score.
+        for (int k = lane; k < SD_K; k += 32) {
+            const int j = j0 + k;
+            if (j < jn && (j < first || j >= end)) {
+                out[j] = -INFINITY;
+            }
+        }
+        for (int j = first; j < end; j++) {
+            need |= 1u << (j - j0);
         }
     }
-    if (first >= end) {
+    if (need == 0) {
         return;
     }
     float4 kf[SD_K];
 #pragma unroll
     for (int k = 0; k < SD_K; k++) {
         kf[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        const int j = j0 + k;
-        if (j >= first && j < end) {
-            const uint2 raw = *(const uint2 *) ((const char *) p.keys + (int64_t) p.cells[j] * p.k_nb1 + lane * 8);
+        if (need >> k & 1) {
+            const uint2 raw = *(const uint2 *) ((const char *) p.keys + (int64_t) p.cells[j0 + k] * p.k_nb1 + lane * 8);
             const float2 a = __half22float2(*(const half2 *) &raw.x), b = __half22float2(*(const half2 *) &raw.y);
             kf[k] = make_float4(a.x, a.y, b.x, b.y);
         }
     }
-    const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
-    float score[SD_K];
-#pragma unroll
-    for (int k = 0; k < SD_K; k++) {
-        score[k] = 0.0f;
-    }
-#pragma unroll
-    for (int h = 0; h < SX_H; h++) {
-        const float4 q = *(const float4 *) ((const char *) p.q + (int64_t) t * p.q_nb2 + h * p.q_nb1 + lane * 16);
-        const float wh = w[h];
-#pragma unroll
-        for (int k = 0; k < SD_K; k++) {
-            float qk = 0.0f;
-            qk = fmaf(q.x, kf[k].x, qk);
-            qk = fmaf(q.y, kf[k].y, qk);
-            qk = fmaf(q.z, kf[k].z, qk);
-            qk = fmaf(q.w, kf[k].w, qk);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                qk += __shfl_xor_sync(0xffffffff, qk, o, 32);
-            }
-            score[k] = fmaf(qk > 0.0f ? qk : 0.0f, wh, score[k]);
+    for (int t = t0; t < t1; t++) {
+        const int32_t * v = p.vis + 2 * t;
+        const int first = max(v[0], j0), end = min(v[1], jn);
+        if (first >= end) {
+            continue;
         }
-    }
-    if (lane == 0) {
+        const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
+        // The xor butterfly as a reduce-scatter (#1251): at offsets 16, 8 and 4 a lane keeps half
+        // of its pools' partial sums and adds its partner's, so after them lane l holds pool
+        // kl = (l >> 2) & 7 summed over the 8 lanes that share its bits 2-4; offsets 2 and 1 then
+        // finish that one sum. Every pool's sum is the butterfly's tree (the same pairs added at
+        // the same offsets, a + b == b + a), so the same bits, with 4 + 2 + 1 + 2 shuffles a head
+        // instead of 8 x 5.
+        const int kl = (lane >> 2) & 7;
+        float score = 0.0f;
 #pragma unroll
-        for (int k = 0; k < SD_K; k++) {
-            const int j = j0 + k;
-            if (j >= first && j < end) {
-                out[j] = (score[k] + 0.0f) + p.bias[j];
+        for (int h = 0; h < SX_H; h++) {
+            const float4 q = *(const float4 *) ((const char *) p.q + (int64_t) t * p.q_nb2 + h * p.q_nb1 + lane * 16);
+            float s8[SD_K];
+#pragma unroll
+            for (int k = 0; k < SD_K; k++) {
+                float qk = 0.0f;
+                qk = fmaf(q.x, kf[k].x, qk);
+                qk = fmaf(q.y, kf[k].y, qk);
+                qk = fmaf(q.z, kf[k].z, qk);
+                qk = fmaf(q.w, kf[k].w, qk);
+                s8[k] = qk;
             }
+            // Offset 16: lanes with bit 4 keep pools 4-7, the others 0-3.
+            const bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
+            float s4[4], s2[2];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float keep = b4 ? s8[i + 4] : s8[i], send = b4 ? s8[i] : s8[i + 4];
+                s4[i] = keep + __shfl_xor_sync(0xffffffff, send, 16, 32);
+            }
+            // Offset 8: bit 3 keeps the upper two of the four.
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const float keep = b3 ? s4[i + 2] : s4[i], send = b3 ? s4[i] : s4[i + 2];
+                s2[i] = keep + __shfl_xor_sync(0xffffffff, send, 8, 32);
+            }
+            // Offset 4: bit 2 keeps the upper one.
+            float qk;
+            {
+                const float keep = b2 ? s2[1] : s2[0], send = b2 ? s2[0] : s2[1];
+                qk = keep + __shfl_xor_sync(0xffffffff, send, 4, 32);
+            }
+            qk += __shfl_xor_sync(0xffffffff, qk, 2, 32);
+            qk += __shfl_xor_sync(0xffffffff, qk, 1, 32);
+            score = fmaf(qk > 0.0f ? qk : 0.0f, w[h], score);
+        }
+        const int j = j0 + kl;
+        if ((lane & 3) == 0 && j >= first && j < end) {
+            float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+            out[j] = (score + 0.0f) + p.bias[j];
         }
     }
 }
@@ -2626,8 +2667,10 @@ int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream)
         p->k_nb1 % 8 != 0 || p->ng > 65535) {
         return 1;
     }
-    const dim3 grid((p->n_pool + SD_W * SD_K - 1) / (SD_W * SD_K), p->ng);
-    qsa_scores_dec_kernel<<<grid, 32 * SD_W, 0, (cudaStream_t) stream>>>(*p);
+    const int tiles = (p->n_pool + SD_W * SD_K - 1) / (SD_W * SD_K);
+    const int tpc = p->tpc > 0 ? min(p->tpc, p->ng) : tiles >= SD_TPC_TILES ? p->ng : 1;
+    const dim3 grid(tiles, (p->ng + tpc - 1) / tpc);
+    qsa_scores_dec_kernel<<<grid, 32 * SD_W, 0, (cudaStream_t) stream>>>(*p, tpc);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

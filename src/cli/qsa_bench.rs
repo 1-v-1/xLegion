@@ -52,10 +52,14 @@ pub struct QsaBenchArgs {
     topk: Vec<usize>,
     /// Instead of the attention kernels: a decode step's indexer scores over these many pools
     /// (comma separated), the one-pass op against ggml's chain (get_rows, mask, lightning
-    /// indexer, bias add) for 1 and 4 tokens, timed and checked bit for bit against the chain
-    /// and the CPU rule.
+    /// indexer, bias add) for --scores-dec-tokens tokens, timed and checked bit for bit against
+    /// the chain and the CPU rule. The op runs with one token a CTA (#1245's layout), with the
+    /// launcher's pick and with every token in a CTA (each listed key read once a step, #1251).
     #[arg(long, value_delimiter = ',')]
     scores_dec: Vec<usize>,
+    /// Tokens a step for --scores-dec (1 to 7: a decode or MTP verify step), comma separated.
+    #[arg(long, value_delimiter = ',', default_values_t = [1, 2, 3, 4, 5, 6, 7])]
+    scores_dec_tokens: Vec<usize>,
     /// Instead of the attention kernels: a prompt chunk's indexer scores (--tokens tokens) over
     /// these many pools (comma separated): ggml's chain, the exact op on an F32 copy of the keys,
     /// in place (#1248) and on the tensor cores (#1238, sm_80+), timed; the exact ones checked
@@ -73,14 +77,24 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         let mut differ = 0;
         for &n in &args.scores_dec {
             anyhow::ensure!(n >= 64, "--scores-dec {n}: at least 64 pools");
-            for ng in [1, 4] {
-                let (chain, op, bad, bad_cpu) =
-                    qsa_bench::scores_dec_ms(&mut gpu, n, ng, args.reps);
-                println!(
-                    "decode scores: {n} pools x {ng} tokens: ggml chain {chain:.3} ms, one pass \
-                     {op:.3} ms, {bad} entries differ from the chain, {bad_cpu} from the CPU rule"
-                );
-                differ += bad + bad_cpu;
+            for &ng in &args.scores_dec_tokens {
+                anyhow::ensure!((1..8).contains(&ng), "--scores-dec-tokens {ng}: 1 to 7");
+                let (chain, runs) =
+                    qsa_bench::scores_dec_ms(&mut gpu, n, ng, args.reps, &[1, 0, ng as i32]);
+                let mut line =
+                    format!("decode scores: {n} pools x {ng} tokens: ggml chain {chain:.4} ms");
+                for r in &runs {
+                    let name = match r.tpc {
+                        0 => "auto".to_string(),
+                        t => format!("{t} tok/CTA"),
+                    };
+                    line += &format!(
+                        ", {name} {:.4} ms ({}/{}/{} differ: chain/CPU/1 tok)",
+                        r.ms, r.differ_chain, r.differ_cpu, r.differ_tpc1
+                    );
+                    differ += r.differ_chain + r.differ_cpu + r.differ_tpc1;
+                }
+                println!("{line}");
             }
         }
         anyhow::ensure!(differ == 0, "{differ} decode score entries differ");
