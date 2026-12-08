@@ -42,6 +42,7 @@ pub(crate) const PURE: &[&str] = &[
     "qsa_select_all",
     "qsa_scores",
     "qsa_scores_exact",
+    "qsa_scores_dec",
     "qsa_topk",
     "qsa_attn",
     // The shared blocks: gated DeltaNet, the fused norms and gates, the MoE router and tail.

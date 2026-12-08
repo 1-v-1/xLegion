@@ -569,9 +569,9 @@ pub(super) struct ModelArgs {
     /// matmuls). F16 caches and sm_80+ GPUs page every step already and ignore it.
     #[arg(long)]
     pub paged_quant_decode: bool,
-    /// qwen4exp prompt steps: score the sparse-attention indexer's pools with ggml's ops (pool
-    /// mask, lightning indexer, bias add) instead of Legion's one-op kernel, which computes the
-    /// same bits faster. For comparisons.
+    /// qwen4exp prompt and decode steps: score the sparse-attention indexer's pools with ggml's
+    /// ops (key gather, pool mask, lightning indexer, bias add) instead of Legion's one-op
+    /// kernels, which compute the same bits faster. For comparisons.
     #[arg(long)]
     pub qsa_scores_ggml: bool,
     /// qwen4exp prompt steps: pick the indexer's best pools with ggml's top_k instead of

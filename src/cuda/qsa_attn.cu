@@ -207,6 +207,30 @@ struct legion_qsa_scores_exact {
 
 int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * stream);
 
+// qsa_scores_dec (#1245): a decode step's pool scores (fewer tokens than ggml's 8-token tile)
+// bit for bit as ggml computes add(lightning_indexer(q, get_rows(cache, cells), w, mask), bias)
+// there: its vec kernel for 4 heads of 128 dims (lane l holds dims 4l..4l+3 of an F32 key, per
+// head an FMA chain over its 4 dims, the warp's xor-butterfly sum, then score += relu(qk) * w
+// over the heads in order), plus the mask (0 or -inf), plus the bias. In one pass: the F16 keys
+// are read through `cells` straight from the indexer cache (no F32 copy of every listed key, no
+// mask tensor, no bias pass). Pools a token does not see are -inf without the products.
+struct legion_qsa_scores_dec {
+    const float * q;  // [128][4][ng]: head h of token t at q + t * q_nb2 + h * q_nb1 (bytes)
+    int64_t q_nb1, q_nb2;
+    const uint16_t * keys;  // F16 [128][rows]: cell c at keys + c * k_nb1 (bytes)
+    int64_t k_nb1;
+    const int32_t * cells;  // [n_pool]
+    const float * w;        // [4][ng]: token t at w + t * w_nb1 (bytes)
+    int64_t w_nb1;
+    const int32_t * vis;  // [2][ng]
+    const float * bias;   // [n_pool]
+    float * dst;          // [n_pool][ng]: token t at dst + t * dst_nb1 (bytes)
+    int64_t dst_nb1;
+    int32_t n_pool, ng;
+};
+
+int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream);
+
 // 1 when every visible CUDA device has compute capability 7.x (7.0, 7.2 or 7.5: the scores
 // kernel's target).
 int legion_qsa_scores_sm7x(void);
@@ -2042,6 +2066,73 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
     }
 }
 
+// ---- qsa_scores_dec (see the declaration). A CTA: 8 warps x 8 pools of one token (ggml's
+// vec kernel's 64 keys a block); a lane: dims 4l..4l+3 of each of its warp's keys.
+
+constexpr int SD_W = 8, SD_K = 8;  // warps a CTA, pools a warp
+
+__global__ void __launch_bounds__(32 * SD_W) qsa_scores_dec_kernel(legion_qsa_scores_dec p) {
+    const int t = blockIdx.y, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const int j0 = blockIdx.x * (SD_W * SD_K) + warp * SD_K;
+    const int32_t * v = p.vis + 2 * t;
+    const int first = max(v[0], j0), end = min(v[1], min(j0 + SD_K, p.n_pool));
+    float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+    // Pools the token does not see: ggml's (score + -inf) + bias, -inf for every finite score.
+    for (int k = lane; k < SD_K; k += 32) {
+        const int j = j0 + k;
+        if (j < p.n_pool && (j < first || j >= end)) {
+            out[j] = -INFINITY;
+        }
+    }
+    if (first >= end) {
+        return;
+    }
+    float4 kf[SD_K];
+#pragma unroll
+    for (int k = 0; k < SD_K; k++) {
+        kf[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int j = j0 + k;
+        if (j >= first && j < end) {
+            const uint2 raw = *(const uint2 *) ((const char *) p.keys + (int64_t) p.cells[j] * p.k_nb1 + lane * 8);
+            const float2 a = __half22float2(*(const half2 *) &raw.x), b = __half22float2(*(const half2 *) &raw.y);
+            kf[k] = make_float4(a.x, a.y, b.x, b.y);
+        }
+    }
+    const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
+    float score[SD_K];
+#pragma unroll
+    for (int k = 0; k < SD_K; k++) {
+        score[k] = 0.0f;
+    }
+#pragma unroll
+    for (int h = 0; h < SX_H; h++) {
+        const float4 q = *(const float4 *) ((const char *) p.q + (int64_t) t * p.q_nb2 + h * p.q_nb1 + lane * 16);
+        const float wh = w[h];
+#pragma unroll
+        for (int k = 0; k < SD_K; k++) {
+            float qk = 0.0f;
+            qk = fmaf(q.x, kf[k].x, qk);
+            qk = fmaf(q.y, kf[k].y, qk);
+            qk = fmaf(q.z, kf[k].z, qk);
+            qk = fmaf(q.w, kf[k].w, qk);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                qk += __shfl_xor_sync(0xffffffff, qk, o, 32);
+            }
+            score[k] = fmaf(qk > 0.0f ? qk : 0.0f, wh, score[k]);
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < SD_K; k++) {
+            const int j = j0 + k;
+            if (j >= first && j < end) {
+                out[j] = (score[k] + 0.0f) + p.bias[j];
+            }
+        }
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -2140,6 +2231,19 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
     }
     const dim3 grid((p->n_pool + SX_P - 1) / SX_P, (p->ng + SX_T - 1) / SX_T);
     qsa_scores_exact_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream) {
+    if (p->ng <= 0 || p->n_pool <= 0) {
+        return 0;
+    }
+    if (((uintptr_t) p->q | (uintptr_t) p->keys) % 16 != 0 || p->q_nb1 % 16 != 0 || p->q_nb2 % 16 != 0 ||
+        p->k_nb1 % 8 != 0 || p->ng > 65535) {
+        return 1;
+    }
+    const dim3 grid((p->n_pool + SD_W * SD_K - 1) / (SD_W * SD_K), p->ng);
+    qsa_scores_dec_kernel<<<grid, 32 * SD_W, 0, (cudaStream_t) stream>>>(*p);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

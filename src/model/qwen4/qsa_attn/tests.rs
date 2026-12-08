@@ -1380,3 +1380,61 @@ fn cuda_select_vis_is_the_scored_selection() {
         assert_eq!(picks, cpu_chain, "{pools:?} over {n_pool}: CUDA vs CPU");
     }
 }
+
+/// [`scores_dec`] on the CPU (#1245): with small integer queries and keys every sum is exact,
+/// so its warp-order sums equal a plain dot product; -inf outside each token's visible pools,
+/// the keys read through the cells from the pooled (second) half of an F16 cache row.
+#[test]
+fn cpu_scores_dec_reads_cells_and_masks() {
+    let (d, nh, ng, n_pool, rows) = (128i64, 4i64, 3i64, 50i64, 64i64);
+    let ctx = Context::new(16, 16);
+    let store = ctx.new_tensor(types::F16, &[2 * d, rows]).as_input();
+    let pooled = ctx.view_2d(store, [d, rows], store.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]).as_input();
+    let cells = ctx.new_tensor(types::I32, &[n_pool]).as_input();
+    let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
+    let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
+    let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
+    let out = scores_dec(&ctx, q, pooled, cells, w, vis, bias).as_output();
+    let mut g = ctx.new_graph(16);
+    g.expand(out);
+    let mut be = cpu();
+    ctx.alloc_graph(&g, ComputeAllocator::new(be.buffer_type()))
+        .unwrap();
+    let int = |n: usize, seed: u64| -> Vec<f32> {
+        noise(n, seed).iter().map(|x| (x * 4.0).round()).collect()
+    };
+    let st = int((2 * d * rows) as usize, 31);
+    store.set_bytes(&f16_bytes(&st));
+    let qv = int((d * nh * ng) as usize, 32);
+    q.set_f32(&qv);
+    let c: Vec<i32> = (0..n_pool).map(|j| ((j * 13 + 5) % rows) as i32).collect();
+    cells.set_bytes(&bytes(&c));
+    let wv: Vec<f32> = (0..nh * ng).map(|i| (1 + i % 3) as f32).collect();
+    w.set_f32(&wv);
+    let v = [0, 50, 3, 41, 10, 10];
+    vis.set_bytes(&bytes(&v));
+    let bv: Vec<f32> = (0..n_pool).map(|j| j as f32).collect();
+    bias.set_f32(&bv);
+    be.compute(&g).unwrap();
+    let got = out.to_f32();
+    let (d, nh) = (d as usize, nh as usize);
+    for t in 0..ng as usize {
+        for j in 0..n_pool as usize {
+            let want = if j < v[2 * t] as usize || j >= v[2 * t + 1] as usize {
+                f32::NEG_INFINITY
+            } else {
+                let key = &st[c[j] as usize * 2 * d + d..][..d];
+                (0..nh)
+                    .map(|h| {
+                        let qh = &qv[(t * nh + h) * d..][..d];
+                        let dot: f32 = qh.iter().zip(key).map(|(a, b)| a * b).sum();
+                        dot.max(0.0) * wv[t * nh + h]
+                    })
+                    .sum::<f32>()
+                    + bv[j]
+            };
+            assert_eq!(got[t * n_pool as usize + j], want, "token {t} pool {j}");
+        }
+    }
+}

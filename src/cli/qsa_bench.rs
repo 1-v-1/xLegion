@@ -50,6 +50,12 @@ pub struct QsaBenchArgs {
     /// 512 picks, timed and checked against the CPU rule, without and with ties.
     #[arg(long, value_delimiter = ',')]
     topk: Vec<usize>,
+    /// Instead of the attention kernels: a decode step's indexer scores over these many pools
+    /// (comma separated), the one-pass op against ggml's chain (get_rows, mask, lightning
+    /// indexer, bias add) for 1 and 4 tokens, timed and checked bit for bit against the chain
+    /// and the CPU rule.
+    #[arg(long, value_delimiter = ',')]
+    scores_dec: Vec<usize>,
 }
 
 #[cfg(feature = "cuda")]
@@ -57,6 +63,23 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
     use legion::model::core::KvTypes;
     use legion::model::qwen4::{PromptKernel, qsa_bench};
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
+    if !args.scores_dec.is_empty() {
+        let mut differ = 0;
+        for &n in &args.scores_dec {
+            anyhow::ensure!(n >= 64, "--scores-dec {n}: at least 64 pools");
+            for ng in [1, 4] {
+                let (chain, op, bad, bad_cpu) =
+                    qsa_bench::scores_dec_ms(&mut gpu, n, ng, args.reps);
+                println!(
+                    "decode scores: {n} pools x {ng} tokens: ggml chain {chain:.3} ms, one pass \
+                     {op:.3} ms, {bad} entries differ from the chain, {bad_cpu} from the CPU rule"
+                );
+                differ += bad + bad_cpu;
+            }
+        }
+        anyhow::ensure!(differ == 0, "{differ} decode score entries differ");
+        return Ok(());
+    }
     if !args.topk.is_empty() {
         let mut differ = 0;
         for &n in &args.topk {

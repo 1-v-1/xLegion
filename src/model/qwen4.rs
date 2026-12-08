@@ -2337,6 +2337,21 @@ impl Model {
         } else if own_top && qsa_attn::scores_exact_fit(q.n_head, d, ng) {
             // ggml's CUDA scores, mask and bias, bit for bit, in one op.
             qsa_attn::scores_exact(ctx, qg, keys(), w, inp.pool_vis, inp.pool_bias)
+        } else if own_top
+            && crate::model::cluster_select::on_cuda()
+            && qsa_attn::scores_dec_fit(q.n_head, d, ng, pooled)
+        {
+            // Decode steps (#1245): ggml's chain bit for bit in one op that reads the F16 pool
+            // keys in place (the chain's F32 copy of every listed key grew with the context).
+            qsa_attn::scores_dec(
+                ctx,
+                qg,
+                pooled,
+                inp.pool_cells,
+                w,
+                inp.pool_vis,
+                inp.pool_bias,
+            )
         } else {
             let mask = qsa_attn::pool_mask(ctx, inp.pool_vis, n_pool);
             ctx.add(ctx.lightning_indexer(qg, keys(), w, mask), inp.pool_bias)

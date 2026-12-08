@@ -126,6 +126,131 @@ pub fn topk_ms(
     (ms, differ)
 }
 
+/// [`scores_dec`] against ggml's chain on `backend` for a decode step of `ng` tokens over
+/// `n_pool` listed pools (`legion qsa-bench --scores-dec`, #1245): F16 keys in an indexer-cache
+/// layout (raw and pooled halves, each pool's key in its last member's row, 64-row blocks in a
+/// scrambled order), token `t` seeing all but its last `t * 7` pools. Returns the best ms per
+/// call of the chain and of the op over `reps` calls, the entries where the op's bits differ
+/// from the chain's, and where they differ from the CPU rule ([`score_dec_row`]).
+#[cfg(feature = "cuda")]
+pub fn scores_dec_ms(
+    backend: &mut Backend,
+    n_pool: usize,
+    ng: usize,
+    reps: usize,
+) -> (f64, f64, usize, usize) {
+    use crate::ggml::ComputeAllocator;
+    let (d, nh) = (128usize, 4usize);
+    let blocks = (4 * n_pool).div_ceil(64) + 1;
+    let rows = blocks * 64;
+    // Block b of the sequence sits in cache block (b * mult) % blocks, with mult coprime to
+    // `blocks` (from 7919 up) so the map stays a permutation for every pool count.
+    let gcd = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let mult = (7919..).find(|&m| gcd(m, blocks) == 1).unwrap();
+    let cells: Vec<i32> = (0..n_pool)
+        .map(|j| {
+            let p = 4 * j + 3;
+            (((p / 64) * mult) % blocks * 64 + p % 64) as i32
+        })
+        .collect();
+    let cache = f16_bytes(&noise(2 * d * rows, 21));
+    let q = noise(d * nh * ng, 22);
+    let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
+    let vis: Vec<i32> = (0..ng)
+        .flat_map(|t| [0, n_pool.saturating_sub(t * 7) as i32])
+        .collect();
+    let bias: Vec<f32> = (0..n_pool).map(|j| j as f32 * 1e-30).collect();
+    let run = |backend: &mut Backend, fused: bool| -> (f64, Vec<f32>) {
+        let ctx = Context::new(16, 16);
+        let idx = ctx
+            .new_tensor(types::F16, &[2 * d as i64, rows as i64])
+            .as_input()
+            .as_output();
+        let pooled = ctx.view_2d(idx, [d as i64, rows as i64], idx.nb()[1], d * 2);
+        let qt = ctx
+            .new_tensor(types::F32, &[d as i64, nh as i64, ng as i64])
+            .as_input();
+        let ct = ctx.new_tensor(types::I32, &[n_pool as i64]).as_input();
+        let wt = ctx
+            .new_tensor(types::F32, &[nh as i64, ng as i64])
+            .as_input();
+        let vt = ctx.new_tensor(types::I32, &[2, ng as i64]).as_input();
+        let bt = ctx.new_tensor(types::F32, &[n_pool as i64]).as_input();
+        let out = if fused {
+            scores_dec(&ctx, qt, pooled, ct, wt, vt, bt)
+        } else {
+            let keys = ctx.reshape_3d(ctx.get_rows(pooled, ct), d as i64, 1, n_pool as i64);
+            let mask = pool_mask(&ctx, vt, n_pool as i64);
+            ctx.add(ctx.lightning_indexer(qt, keys, wt, mask), bt)
+        }
+        .as_output();
+        let mut graph = ctx.new_graph(16);
+        graph.expand(out);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+            .unwrap();
+        idx.set_bytes(&cache);
+        qt.set_f32(&q);
+        ct.set_i32(&cells);
+        wt.set_f32(&w);
+        vt.set_i32(&vis);
+        bt.set_f32(&bias);
+        backend.compute(&graph).unwrap();
+        // The cache is marked an output too, so ggml-alloc keeps it intact (as the model's own
+        // buffer is) and every timed call reads the same keys.
+        let got = out.to_f32();
+        let mut ms = f64::INFINITY;
+        for _ in 0..reps.max(1) {
+            let t0 = std::time::Instant::now();
+            backend.compute(&graph).unwrap();
+            ms = ms.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        (ms, got)
+    };
+    // Two rounds in alternating order (chain, op, op, chain) so neither variant always runs
+    // on the state the other left (clocks, temperature, caches); best of both rounds.
+    let (c1, chain) = run(backend, false);
+    let (o1, op) = run(backend, true);
+    let (o2, _) = run(backend, true);
+    let (c2, _) = run(backend, false);
+    let (chain_ms, op_ms) = (c1.min(c2), o1.min(o2));
+    let differ = chain
+        .iter()
+        .zip(&op)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    // The CPU rule from the same F16 keys.
+    let mut keyf = vec![0f32; d];
+    let mut cpu_differ = 0;
+    for t in 0..ng {
+        let (first, end) = (vis[2 * t] as usize, vis[2 * t + 1] as usize);
+        for j in 0..n_pool {
+            let want = if j < first || j >= end {
+                f32::NEG_INFINITY
+            } else {
+                let at = (cells[j] as usize * 2 * d + d) * 2;
+                let h: Vec<u16> = (0..d)
+                    .map(|i| u16::from_ne_bytes([cache[at + 2 * i], cache[at + 2 * i + 1]]))
+                    .collect();
+                // SAFETY: equal lengths.
+                unsafe { ffi::ggml_fp16_to_fp32_row(h.as_ptr(), keyf.as_mut_ptr(), d as i64) };
+                let s = score_dec_row(
+                    &q[t * d * nh..(t + 1) * d * nh],
+                    &keyf,
+                    &w[t * nh..(t + 1) * nh],
+                );
+                (s + 0.0) + bias[j]
+            };
+            cpu_differ += (want.to_bits() != op[t * n_pool + j].to_bits()) as usize;
+        }
+    }
+    (chain_ms, op_ms, differ, cpu_differ)
+}
+
 pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
     let mut h = vec![0u16; v.len()];
     // SAFETY: equal lengths.

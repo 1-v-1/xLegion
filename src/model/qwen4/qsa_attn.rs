@@ -94,6 +94,15 @@ static SCORES_EXACT: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+static SCORES_DEC: ExternalOp = ExternalOp {
+    name: "qsa_scores_dec",
+    cpu: cpu_scores_dec,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_scores_dec),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 static TOPK: ExternalOp = ExternalOp {
     name: "qsa_topk",
     cpu: cpu_topk,
@@ -347,6 +356,147 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
         launched(
             "qsa_scores_exact",
             cuda::legion_qsa_scores_exact_launch(&p, stream),
+        )
+    }
+}
+
+/// Whether [`scores_dec`] takes a step's pool scores: a decode-sized step (1 to 7 tokens, where
+/// ggml's chain takes its vec kernel), the indexer shape (4 heads of 128 dims), F16 keys,
+/// unless [`set_ggml_paths`] asked for ggml's chain.
+pub fn scores_dec_fit(n_head: i64, head_dim: i64, tokens: i64, keys: Tensor<'_>) -> bool {
+    !SCORES_GGML.load(std::sync::atomic::Ordering::Relaxed)
+        && n_head == SCORE_HEADS
+        && head_dim == SCORE_DIM
+        && (1..8).contains(&tokens)
+        && keys.ty() == types::F16
+        && keys.ne()[0] == SCORE_DIM
+        && keys.nb()[0] == 2
+}
+
+/// `add(lightning_indexer(q, get_rows(keys, cells), w, pool_mask(vis)), bias)` bit for bit as
+/// ggml computes it on CUDA for a decode step (#1245; its vec kernel: per head each lane's FMA
+/// chain over 4 dims, the warp's xor-butterfly sum, `score += relu(qk) · w_h` over the heads in
+/// order, plus the mask, plus the bias), in one op that reads the F16 keys through `cells` (no
+/// F32 copy of every listed pool's key, no mask tensor, no bias pass): about a quarter of the
+/// chain's memory traffic, which grows with the context. `keys` F16 `[128, rows]` (the indexer
+/// cache's pooled half), `cells` I32 `[n_pool]`, the rest as [`scores_exact`]. Pools a token
+/// does not see are -inf without the products (ggml's `(score + -inf) + bias` for any finite
+/// score).
+pub fn scores_dec<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    keys: Tensor<'a>,
+    cells: Tensor<'a>,
+    w: Tensor<'a>,
+    vis: Tensor<'a>,
+    bias: Tensor<'a>,
+) -> Tensor<'a> {
+    let (n_pool, ng) = (cells.ne()[0], q.ne()[2]);
+    ctx.external(
+        &SCORES_DEC,
+        types::F32,
+        [n_pool, ng, 1, 1],
+        &[q, keys, cells, w, vis, bias],
+    )
+}
+
+/// One pool's [`scores_dec`] score for token `t` as the GPU sums it: lane `l` of a warp holds
+/// dims `4l..4l+3`, its FMA chain over them, then the xor butterfly (offsets 16, 8, 4, 2, 1),
+/// lane 0's sum (every lane's is the same). (The GPU flushes subnormals, this does not.)
+pub(crate) fn score_dec_row(q: &[f32], key: &[f32], w: &[f32]) -> f32 {
+    let d = key.len();
+    let mut score = 0f32;
+    for (h, &wh) in w.iter().enumerate() {
+        let qh = &q[h * d..(h + 1) * d];
+        let mut lanes = [0f32; 32];
+        for (l, x) in lanes.iter_mut().enumerate() {
+            for i in 4 * l..4 * l + 4 {
+                *x = qh[i].mul_add(key[i], *x);
+            }
+        }
+        let mut o = 16;
+        while o > 0 {
+            let prev = lanes;
+            for (l, x) in lanes.iter_mut().enumerate() {
+                *x += prev[l ^ o];
+            }
+            o >>= 1;
+        }
+        score = lanes[0].max(0.0).mul_add(wh, score);
+    }
+    score
+}
+
+unsafe fn cpu_scores_dec(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `scores_dec`, host tensors.
+    unsafe {
+        let src = |i: usize| &*dst.src[i];
+        let (q, keys, cells, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4), src(5));
+        let (d, n_head, ng) = (q.ne[0] as usize, q.ne[1] as usize, q.ne[2] as usize);
+        let n_pool = dst.ne[0] as usize;
+        let mut key = vec![0f32; d];
+        let mut qt = vec![0f32; d * n_head];
+        for t in (ith..ng).step_by(nth) {
+            let first = at_i32(vis.data as *const u8, 2 * t) as usize;
+            let end = at_i32(vis.data as *const u8, 2 * t + 1) as usize;
+            for h in 0..n_head {
+                let at = (q.data as *const u8).add(t * q.nb[2] + h * q.nb[1]) as *const f32;
+                qt[h * d..(h + 1) * d].copy_from_slice(std::slice::from_raw_parts(at, d));
+            }
+            let wt = std::slice::from_raw_parts(
+                (w.data as *const u8).add(t * w.nb[1]) as *const f32,
+                n_head,
+            );
+            let out = std::slice::from_raw_parts_mut(
+                (dst.data as *mut u8).add(t * dst.nb[1]) as *mut f32,
+                n_pool,
+            );
+            for (j, o) in out.iter_mut().enumerate() {
+                if j < first || j >= end {
+                    *o = f32::NEG_INFINITY;
+                    continue;
+                }
+                let c = at_i32(cells.data as *const u8, j) as usize;
+                let at = (keys.data as *const u8).add(c * keys.nb[1]) as *const u16;
+                ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
+                let s = score_dec_row(&qt, &key, wt);
+                *o = (s + 0.0) + *(bias.data as *const f32).add(j);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_scores_dec(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `scores_dec`, device tensors of the stream's device.
+    unsafe {
+        let src = |i: usize| &*dst.src[i];
+        let (q, keys, cells, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4), src(5));
+        if q.ne[0] != SCORE_DIM || q.ne[1] != SCORE_HEADS || q.nb[0] != 4 || keys.nb[0] != 2 {
+            return Err(format!(
+                "qsa_scores_dec: {} heads of {} dims (the kernel takes {SCORE_HEADS} of {SCORE_DIM})",
+                q.ne[1], q.ne[0]
+            ));
+        }
+        let p = cuda::ScoresDec {
+            q: q.data as *const f32,
+            q_nb1: q.nb[1] as i64,
+            q_nb2: q.nb[2] as i64,
+            keys: keys.data as *const u16,
+            k_nb1: keys.nb[1] as i64,
+            cells: cells.data as *const i32,
+            w: w.data as *const f32,
+            w_nb1: w.nb[1] as i64,
+            vis: vis.data as *const i32,
+            bias: bias.data as *const f32,
+            dst: dst.data as *mut f32,
+            dst_nb1: dst.nb[1] as i64,
+            n_pool: dst.ne[0] as i32,
+            ng: dst.ne[1] as i32,
+        };
+        launched(
+            "qsa_scores_dec",
+            cuda::legion_qsa_scores_dec_launch(&p, stream),
         )
     }
 }
@@ -1757,6 +1907,24 @@ mod cuda {
     }
 
     #[repr(C)]
+    pub struct ScoresDec {
+        pub q: *const f32,
+        pub q_nb1: i64,
+        pub q_nb2: i64,
+        pub keys: *const u16,
+        pub k_nb1: i64,
+        pub cells: *const i32,
+        pub w: *const f32,
+        pub w_nb1: i64,
+        pub vis: *const i32,
+        pub bias: *const f32,
+        pub dst: *mut f32,
+        pub dst_nb1: i64,
+        pub n_pool: i32,
+        pub ng: i32,
+    }
+
+    #[repr(C)]
     pub struct TopK {
         pub score: *const f32,
         pub score_nb1: i64,
@@ -1770,6 +1938,7 @@ mod cuda {
     unsafe extern "C" {
         pub fn legion_qsa_topk_launch(p: *const TopK, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_exact_launch(p: *const ScoresExact, stream: *mut c_void) -> i32;
+        pub fn legion_qsa_scores_dec_launch(p: *const ScoresDec, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_launch(p: *const Scores, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_sm7x() -> i32;
         pub fn legion_qsa_attn_mma256(dev: i32) -> i32;
