@@ -57,6 +57,12 @@ pub struct QsaBenchArgs {
     /// launcher's pick and with every token in a CTA (each listed key read once a step, #1251).
     #[arg(long, value_delimiter = ',')]
     scores_dec: Vec<usize>,
+    /// Instead of the attention kernels: a step's listed-pool tables for sequences of these many
+    /// positions (comma separated), 1 and 4 sequences, built on the host and copied (the
+    /// --no-qsa-pool-gen way) against built on the device from the block tables (#1247): host
+    /// time of each, and the device's tables checked bit for bit against the host's.
+    #[arg(long, value_delimiter = ',')]
+    pool_tables: Vec<usize>,
     /// Tokens a step for --scores-dec (1 to 7: a decode or MTP verify step), comma separated.
     #[arg(long, value_delimiter = ',', default_values_t = [1, 2, 3, 4, 5, 6, 7])]
     scores_dec_tokens: Vec<usize>,
@@ -81,6 +87,21 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
     use legion::model::core::KvTypes;
     use legion::model::qwen4::{PromptKernel, qsa_bench};
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
+    if !args.pool_tables.is_empty() {
+        let mut differ = 0;
+        for &n in &args.pool_tables {
+            for ns in [1, 4] {
+                let (host, dev, bad) = qsa_bench::pool_tables_ms(&mut gpu, n, ns, args.reps);
+                println!(
+                    "pool tables: {ns} x {n} positions: host-built {host:.3} ms, device-built \
+                     {dev:.3} ms of host time, {bad} entries differ"
+                );
+                differ += bad;
+            }
+        }
+        anyhow::ensure!(differ == 0, "{differ} pool table entries differ");
+        return Ok(());
+    }
     if !args.scores_dec.is_empty() {
         let mut differ = 0;
         let layout = match args.scores_dec_layout.as_str() {

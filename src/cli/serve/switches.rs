@@ -1255,6 +1255,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// while the GPUs wait). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_input_pack: bool,
+    /// Sparse attention (qwen4exp, GLM-5.3-Flash): the host builds each step's listed-pool tables
+    /// (every complete pool's key cell, member positions and tie-break, 24 bytes a pool, 6 MB at
+    /// 1M positions) and they are copied in, instead of the default where inputs are packed: only
+    /// the block tables are copied and a kernel builds the tables ahead of the graph (#1247; the
+    /// same bytes, so the same output, without O(context) host work before every step). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_qsa_pool_gen: bool,
     /// A decode or verify step over several GPUs (a layer split): each next stage's residual
     /// copy and graph are queued only after the host waited for the stage before it, instead
     /// of the default: queued while that stage computes, the next GPU waiting for it on an
@@ -1828,6 +1836,7 @@ impl SwitchArgs {
             ple: self.ple_ops.then_some(true),
             after_overlap: self.no_after_overlap.then_some(false),
             input_pack: self.no_input_pack.then_some(false),
+            qsa_pool_gen: self.no_qsa_pool_gen.then_some(false),
             launch_ahead: self.no_stage_launch_ahead.then_some(false),
             commit_beside_draft: self.no_commit_beside_draft.then_some(false),
             commit_last_late: self.commit_last_late.then_some(true),

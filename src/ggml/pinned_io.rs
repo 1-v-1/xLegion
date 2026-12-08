@@ -21,6 +21,7 @@ use super::context::{Context, Tensor};
 use super::{ffi, types};
 
 pub mod pack;
+pub mod pools;
 
 /// Transfers start at multiples of this in the pinned buffer (CUDA's copies like aligned
 /// host addresses; any 4-byte value is aligned).
@@ -145,6 +146,8 @@ impl PinnedIo {
         let host = self
             .buffer()
             .map(|t| unsafe { (*t.raw()).data.cast::<u8>().cast_const() });
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let used = self.used;
         let Some((base, held)) = self.pack.as_mut() else {
             return;
         };
@@ -162,6 +165,11 @@ impl PinnedIo {
             // synchronizes the backend (`pending`), written into tensors in the backend's own
             // memory (`claim`).
             unsafe { pack::launch(stream, *base, host, &held.pieces) };
+            for g in &held.gens {
+                // SAFETY: as the pieces: the descriptors and block tables are claimed ranges
+                // of the buffer (`write_pools`), the tables tensors in the backend's memory.
+                unsafe { pools::launch(stream, *base, host, used, g) };
+            }
         }
         // Nothing is held without CUDA (`device_base`).
         #[cfg(not(feature = "cuda"))]
@@ -281,6 +289,11 @@ impl PinnedIo {
         if !backend.queues_copies_of(t) {
             return None;
         }
+        self.claim_raw(len)
+    }
+
+    /// `len` bytes of pinned memory, if they fit; the offset into the buffer.
+    fn claim_raw(&mut self, len: usize) -> Option<usize> {
         self.wanted += len.next_multiple_of(ALIGN);
         let room = self.capacity().saturating_sub(self.used);
         if len > room {
@@ -397,6 +410,82 @@ impl PinnedIo {
                 at += b.len();
             }
         });
+    }
+
+    /// Writes a sparse-attention group's listed-pool tables ([`pools`]): while packing, only the
+    /// sequences' block tables go into the pinned buffer, and [`Self::flush`] builds the tables
+    /// on the device after the packed copies. False, with nothing written, where that cannot
+    /// run (not packing, the build off, too many sequences, tensors the backend does not queue
+    /// copies of, no pinned room: the next [`Self::begin`] grows the buffer for them); the
+    /// caller then writes the tables itself.
+    pub fn write_pools(&mut self, backend: &mut Backend, p: &pools::PoolTables<'_, '_>) -> bool {
+        if self.pack.is_none() || !pools::enabled() || p.seqs.len() > pools::MAX_SEQS {
+            return false;
+        }
+        if ![p.cells, p.idxs, p.bias]
+            .iter()
+            .all(|&t| backend.queues_copies_of(t))
+        {
+            return false;
+        }
+        let n_pool = p.cells.nbytes() / 4;
+        assert!(
+            p.idxs.nbytes() == 4 * n_pool * p.kpool && p.bias.nbytes() == 4 * n_pool,
+            "pool table sizes"
+        );
+        let listed: usize = p.seqs.iter().map(|s| s.n_pools).sum();
+        assert!(listed <= n_pool, "more pools than the listing holds");
+        let used: Vec<usize> = (p.seqs.iter())
+            .map(|s| pools::blocks_used(s, p.kpool, p.block))
+            .collect();
+        let mut lens = vec![16 * p.seqs.len().max(1)];
+        lens.extend(used.iter().map(|&n| 4 * n.max(1)));
+        if !self.has_room(&lens) {
+            return false;
+        }
+        // SAFETY: reading the data pointers of live tensors (a view's includes its offset).
+        let dev = |t: Tensor<'_>| unsafe { (*t.raw()).data } as u64;
+        let g = pools::Gen {
+            cells: dev(p.cells),
+            idxs: dev(p.idxs),
+            bias: dev(p.bias),
+            seqs: 0,
+            n_seqs: p.seqs.len() as u32,
+            n_pool: u32::try_from(n_pool).expect("pool count fits in u32"),
+            kpool: p.kpool as u32,
+            block: p.block as u32,
+            sentinel: p.sentinel,
+            pad: p.pad,
+            _pad: 0,
+        };
+        // A build over a write still held goes after it.
+        let over = self.pack.as_ref().is_some_and(|(_, h)| {
+            g.ranges()
+                .iter()
+                .any(|&(a, b)| h.overlaps(a, (b - a) as usize))
+        });
+        if over {
+            self.launch_held(backend);
+        }
+        let at_descs = self.claim_raw(lens[0]).expect("room checked");
+        let mut descs = Vec::with_capacity(4 * p.seqs.len());
+        let mut first = 0u32;
+        for (s, &n) in p.seqs.iter().zip(&used) {
+            let at = self.claim_raw(4 * n.max(1)).expect("room checked");
+            // SAFETY: a range claimed for this build only, nothing queued on it yet.
+            unsafe { self.bytes_mut(at, 4 * n) }.copy_from_slice(as_bytes(&s.blocks[..n]));
+            descs.extend([first, s.n_pools as u32, at as u32, 0]);
+            first += s.n_pools as u32;
+        }
+        // SAFETY: as above.
+        unsafe { self.bytes_mut(at_descs, 4 * descs.len()) }.copy_from_slice(as_bytes(&descs));
+        let (_, held) = self.pack.as_mut().expect("packing");
+        held.push_gen(pools::Gen {
+            seqs: at_descs as u32,
+            ..g
+        });
+        self.pending = true;
+        true
     }
 
     /// Queues a read of all of output `t` after the work queued on `backend` so far (call it

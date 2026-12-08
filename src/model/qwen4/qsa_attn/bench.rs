@@ -561,6 +561,111 @@ pub fn scores_prompt_ms(
     }
 }
 
+/// The listed-pool tables of `n_seqs` sequences of about `n_ctx` positions each (#1247), written
+/// as a step's packed inputs are: built on the host and copied through the pinned buffer (the
+/// old way, `--no-qsa-pool-gen`), and built on the device from the block tables
+/// ([`crate::ggml::pinned_io::pools`]). Returns the best host-side time of each (ms, from the
+/// first table built to the copies or the build queued) and the entries of the device's tables
+/// that differ from the host's.
+#[cfg(feature = "cuda")]
+pub fn pool_tables_ms(
+    backend: &mut Backend,
+    n_ctx: usize,
+    n_seqs: usize,
+    reps: usize,
+) -> (f64, f64, usize) {
+    use crate::ggml::pinned_io::PinnedIo;
+    use crate::ggml::pinned_io::pools::{self, PoolSeq, PoolTables};
+    let (kpool, block) = (4usize, crate::model::core::KV_BLOCK);
+    let ends: Vec<usize> = (0..n_seqs).map(|i| n_ctx.saturating_sub(37 * i)).collect();
+    let n_blocks: usize = ends.iter().map(|e| e.div_ceil(block)).sum::<usize>() + 1;
+    // Each sequence's blocks scattered over the cache: block b of all of them is entry b of a
+    // shared permutation (7919 is prime).
+    let tables: Vec<Vec<u32>> = (ends.iter().enumerate())
+        .map(|(i, &e)| {
+            (0..e.div_ceil(block) + 1)
+                .map(|b| ((b * n_seqs + i) * 7919 % n_blocks) as u32)
+                .collect()
+        })
+        .collect();
+    let seqs: Vec<PoolSeq<'_>> = (tables.iter().zip(&ends))
+        .map(|(t, &e)| PoolSeq {
+            blocks: t,
+            n_pools: e / kpool,
+        })
+        .collect();
+    let n_pool = seqs.iter().map(|s| s.n_pools).sum::<usize>() + 64;
+    let (sentinel, pad) = (i32::MAX, (n_blocks * block) as i32);
+    let ctx = Context::new(4, 0);
+    let cells = ctx.new_tensor(types::I32, &[n_pool as i64]);
+    let idxs = ctx.new_tensor(types::I32, &[kpool as i64, n_pool as i64]);
+    let bias = ctx.new_tensor(types::F32, &[n_pool as i64]);
+    ctx.alloc_tensors(backend.buffer_type())
+        .expect("pool tables on the device");
+    let t = PoolTables {
+        cells,
+        idxs,
+        bias,
+        kpool,
+        block,
+        sentinel,
+        pad,
+        seqs: &seqs,
+    };
+    let mut io = PinnedIo::default();
+    let max = 256 << 20;
+    // One pass of each way: `true` when the device built the tables.
+    let pass = |io: &mut PinnedIo, backend: &mut Backend, gen_: bool| -> (f64, bool) {
+        io.begin_packed(backend, max);
+        let t0 = std::time::Instant::now();
+        let built = gen_ && io.write_pools(backend, &t);
+        if !gen_ {
+            let (c, i, b) = pools::host(&seqs, kpool, block, n_pool, sentinel, pad);
+            io.write_i32(backend, cells, &c);
+            io.write_i32(backend, idxs, &i);
+            io.write_f32(backend, bias, &b);
+        }
+        io.flush(backend);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        io.finish(backend);
+        (ms, built)
+    };
+    let mut best = [f64::INFINITY; 2];
+    let mut built = false;
+    // A failed kernel launch falls back to host tables inside the build: count those too.
+    let fallbacks = pools::host_fallbacks();
+    for _ in 0..reps.max(2) {
+        for (k, gen_) in [false, true].into_iter().enumerate() {
+            let (ms, b) = pass(&mut io, backend, gen_);
+            best[k] = best[k].min(ms);
+            built |= b && gen_;
+        }
+    }
+    // Clear the tables, then build them on the device once more and read them back.
+    cells.set_i32(&vec![-7; n_pool]);
+    idxs.set_i32(&vec![-7; n_pool * kpool]);
+    bias.set_f32(&vec![-7.0; n_pool]);
+    let (_, last) = pass(&mut io, backend, true);
+    assert!(built && last, "the device did not build the pool tables");
+    assert_eq!(
+        pools::host_fallbacks(),
+        fallbacks,
+        "the pool table kernel failed to launch: host tables, not device-built"
+    );
+    let (c, i, b) = pools::host(&seqs, kpool, block, n_pool, sentinel, pad);
+    let got_b = bias.to_f32();
+    let differ = (cells.to_i32().iter().zip(&c))
+        .filter(|(x, y)| x != y)
+        .count()
+        + (idxs.to_i32().iter().zip(&i))
+            .filter(|(x, y)| x != y)
+            .count()
+        + (got_b.iter().zip(&b))
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+    (best[0], best[1], differ)
+}
+
 pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
     let mut h = vec![0u16; v.len()];
     // SAFETY: equal lengths.

@@ -1473,6 +1473,12 @@ pub trait InputSink {
     fn f32(&mut self, t: Tensor<'_>, values: &[f32]);
     /// All of `t`, any type.
     fn bytes(&mut self, t: Tensor<'_>, bytes: &[u8]);
+    /// A sparse-attention group's listed-pool tables, built on the device from the sequences'
+    /// block tables ([`crate::ggml::pinned_io::pools`]) if this sink can; false: nothing
+    /// written, the caller writes them.
+    fn pools(&mut self, _p: &crate::ggml::pinned_io::pools::PoolTables<'_, '_>) -> bool {
+        false
+    }
 }
 
 /// Sets every input right away ([`Tensor::set_i32`], [`Tensor::set_f32`]).

@@ -76,6 +76,7 @@ mod tp_overlap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::ggml::pinned_io::pools::{self, PoolSeq, PoolTables};
 use crate::ggml::{Context, Graph, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
@@ -789,7 +790,8 @@ fn ple_conv_rows<'a>(
     ctx.reshape_2d(conv.expect("kernel size >= 1"), width, nt * ns)
 }
 
-/// A group's sparse-attention tables, filled on the host each step. Positions in `pool_idxs`
+/// A group's sparse-attention tables, filled each step (the listed pools' on the device where
+/// the sink can, [`pools`]). Positions in `pool_idxs`
 /// and `tail_idxs` are in the sequence's attention span (its position), cells elsewhere are
 /// rows of the indexer cache.
 #[derive(Clone, Copy)]
@@ -891,22 +893,24 @@ impl<'a> QsaInputs<'a> {
         };
         let cell =
             |blocks: &[u32], p: usize| (blocks[p / block] as usize * block + p % block) as i32;
-        let mut pool_cells = Vec::with_capacity(sh.n_pool);
-        let mut pool_bias: Vec<f32> = Vec::with_capacity(sh.n_pool);
-        let mut pool_idxs = Vec::with_capacity(sh.n_pool * kpool);
         let mut new_idxs = Vec::with_capacity(sh.n_new * kpool);
         let mut new_rep: Vec<i64> = Vec::with_capacity(sh.n_new);
         let mut new_first = Vec::with_capacity(sh.n_new);
-        // Per sequence: its first listed pool.
+        // Per sequence: its first listed pool; and its listed pools (all its complete ones).
         let mut first_pool = Vec::with_capacity(g.seqs.len());
+        let mut listed = Vec::with_capacity(g.seqs.len());
+        let mut n_listed = 0;
         for s in &g.seqs {
-            first_pool.push(pool_cells.len());
+            first_pool.push(n_listed);
             let end = s.n_past + sh.n_tok;
-            for b in 0..end / kpool {
+            listed.push(PoolSeq {
+                blocks: s.blocks,
+                n_pools: end / kpool,
+            });
+            n_listed += end / kpool;
+            // The pools the step completes: those whose last member is at or past n_past.
+            for b in (s.n_past + 1).saturating_sub(kpool) / kpool..end / kpool {
                 let last = b * kpool + kpool - 1;
-                pool_cells.push(cell(s.blocks, last));
-                pool_bias.push(b as f32 * 1e-30);
-                pool_idxs.extend((0..kpool).map(|k| (b * kpool + k) as i32));
                 if last >= s.n_past {
                     new_idxs.extend((0..kpool).map(|k| cell(s.blocks, b * kpool + k)));
                     new_rep.push(cell(s.blocks, last) as i64);
@@ -914,11 +918,29 @@ impl<'a> QsaInputs<'a> {
                 }
             }
         }
-        assert!(pool_cells.len() < sh.n_pool && new_rep.len() <= sh.n_new);
+        assert!(n_listed < sh.n_pool && new_rep.len() <= sh.n_new);
         // Padding: listed pools read a scratch row (finite, never scored: masked); pool keys
         // to compute go to scratch rows of their own (so no two entries write one row).
         let pad = kv.scratch_cell(0) as i32;
-        pool_idxs.resize(sh.n_pool * kpool, sentinel);
+        // The listed pools' tables: built on the device from the block tables where the sink
+        // can (#1247), else here; the same bytes either way.
+        let tables = PoolTables {
+            cells: self.pool_cells,
+            idxs: self.pool_idxs,
+            bias: self.pool_bias,
+            kpool,
+            block,
+            sentinel,
+            pad,
+            seqs: &listed,
+        };
+        if !sink.pools(&tables) {
+            let (pool_cells, pool_idxs, pool_bias) =
+                pools::host(&listed, kpool, block, sh.n_pool, sentinel, pad);
+            sink.f32(self.pool_bias, &pool_bias);
+            sink.i32(self.pool_cells, &pool_cells);
+            sink.i32(self.pool_idxs, &pool_idxs);
+        }
         let n_pad = sh.n_new - new_rep.len();
         assert!(n_pad < QSA_SCRATCH, "too many padded pool updates");
         for j in 0..n_pad {
@@ -927,9 +949,6 @@ impl<'a> QsaInputs<'a> {
             new_rep.push(c as i64);
             new_first.push(0);
         }
-        pool_cells.resize(sh.n_pool, pad);
-        pool_bias.resize(sh.n_pool, 0.0);
-        sink.f32(self.pool_bias, &pool_bias);
         let mut new_pos = Vec::with_capacity(4 * sh.n_new);
         for _ in 0..4 {
             new_pos.extend(&new_first);
@@ -953,8 +972,6 @@ impl<'a> QsaInputs<'a> {
             }
         }
         let bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
-        sink.bytes(self.pool_cells, &bytes(&pool_cells));
-        sink.bytes(self.pool_idxs, &bytes(&pool_idxs));
         sink.bytes(self.pool_vis, &bytes(&vis));
         sink.bytes(self.tail_idxs, &bytes(&tail));
         sink.bytes(self.new_idxs, &bytes(&new_idxs));

@@ -473,6 +473,9 @@ pub struct Switches {
     /// A decode or verify step's and an MTP draft pass's small input copies as one kernel
     /// launch per stage ([`crate::ggml::pinned_io::pack::set_input_pack`]; on by default).
     pub input_pack: Option<bool>,
+    /// Sparse attention's listed-pool tables built on the device from the block tables where
+    /// inputs are packed ([`crate::ggml::pinned_io::pools::set_pool_gen`]; on by default).
+    pub qsa_pool_gen: Option<bool>,
     /// A decode or verify step's next stage queued while the stage before it computes
     /// ([`crate::model::core::Executor::set_launch_ahead`]; on by default).
     pub launch_ahead: Option<bool>,
@@ -656,6 +659,10 @@ impl Switches {
         set(
             self.input_pack,
             crate::ggml::pinned_io::pack::set_input_pack,
+        );
+        set(
+            self.qsa_pool_gen,
+            crate::ggml::pinned_io::pools::set_pool_gen,
         );
         set(self.dense_mv, crate::model::dense_mv::set_dense_mv);
         set(self.q8_mv, core::set_q8_mv);

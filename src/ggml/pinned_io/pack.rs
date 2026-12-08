@@ -54,6 +54,8 @@ pub(super) struct Piece {
 #[derive(Default, Debug)]
 pub(super) struct Pending {
     pub pieces: Vec<Piece>,
+    /// Listed-pool tables to build after the pieces ([`super::pools`]).
+    pub gens: Vec<super::pools::Gen>,
     /// Each write's device range `[start, end)`.
     ranges: Vec<(u64, u64)>,
 }
@@ -78,6 +80,12 @@ impl Pending {
         }
     }
 
+    /// Holds a build of listed-pool tables ([`super::pools`]).
+    pub fn push_gen(&mut self, g: super::pools::Gen) {
+        self.ranges.extend(g.ranges());
+        self.gens.push(g);
+    }
+
     /// Whether a write of `len` bytes into `dst` overlaps one held.
     pub fn overlaps(&self, dst: u64, len: usize) -> bool {
         let end = dst + len as u64;
@@ -85,11 +93,12 @@ impl Pending {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pieces.is_empty()
+        self.pieces.is_empty() && self.gens.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.pieces.clear();
+        self.gens.clear();
         self.ranges.clear();
     }
 }
