@@ -890,6 +890,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// LEGION_QSA_SCORES_TC=1.
     #[arg(long, help_heading = HEADING)]
     qsa_scores_tc: bool,
+    /// qwen4exp prompt steps on compute capability 8.0+ (GB10, Hopper, Ampere, Ada; Volta keeps
+    /// the exact kernel): the sparse-attention indexer's pool scores on the tensor cores
+    /// (mma.m16n8k16, queries split into F16 high and low parts, keys the cache's F16), about
+    /// 2.2x faster than the exact kernel at depth on a GB10 (+4% prefill at 225K on
+    /// Flash-Next). FP32-level, not ggml's bits: the pools picked can shift, so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    qsa_scores_mma: bool,
     /// qwen4exp prompt steps, Volta sparse-attention kernel (sm_70/75; sm_80+ GPUs run the
     /// mma.m16n8k16 kernel, which has none, and say so once): the hi and lo m8n8k4 products
     /// accumulate in chains across K steps (adapted from Strata-AC922), 17% faster at 32K. Opt-in:
@@ -1762,6 +1769,7 @@ impl SwitchArgs {
             expert_peer_share: self.expert_peer_share,
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
+            qsa_scores_mma: self.qsa_scores_mma.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),

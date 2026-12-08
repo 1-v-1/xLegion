@@ -261,25 +261,63 @@ pub fn scores_exact_fit(n_head: i64, head_dim: i64, tokens: i64) -> bool {
         && tokens >= 8
 }
 
+/// Whether [`scores_exact`] runs on the tensor cores ([`set_scores_mma`]).
+static SCORES_MMA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes [`scores_exact`] take its tensor-core kernel from now on where it can (`legion serve
+/// --qsa-scores-mma`, #1238): F16 keys read through the cells, on CUDA devices of compute
+/// capability 8.0 or newer (others keep the exact kernel). FP32-level, not ggml's bits.
+pub fn set_scores_mma(on: bool) {
+    SCORES_MMA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `dev` would run [`scores_exact`]'s tensor-core kernel (compute capability 8.0+ and
+/// code for it in the binary).
+#[cfg(feature = "cuda")]
+pub fn scores_mma_ok(dev: i32) -> bool {
+    // SAFETY: reads device attributes only.
+    unsafe { cuda::legion_qsa_scores_mma_ok(dev) == 1 }
+}
+
+/// Whether [`scores_exact`] can read pool keys from `pooled` in place (`cells` instead of a
+/// gathered copy, #1248): the indexer cache's F16 rows of 128 dims.
+pub fn scores_keys_in_place(pooled: Tensor<'_>) -> bool {
+    pooled.ty() == types::F16 && pooled.ne()[0] == SCORE_DIM && pooled.nb()[0] == 2
+}
+
 /// `add(lightning_indexer(q, keys, w, pool_mask(vis)), bias)` bit for bit as ggml computes it on
 /// CUDA for a prompt chunk (its tile kernel: keys rounded to F16, each head's dot product an FMA
 /// chain over the dims in order, then `score += relu(qk) · w_h` over the heads in order, plus
 /// the mask, plus the bias), in one op: no mask tensor, no separate add, more of the products
-/// per thread. Shapes as [`scores`], `bias` F32 `[n_pool]`.
+/// per thread. Shapes as [`scores`], `bias` F32 `[n_pool]`. With `cells` (I32 `[n_pool]`, #1248)
+/// `keys` is F16 `[128, rows]` ([`scores_keys_in_place`]) and pool j's key is row `cells[j]`,
+/// read in place: the same bits as ggml's F32 `get_rows` copy (the kernel rounds that copy back
+/// to the same F16 values), without the copy. With `cells`, `prompt` (a prompt group's tokens,
+/// not a decode or verify step's) and [`set_scores_mma`] on, CUDA devices of compute
+/// capability 8.0+ take the products on the tensor cores instead (#1238): FP32-level (queries
+/// split into F16 high and low parts), not ggml's bits; the CPU op stays exact.
+#[allow(clippy::too_many_arguments)]
 pub fn scores_exact<'a>(
     ctx: &'a Context,
     q: Tensor<'a>,
     keys: Tensor<'a>,
+    cells: Option<Tensor<'a>>,
     w: Tensor<'a>,
     vis: Tensor<'a>,
     bias: Tensor<'a>,
+    prompt: bool,
 ) -> Tensor<'a> {
-    let (n_pool, ng) = (keys.ne()[2], q.ne()[2]);
-    ctx.external(
+    let n_pool = cells.map_or(keys.ne()[2], |c| c.ne()[0]);
+    let ng = q.ne()[2];
+    let mut args = vec![q, keys, w, vis, bias];
+    args.extend(cells);
+    let mma = prompt && cells.is_some() && SCORES_MMA.load(std::sync::atomic::Ordering::Relaxed);
+    ctx.external_with(
         &SCORES_EXACT,
         types::F32,
         [n_pool, ng, 1, 1],
-        &[q, keys, w, vis, bias],
+        &args,
+        &[cells.is_some() as i32, mma as i32],
     )
 }
 
@@ -288,6 +326,8 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4));
+        let [has_cells, ..] = crate::ggml::external_params(dst);
+        let cells = (has_cells != 0).then(|| src(5));
         let (d, n_head, ng) = (q.ne[0] as usize, q.ne[1] as usize, q.ne[2] as usize);
         let n_pool = dst.ne[0] as usize;
         let row = |base: *const u8, off: usize, n: usize| {
@@ -304,8 +344,14 @@ unsafe fn cpu_scores_exact(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 n_pool,
             );
             for (j, o) in out.iter_mut().enumerate() {
-                key.copy_from_slice(row(keys.data as *const u8, j * keys.nb[2], d));
-                round_f16(&mut key);
+                if let Some(c) = cells {
+                    let r = at_i32(c.data as *const u8, j) as usize;
+                    let at = (keys.data as *const u8).add(r * keys.nb[1]) as *const u16;
+                    ffi::ggml_fp16_to_fp32_row(at, key.as_mut_ptr(), d as i64);
+                } else {
+                    key.copy_from_slice(row(keys.data as *const u8, j * keys.nb[2], d));
+                    round_f16(&mut key);
+                }
                 let mut score = 0f32;
                 for (h, &wh) in wt.iter().enumerate() {
                     let qh = row(q.data as *const u8, t * q.nb[2] + h * q.nb[1], d);
@@ -332,7 +378,15 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
     unsafe {
         let src = |i: usize| &*dst.src[i];
         let (q, keys, w, vis, bias) = (src(0), src(1), src(2), src(3), src(4));
-        if q.ne[0] != SCORE_DIM || q.ne[1] != SCORE_HEADS || q.nb[0] != 4 || keys.nb[0] != 4 {
+        let [has_cells, mma, ..] = crate::ggml::external_params(dst);
+        let cells = (has_cells != 0).then(|| src(5));
+        let key_nb0 = if cells.is_some() { 2 } else { 4 };
+        if q.ne[0] != SCORE_DIM
+            || q.ne[1] != SCORE_HEADS
+            || q.nb[0] != 4
+            || keys.nb[0] != key_nb0
+            || keys.ne[0] != SCORE_DIM
+        {
             return Err(format!(
                 "qsa_scores_exact: {} heads of {} dims (the kernel takes {SCORE_HEADS} of {SCORE_DIM})",
                 q.ne[1], q.ne[0]
@@ -342,8 +396,12 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             q: q.data as *const f32,
             q_nb1: q.nb[1] as i64,
             q_nb2: q.nb[2] as i64,
-            keys: keys.data as *const f32,
-            k_nb: keys.nb[2] as i64,
+            keys: keys.data as *const c_void,
+            k_nb: if cells.is_some() {
+                keys.nb[1]
+            } else {
+                keys.nb[2]
+            } as i64,
             w: w.data as *const f32,
             w_nb1: w.nb[1] as i64,
             vis: vis.data as *const i32,
@@ -352,6 +410,8 @@ unsafe fn cuda_scores_exact(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resu
             dst_nb1: dst.nb[1] as i64,
             n_pool: dst.ne[0] as i32,
             ng: dst.ne[1] as i32,
+            cells: cells.map_or(std::ptr::null(), |c| c.data as *const i32),
+            mma,
         };
         launched(
             "qsa_scores_exact",
@@ -1894,7 +1954,7 @@ mod cuda {
         pub q: *const f32,
         pub q_nb1: i64,
         pub q_nb2: i64,
-        pub keys: *const f32,
+        pub keys: *const c_void,
         pub k_nb: i64,
         pub w: *const f32,
         pub w_nb1: i64,
@@ -1904,6 +1964,8 @@ mod cuda {
         pub dst_nb1: i64,
         pub n_pool: i32,
         pub ng: i32,
+        pub cells: *const i32,
+        pub mma: i32,
     }
 
     #[repr(C)]
@@ -1942,6 +2004,7 @@ mod cuda {
         pub fn legion_qsa_scores_launch(p: *const Scores, stream: *mut c_void) -> i32;
         pub fn legion_qsa_scores_sm7x() -> i32;
         pub fn legion_qsa_attn_mma256(dev: i32) -> i32;
+        pub fn legion_qsa_scores_mma_ok(dev: i32) -> i32;
         pub fn legion_qsa_pool_mask_launch(p: *const PoolMask, stream: *mut c_void) -> i32;
         pub fn legion_qsa_select_launch(p: *const Select, stream: *mut c_void) -> i32;
         pub fn legion_qsa_attn_launch(p: *const Attn, stream: *mut c_void) -> i32;

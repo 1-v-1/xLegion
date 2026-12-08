@@ -1005,7 +1005,7 @@ fn scores_exact_case(
     let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
     let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
     let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
-    let op = scores_exact(&ctx, q, keys, w, vis, bias).as_output();
+    let op = scores_exact(&ctx, q, keys, None, w, vis, bias, false).as_output();
     let mask = pool_mask(&ctx, vis, n_pool);
     let reference = ctx
         .add(ctx.lightning_indexer(q, keys, w, mask), bias)
@@ -1039,6 +1039,47 @@ fn scores_exact_case(
     };
     let (t_op, t_ref) = (time(&g_op), time(&g_ref));
     (op.to_f32(), reference.to_f32(), t_op, t_ref)
+}
+
+/// [`scores_exact`] reading F16 keys through the cells (#1248) gives the bits of the op on
+/// their F32 `get_rows` copy, on the CPU (on CUDA: `legion qsa-bench --scores-prompt`).
+#[test]
+fn scores_exact_cells_match_f32_copy() {
+    let (d, nh, ng, n_pool, rows) = (128i64, 4i64, 24i64, 70i64, 300i64);
+    let ctx = Context::new(32, 32);
+    let idx = ctx.new_tensor(types::F16, &[2 * d, rows]).as_input();
+    let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]).as_input();
+    let cells = ctx.new_tensor(types::I32, &[n_pool]).as_input();
+    let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
+    let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
+    let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
+    let copy = ctx.reshape_3d(ctx.get_rows(pooled, cells), d, 1, n_pool);
+    let a = scores_exact(&ctx, q, copy, None, w, vis, bias, false).as_output();
+    let b = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false).as_output();
+    let mut g = ctx.new_graph(32);
+    g.expand(a);
+    g.expand(b);
+    let mut backend = cpu();
+    ctx.alloc_graph(&g, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    idx.set_bytes(&f16_bytes(&noise((2 * d * rows) as usize, 7)));
+    q.set_f32(&noise((d * nh * ng) as usize, 8));
+    let c: Vec<i32> = (0..n_pool).map(|j| ((j * 37 + 11) % rows) as i32).collect();
+    cells.set_bytes(&bytes(&c));
+    w.set_f32(&vec![1.0 / (d as f32).sqrt(); (nh * ng) as usize]);
+    let v: Vec<i32> = (0..ng)
+        .flat_map(|t| [(t % 5) as i32, (n_pool - 2 * t) as i32])
+        .collect();
+    vis.set_bytes(&bytes(&v));
+    bias.set_f32(&(0..n_pool).map(|j| j as f32 * 1e-3).collect::<Vec<_>>());
+    backend.compute(&g).unwrap();
+    let (a, b) = (a.to_f32(), b.to_f32());
+    assert!(a.iter().any(|x| x.is_finite()) && a.iter().any(|x| x.is_infinite()));
+    assert!(
+        a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+        "in place vs F32 copy"
+    );
 }
 
 #[cfg(feature = "cuda")]
@@ -1437,4 +1478,27 @@ fn cpu_scores_dec_reads_cells_and_masks() {
             assert_eq!(got[t * n_pool as usize + j], want, "token {t} pool {j}");
         }
     }
+}
+
+/// `--qsa-scores-mma` asks for the tensor-core scores only for prompt groups with keys read
+/// through the cells: decode and verify steps (`prompt` false) keep the exact kernel (#1238).
+#[test]
+fn scores_exact_mma_only_for_prompts() {
+    let (d, nh, ng, n_pool, rows) = (128i64, 4i64, 8i64, 70i64, 300i64);
+    let ctx = Context::new(32, 32);
+    let idx = ctx.new_tensor(types::F16, &[2 * d, rows]);
+    let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]);
+    let cells = ctx.new_tensor(types::I32, &[n_pool]);
+    let w = ctx.new_tensor(types::F32, &[nh, ng]);
+    let vis = ctx.new_tensor(types::I32, &[2, ng]);
+    let bias = ctx.new_tensor(types::F32, &[n_pool]);
+    // SAFETY: nodes of this live context.
+    let mma = |t: Tensor<'_>| unsafe { crate::ggml::external_params(&*t.raw())[1] };
+    set_scores_mma(true);
+    let decode = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false);
+    let prompt = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    set_scores_mma(false);
+    let off = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    assert_eq!((mma(decode), mma(prompt), mma(off)), (0, 1, 0));
 }

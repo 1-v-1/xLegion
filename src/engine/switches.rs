@@ -332,6 +332,9 @@ pub struct Switches {
     /// qwen4exp's indexer scores on Volta's tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_tc`]).
     pub qsa_scores_tc: Option<bool>,
+    /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
+    /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
+    pub qsa_scores_mma: Option<bool>,
     /// qwen4exp's Volta prompt kernel accumulating in chains
     /// ([`crate::model::qwen4::qsa_attn::set_attn_chain`]).
     pub qsa_attn_chain: Option<bool>,
@@ -842,6 +845,7 @@ impl Switches {
             expert_mv::peer::set_ctas(n);
         }
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
+        set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
         set(self.qsa_pick_all, qsa_attn::set_pick_all);
         set(self.hc_mix, qwen4::hc::set_mix_op);

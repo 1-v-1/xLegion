@@ -56,6 +56,12 @@ pub struct QsaBenchArgs {
     /// and the CPU rule.
     #[arg(long, value_delimiter = ',')]
     scores_dec: Vec<usize>,
+    /// Instead of the attention kernels: a prompt chunk's indexer scores (--tokens tokens) over
+    /// these many pools (comma separated): ggml's chain, the exact op on an F32 copy of the keys,
+    /// in place (#1248) and on the tensor cores (#1238, sm_80+), timed; the exact ones checked
+    /// bit for bit, the tensor-core one's score error and top-512 picks against them.
+    #[arg(long, value_delimiter = ',')]
+    scores_prompt: Vec<usize>,
 }
 
 #[cfg(feature = "cuda")]
@@ -78,6 +84,55 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             }
         }
         anyhow::ensure!(differ == 0, "{differ} decode score entries differ");
+        return Ok(());
+    }
+    if !args.scores_prompt.is_empty() {
+        anyhow::ensure!(
+            args.tokens > 0,
+            "--scores-prompt needs --tokens of at least 1"
+        );
+        let mut differ = 0;
+        for &n in &args.scores_prompt {
+            anyhow::ensure!(n >= 512, "--scores-prompt {n}: at least 512 pools");
+            let r = qsa_bench::scores_prompt_ms(
+                &mut gpu,
+                n,
+                args.tokens,
+                512,
+                args.reps,
+                n * args.tokens <= 1 << 22,
+            );
+            println!(
+                "prompt scores: {n} pools x {} tokens: ggml chain {:.3} ms, exact on F32 copy \
+                 {:.3} ms, exact in place {:.3} ms, mma {:.3} ms{}; bits: copy vs chain {} \
+                 differ, in place vs copy {} differ, CPU vs CUDA {}; mma: {} entries differ, \
+                 error max {:.2e} mean {:.2e} of the row's largest |score|, top-512 overlap \
+                 mean {:.5} min {:.4}, {} of {} rows the same picks",
+                args.tokens,
+                r.chain_ms,
+                r.copy_ms,
+                r.in_place_ms,
+                r.mma_ms,
+                if r.mma_ran {
+                    ""
+                } else {
+                    " (MMA unavailable; exact kernel used)"
+                },
+                r.copy_differ,
+                r.in_place_differ,
+                r.cpu_differ
+                    .map_or("not checked".to_string(), |d| format!("{d} differ")),
+                r.mma_differ,
+                r.mma_max_rel,
+                r.mma_mean_rel,
+                r.overlap_mean,
+                r.overlap_min,
+                r.rows_same,
+                args.tokens
+            );
+            differ += r.copy_differ + r.in_place_differ + r.cpu_differ.unwrap_or(0);
+        }
+        anyhow::ensure!(differ == 0, "{differ} exact prompt score entries differ");
         return Ok(());
     }
     if !args.topk.is_empty() {

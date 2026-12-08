@@ -191,10 +191,18 @@ int legion_qsa_topk_launch(const legion_qsa_topk * p, void * stream);
 // adds it (0 or -inf, from vis instead of an F16 mask tensor) and then the pool bias (ggml's
 // add): score[t][j] = (s + m) + bias[j]. More work per thread than ggml's kernel (a 64 x 64
 // tile of tokens and pools per CTA, 4 x 4 per thread), and no mask or bias pass of its own.
+// With `cells` (#1248) the keys are the indexer cache's F16 rows, pool j's at keys + cells[j] *
+// k_nb, read in place: the same bits as ggml's F32 copy of them (rounding an F16 value's F32
+// copy to F16 gives it back), without the copy.
+//
+// `mma` (#1238, `legion serve --qsa-scores-mma`, F16 cells only, sm_80+ with code for it):
+// qsa_scores_mma_kernel instead, the products on mma.m16n8k16 (each query row scaled by a power
+// of two and split into F16 hi + lo, every 16-dim step's products from a zero fragment added to
+// F32 totals): FP32-level, not ggml's bits, so the pools picked can shift. Ignored elsewhere.
 struct legion_qsa_scores_exact {
     const float * q;  // [128][4][ng]: head h of token t at q + t * q_nb2 + h * q_nb1 (bytes)
     int64_t q_nb1, q_nb2;
-    const float * keys;  // [128][n_pool]: pool j at keys + j * k_nb (bytes)
+    const void * keys;  // F32 [128][n_pool]: pool j at keys + j * k_nb (bytes); F16 with cells
     int64_t k_nb;
     const float * w;  // [4][ng]: token t at w + t * w_nb1 (bytes)
     int64_t w_nb1;
@@ -203,9 +211,15 @@ struct legion_qsa_scores_exact {
     float * dst;          // [n_pool][ng]: token t at dst + t * dst_nb1 (bytes)
     int64_t dst_nb1;
     int32_t n_pool, ng;
+    const int32_t * cells;  // [n_pool], or null (F32 keys, one row a pool)
+    int32_t mma;
 };
 
 int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * stream);
+
+// 1 when device `dev` takes qsa_scores_mma_kernel (compute capability 8.0 or newer and code for
+// it in the binary).
+int legion_qsa_scores_mma_ok(int dev);
 
 // qsa_scores_dec (#1245): a decode step's pool scores (fewer tokens than ggml's 8-token tile)
 // bit for bit as ggml computes add(lightning_indexer(q, get_rows(cache, cells), w, mask), bias)
@@ -1955,14 +1969,46 @@ __global__ void __launch_bounds__(TK_T) topk_wide_kernel(legion_qsa_topk p) {
 // ---- qsa_scores_exact (see the declaration). A CTA: 64 tokens x 64 pools, 256 threads as 16
 // token groups x 16 pool groups; a thread: tokens tg * 4 + i, pools pg + 16 j (i, j < 4), all 4
 // heads. The dims stream through shared memory 32 at a time: queries F32, keys as ggml's tile
-// kernel holds them (F16, widened on use).
+// kernel holds them (F16, widened on use). F16C: the keys are F16 rows read through p.cells.
 
 constexpr int SX_T = 64, SX_P = 64, SX_DC = 32;  // tokens, pools, dims per chunk
 constexpr int SX_H = 4, SX_D = 128;
 
-__global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores_exact p) {
+// 16 bytes of an F16 key row (src, or zeros when null) to 4 half2 of a padded ks row (4-byte
+// aligned, so 4 copies of 4 bytes), by cp.async as one commit group. sm_80+ only.
+__device__ __forceinline__ void scores_keys_async(half2 * dst, const char * src, const void * any) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const bool ok = src != nullptr;
+    const char * s = ok ? src : (const char *) any;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const uint32_t d = (uint32_t) __cvta_generic_to_shared(dst + k);
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(d), "l"(s + 4 * k), "r"(ok ? 4 : 0));
+    }
+    cp_async_commit();
+#endif
+}
+
+// Two CTAs an SM on sm_80+ (128 registers a thread): without the hint the build made code with
+// the same 128 registers that ran ~20% slower on the GB10 (#1268). Volta keeps its own budget.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#define SX_BOUNDS __launch_bounds__(256)
+#else
+#define SX_BOUNDS __launch_bounds__(256, 2)
+#endif
+// sm_80+ double-buffers the F16 keys with cp.async (#1268); older targets load them in place.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#define SX_KDB_ARCH true
+#else
+#define SX_KDB_ARCH false
+#endif
+
+template <bool F16C>
+__global__ void SX_BOUNDS qsa_scores_exact_kernel(legion_qsa_scores_exact p) {
+    constexpr bool KDB = F16C && SX_KDB_ARCH;  // keys double-buffered by cp.async
     __shared__ float2 qs[SX_T][SX_H][SX_DC / 2];     // 32 KB
-    __shared__ half2 ks[SX_P][SX_DC / 2 + 1];        // padded: pool rows in distinct banks
+    // padded: pool rows in distinct banks; KDB: two halves, one loading
+    __shared__ half2 ks[KDB ? 2 : 1][SX_P][SX_DC / 2 + 1];
     const int t0 = blockIdx.y * SX_T, j0 = blockIdx.x * SX_P;
     const int tid = threadIdx.x, pg = tid % 16, tg = tid / 16;
 
@@ -1993,7 +2039,22 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
         }
     }
     if (any) {
+        // F16C (#1268): thread tid copies dims 8 (tid % 4) .. + 7 of every chunk of pool row tid / 4,
+        // so it looks the row's cell up once. On sm_80+ the next chunk's keys go to the other half
+        // of ks by cp.async while this chunk's products run; the in-place read was a cell -> key
+        // chain per chunk, slower than the F32 copy past ~200K pools. Same values, same products.
+        const char * krow = nullptr;
+        if constexpr (F16C) {
+            const int r = tid / 4;
+            if (j0 + r < p.n_pool) {
+                krow = (const char *) p.keys + (int64_t) __ldg(p.cells + j0 + r) * p.k_nb + (tid % 4) * 8 * sizeof(__half);
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            scores_keys_async(&ks[0][r][(tid % 4) * 4], krow, p.keys);
+#endif
+        }
         for (int c0 = 0; c0 < SX_D; c0 += SX_DC) {
+            const int kb = KDB ? (c0 / SX_DC) & 1 : 0;
             __syncthreads();
             // Queries: 64 tokens x 4 heads x 32 dims as float4s; tokens past ng are zero.
             for (int i = tid; i < SX_T * SX_H * (SX_DC / 4); i += 256) {
@@ -2007,14 +2068,35 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
                 qs[t][h][2 * c4 + 1] = make_float2(v.z, v.w);
             }
             // Keys rounded to F16 as ggml's tile kernel stages them; pools past n_pool are zero.
-            for (int i = tid; i < SX_P * (SX_DC / 4); i += 256) {
-                const int c4 = i % (SX_DC / 4), r = i / (SX_DC / 4);
-                float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (j0 + r < p.n_pool) {
-                    v = *(const float4 *) ((const char *) p.keys + (int64_t) (j0 + r) * p.k_nb + (c0 + 4 * c4) * sizeof(float));
+            if constexpr (F16C) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                if (c0 + SX_DC < SX_D) {
+                    scores_keys_async(&ks[kb ^ 1][tid / 4][(tid % 4) * 4], krow ? krow + (c0 + SX_DC) * sizeof(__half) : nullptr, p.keys);
+                    cp_async_wait<1>();
+                } else {
+                    cp_async_wait<0>();
                 }
-                ks[r][2 * c4]     = __floats2half2_rn(v.x, v.y);
-                ks[r][2 * c4 + 1] = __floats2half2_rn(v.z, v.w);
+#else
+                uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+                if (krow != nullptr) {
+                    raw = *(const uint4 *) (krow + c0 * sizeof(__half));
+                }
+                half2 * kd = &ks[0][tid / 4][(tid % 4) * 4];
+                kd[0] = *(const half2 *) &raw.x;
+                kd[1] = *(const half2 *) &raw.y;
+                kd[2] = *(const half2 *) &raw.z;
+                kd[3] = *(const half2 *) &raw.w;
+#endif
+            } else {
+                for (int i = tid; i < SX_P * (SX_DC / 4); i += 256) {
+                    const int c4 = i % (SX_DC / 4), r = i / (SX_DC / 4);
+                    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (j0 + r < p.n_pool) {
+                        v = *(const float4 *) ((const char *) p.keys + (int64_t) (j0 + r) * p.k_nb + (c0 + 4 * c4) * sizeof(float));
+                    }
+                    ks[0][r][2 * c4]     = __floats2half2_rn(v.x, v.y);
+                    ks[0][r][2 * c4 + 1] = __floats2half2_rn(v.z, v.w);
+                }
             }
             __syncthreads();
 #pragma unroll 4
@@ -2022,7 +2104,7 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
                 float2 kv[4];
 #pragma unroll
                 for (int j = 0; j < 4; j++) {
-                    kv[j] = __half22float2(ks[pg + 16 * j][c]);
+                    kv[j] = __half22float2(ks[kb][pg + 16 * j][c]);
                 }
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
@@ -2064,6 +2146,292 @@ __global__ void __launch_bounds__(256) qsa_scores_exact_kernel(legion_qsa_scores
             out[jj] = (score + m) + p.bias[jj];
         }
     }
+}
+
+// ---- qsa_scores_mma_kernel (#1238; legion_qsa_scores_exact with mma, see the declaration).
+// A CTA: 32 tokens, their queries (all 4 heads, all 128 dims) staged once in shared memory as F16
+// hi + lo halves of the row times a power of two that puts its largest value near 2^14 (exact;
+// the lo halves stay out of F16's subnormal range, as attn_mma_kernel does), then pool tiles of
+// 128 (every gridDim.x-th tile of those its tokens can see), their F16 keys gathered through the
+// cells 32 dims at a time by a two-stage cp.async ring. 8 warps: warp w takes tokens 16 (w & 1)
+// .. + 15 and pools 32 (w >> 1) .. + 31 of a tile, all 4 heads (4 m-tiles of the same tokens, so a
+// thread holds the 4 heads' sums of each of its (token, pool) pairs and adds them up in place).
+// The tensor cores of sm_12x truncate when they add into an accumulator (see sm80/qsa_attn.cuh),
+// so each 16-dim step's hi and lo products start from a zero fragment and go to the F32 totals
+// with ordinary adds. Then, as ggml: score = sum over h in order of relu(qk_h) * w_h (FMAs),
+// (score + mask) + bias.
+
+constexpr int SM_T = 32, SM_P = 128, SM_DC = 32;  // tokens, pools a tile, dims a key stage
+constexpr int SM_QR = SX_D + 8, SM_KR = SM_DC + 8;  // halves a staged row (banks spread)
+
+struct ScoresMmaSmem {
+    __half qh[SX_H][SM_T][SM_QR];
+    __half ql[SX_H][SM_T][SM_QR];
+    __half k[2][SM_P][SM_KR];
+    float qdown[SM_T][SX_H];
+    float w[SM_T][SX_H];
+    int first[SM_T], end[SM_T];
+    int lo, hi;  // pools any of the CTA's tokens can see: [lo, hi)
+};
+
+__global__ void __launch_bounds__(256) qsa_scores_mma_kernel(legion_qsa_scores_exact p) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    ScoresMmaSmem & S = *reinterpret_cast<ScoresMmaSmem *>(smem_raw);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int gid = lane >> 2, tig = lane & 3, tw = warp & 1, pw = warp >> 1;
+    const int t0 = blockIdx.y * SM_T;
+
+    // Tokens: visible pools, weights, and the CTA's union of visible pools.
+    if (warp == 0) {
+        const int t = t0 + lane;
+        int f = 0, e = 0;
+        if (t < p.ng) {
+            f = p.vis[2 * t];
+            e = p.vis[2 * t + 1];
+            const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                S.w[lane][h] = w[h];
+            }
+        } else {
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                S.w[lane][h] = 0.0f;
+            }
+        }
+        S.first[lane] = f;
+        S.end[lane] = e;
+        int lo = f < e ? max(f, 0) : INT_MAX, hi = f < e ? min(e, p.n_pool) : 0;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, o));
+            hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
+        }
+        if (lane == 0) {
+            S.lo = lo;
+            S.hi = hi;
+        }
+    }
+    // Queries: warp w stages rows (h, token) 16w .. 16w + 15, a lane 4 dims of each.
+    for (int r = warp * 16; r < warp * 16 + 16; r++) {
+        const int h = r / SM_T, tt = r % SM_T, t = t0 + tt;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (t < p.ng) {
+            v = *(const float4 *) ((const char *) p.q + (int64_t) t * p.q_nb2 + h * p.q_nb1 + lane * 16);
+        }
+        float qm = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+        }
+        int qe = 0;
+        if (qm > 0.0f) {
+            frexpf(qm, &qe);  // qm < 2^qe
+        }
+        const float up = ldexpf(1.0f, 14 - qe);
+        const float x[4] = {v.x * up, v.y * up, v.z * up, v.w * up};
+        __half hi[4], lo[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            hi[i] = __float2half_rn(x[i]);
+            lo[i] = __float2half_rn(x[i] - __half2float(hi[i]));
+        }
+        *(uint2 *) &S.qh[h][tt][lane * 4] = make_uint2(pack_h2(__half2float(hi[0]), __half2float(hi[1])),
+                                                       pack_h2(__half2float(hi[2]), __half2float(hi[3])));
+        *(uint2 *) &S.ql[h][tt][lane * 4] = make_uint2(pack_h2(__half2float(lo[0]), __half2float(lo[1])),
+                                                       pack_h2(__half2float(lo[2]), __half2float(lo[3])));
+        if (lane == 0) {
+            S.qdown[tt][h] = t < p.ng ? ldexpf(1.0f, qe - 14) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const int n_tiles = (p.n_pool + SM_P - 1) / SM_P;
+    const int vlo = S.lo < S.hi ? S.lo / SM_P : 0, vhi = S.lo < S.hi ? (S.hi + SM_P - 1) / SM_P : 0;
+    const int step = gridDim.x, bx = blockIdx.x;
+
+    // This CTA's tiles no token of it sees: (0 + -inf) + bias, as the exact kernel's.
+    for (int ti = bx; ti < n_tiles; ti += step) {
+        if (ti >= vlo && ti < vhi) {
+            continue;
+        }
+        for (int i = tid; i < SM_T * SM_P; i += 256) {
+            const int tt = i / SM_P, j = ti * SM_P + i % SM_P, t = t0 + tt;
+            if (t < p.ng && j < p.n_pool) {
+                float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+                out[j] = (0.0f + -INFINITY) + p.bias[j];
+            }
+        }
+    }
+
+    // The visible tiles this CTA takes, 4 key stages each.
+    const int v0 = vlo + ((bx - vlo % step) % step + step) % step;
+    const int nv = v0 < vhi ? (vhi - v0 + step - 1) / step : 0;
+    const int n_it = nv * (SX_D / SM_DC);
+    auto issue = [&](int it, int st) {
+        const int ti = v0 + (it / (SX_D / SM_DC)) * step, c0 = (it % (SX_D / SM_DC)) * SM_DC;
+        const int pc = tid & 3;
+#pragma unroll
+        for (int r = tid >> 2; r < SM_P; r += 64) {
+            const int j = ti * SM_P + r;
+            const bool valid = j < p.n_pool;
+            const char * src = (const char *) p.keys;
+            if (valid) {
+                src += (int64_t) __ldg(p.cells + j) * p.k_nb + (c0 + pc * 8) * sizeof(__half);
+            }
+            cp_async16(&S.k[st][r][pc * 8], src, valid);
+        }
+        cp_async_commit();
+    };
+    if (n_it > 0) {
+        issue(0, 0);
+    }
+    float acc[SX_H][4][4];
+    for (int it = 0, st = 0; it < n_it; it++, st ^= 1) {
+        const int c0 = (it % (SX_D / SM_DC)) * SM_DC;
+        if (c0 == 0) {
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+#pragma unroll
+                for (int nt = 0; nt < 4; nt++) {
+                    acc[h][nt][0] = acc[h][nt][1] = acc[h][nt][2] = acc[h][nt][3] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();  // every warp is done with the other stage
+        if (it + 1 < n_it) {
+            issue(it + 1, st ^ 1);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < SM_DC; ks += 16) {
+            uint32_t b[4][2];
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++) {
+                const __half * kr = &S.k[st][pw * 32 + nt * 8 + gid][ks + 2 * tig];
+                b[nt][0] = *reinterpret_cast<const uint32_t *>(kr);
+                b[nt][1] = *reinterpret_cast<const uint32_t *>(kr + 8);
+            }
+            const int kd = c0 + ks + 2 * tig;
+#pragma unroll
+            for (int h = 0; h < SX_H; h++) {
+                uint32_t ah[4], al[4];
+                const int r0 = tw * 16 + gid;
+                ah[0] = *reinterpret_cast<const uint32_t *>(&S.qh[h][r0][kd]);
+                ah[1] = *reinterpret_cast<const uint32_t *>(&S.qh[h][r0 + 8][kd]);
+                ah[2] = *reinterpret_cast<const uint32_t *>(&S.qh[h][r0][kd + 8]);
+                ah[3] = *reinterpret_cast<const uint32_t *>(&S.qh[h][r0 + 8][kd + 8]);
+                al[0] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0][kd]);
+                al[1] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0 + 8][kd]);
+                al[2] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0][kd + 8]);
+                al[3] = *reinterpret_cast<const uint32_t *>(&S.ql[h][r0 + 8][kd + 8]);
+#pragma unroll
+                for (int nt = 0; nt < 4; nt++) {
+                    float tg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    mma16816(tg, ah, b[nt]);
+                    mma16816(tg, al, b[nt]);
+#pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        acc[h][nt][e] += tg[e];
+                    }
+                }
+            }
+        }
+        if (c0 + SM_DC == SX_D) {
+            // The tile's scores: c0 / c1 are row gid (token), c2 / c3 row gid + 8; columns
+            // 2 tig, 2 tig + 1 of the n-tile (pools).
+            const int ti = v0 + (it / (SX_D / SM_DC)) * step;
+#pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const int tt = tw * 16 + gid + 8 * half, t = t0 + tt;
+                if (t >= p.ng) {
+                    continue;
+                }
+                const int first = S.first[tt], end = S.end[tt];
+                float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+#pragma unroll
+                for (int nt = 0; nt < 4; nt++) {
+#pragma unroll
+                    for (int e = 0; e < 2; e++) {
+                        const int j = ti * SM_P + pw * 32 + nt * 8 + 2 * tig + e;
+                        if (j >= p.n_pool) {
+                            continue;
+                        }
+                        float score = 0.0f;
+#pragma unroll
+                        for (int h = 0; h < SX_H; h++) {
+                            score = fmaf(fmaxf(acc[h][nt][2 * half + e] * S.qdown[tt][h], 0.0f), S.w[tt][h], score);
+                        }
+                        const float m = j >= first && j < end ? 0.0f : -INFINITY;
+                        out[j] = (score + m) + p.bias[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Whether device `dev` takes qsa_scores_mma_kernel: compute capability 8.0 or newer and sm_80+
+// code for the kernel in the binary (its MMA is a trap elsewhere). Sets its shared memory limit.
+// Decided once per device.
+bool scores_mma_on(int dev) {
+    static std::atomic<int> state[64];  // per device: 0 unknown, 1 yes, 2 no
+    if (dev < 0 || dev >= 64) {
+        return false;
+    }
+    int s = state[dev].load(std::memory_order_acquire);
+    if (s == 0) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        int cur = -1;
+        const bool moved = cudaGetDevice(&cur) == cudaSuccess && cur != dev &&
+                           cudaSetDevice(dev) == cudaSuccess;
+        cudaFuncAttributes a{};
+        bool ok = major >= 8 && cudaFuncGetAttributes(&a, qsa_scores_mma_kernel) == cudaSuccess &&
+                  a.binaryVersion >= 80 && a.ptxVersion >= 80;
+        ok = ok && cudaFuncSetAttribute(qsa_scores_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        (int) sizeof(ScoresMmaSmem)) == cudaSuccess;
+        if (moved) {
+            cudaSetDevice(cur);
+        }
+        (void) cudaGetLastError();
+        s = ok ? 1 : 2;
+        state[dev].store(s, std::memory_order_release);
+    }
+    return s == 1;
+}
+
+// qsa_scores_mma_kernel's grid: token tiles x splits of the pool tiles. A split re-stages its
+// tokens' queries; more splits even out the waves. Picks the splits (1-16, at most the pool
+// tiles) with the fewest waves of CTAs per split, i.e. the least time if every CTA's work is
+// 1 / splits of its tokens' row.
+int scores_mma_splits(int dev, int token_tiles, int pool_tiles) {
+    static std::atomic<int> slots_of[64];  // per device: CTAs resident at once, +1
+    int slots = dev >= 0 && dev < 64 ? slots_of[dev].load(std::memory_order_acquire) - 1 : -1;
+    if (slots < 0) {
+        int sms = 1, per = 1;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, qsa_scores_mma_kernel, 256, sizeof(ScoresMmaSmem));
+        (void) cudaGetLastError();
+        slots = max(sms * max(per, 1), 1);
+        if (dev >= 0 && dev < 64) {
+            slots_of[dev].store(slots + 1, std::memory_order_release);
+        }
+    }
+    int best = 1;
+    double best_cost = 1e30;
+    for (int s = 1; s <= min(16, max(pool_tiles, 1)); s++) {
+        const double waves = (double) ((token_tiles * s + slots - 1) / slots);
+        const double cost = waves / s;
+        if (cost < best_cost - 1e-9) {
+            best = s;
+            best_cost = cost;
+        }
+    }
+    return best;
 }
 
 // ---- qsa_scores_dec (see the declaration). A CTA: 8 warps x 8 pools of one token (ggml's
@@ -2229,9 +2597,25 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
         p->k_nb % 16 != 0 || (p->ng + SX_T - 1) / SX_T > 65535) {
         return 1;
     }
+    int dev = -1;
+    if (p->mma && p->cells != nullptr && cudaGetDevice(&dev) == cudaSuccess && scores_mma_on(dev)) {
+        const int token_tiles = (p->ng + SM_T - 1) / SM_T, pool_tiles = (p->n_pool + SM_P - 1) / SM_P;
+        const dim3 grid(scores_mma_splits(dev, token_tiles, pool_tiles), token_tiles);
+        qsa_scores_mma_kernel<<<grid, 256, sizeof(ScoresMmaSmem), (cudaStream_t) stream>>>(*p);
+        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    }
+    (void) cudaGetLastError();
     const dim3 grid((p->n_pool + SX_P - 1) / SX_P, (p->ng + SX_T - 1) / SX_T);
-    qsa_scores_exact_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+    if (p->cells != nullptr) {
+        qsa_scores_exact_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+    } else {
+        qsa_scores_exact_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+    }
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+int legion_qsa_scores_mma_ok(int dev) {
+    return scores_mma_on(dev) ? 1 : 0;
 }
 
 int legion_qsa_scores_dec_launch(const legion_qsa_scores_dec * p, void * stream) {
