@@ -87,7 +87,7 @@ fn route(
 /// The reply's text through the format's parsers a character at a time, as streamed:
 /// `(reasoning, answer)`.
 fn stream(format: &ChatFormat, inside: Option<bool>, reply: &str) -> (String, String) {
-    let mut reasoning = inside.map(|i| format.reasoning_parser(i));
+    let mut reasoning = inside.map(|i| format.reasoning_parser(i, false));
     let mut tools = format.framed().then(|| format.tool_parser(&[], false));
     let mut events = Vec::new();
     for c in reply.chars() {

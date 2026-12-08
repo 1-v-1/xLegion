@@ -23,7 +23,7 @@ fn tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
 }
 
 fn check_parsers(format: &ChatFormat, reasoning: &str, call: &str) {
-    let mut parser = format.reasoning_parser(false);
+    let mut parser = format.reasoning_parser(false, false);
     let mut events = Vec::new();
     for c in reasoning.chars() {
         events.extend(parser.push(&c.to_string()));
@@ -275,7 +275,7 @@ fn inkling_markup_is_shown_and_parsed_on_every_reply() {
         assert_eq!(format.prompt_reasoning(prompt), Some(false), "{prompt}");
     }
     // Reasoning, then the framed answer, through both parsers.
-    let mut reasoning = format.reasoning_parser(false);
+    let mut reasoning = format.reasoning_parser(false, false);
     let mut parser = format.tool_parser(&[], false);
     let mut events = Vec::new();
     let reply = "<|message_model|><|content_thinking|>plan<|end_message|>\
@@ -397,4 +397,82 @@ fn gemma_has_no_think_tags() {
     let format = ChatFormat::detect(&tok).for_arch(Some("qwen4exp"));
     assert_eq!(format.think_tags(), None);
     assert!(format.shown_for(true, false).is_empty());
+}
+
+/// `reply` (the prompt opened the think block) through `format`'s reasoning parser for a
+/// request with or without `tools`, then the tool parser: `(reasoning, text, call names)`.
+fn split_reply(format: &ChatFormat, tools: bool, reply: &str) -> (String, String, Vec<String>) {
+    let declared = [Tool {
+        name: "lookup".into(),
+        description: None,
+        parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+        strict: false,
+    }];
+    let mut reasoning = format.reasoning_parser(true, tools);
+    let mut calls = format.tool_parser(&declared, false);
+    let mut events = Vec::new();
+    for c in reply.chars() {
+        events.extend(reasoning.push(&c.to_string()));
+    }
+    events.extend(reasoning.finish());
+    let (mut thought, mut text, mut names) = (String::new(), String::new(), Vec::new());
+    let mut tool_events = Vec::new();
+    for e in events {
+        match e {
+            TokenEvent::Reasoning(t) => thought.push_str(&t),
+            TokenEvent::Text(t) => tool_events.extend(calls.push(&t)),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    tool_events.extend(calls.finish());
+    for e in tool_events {
+        match e {
+            TokenEvent::Text(t) => text.push_str(&t),
+            TokenEvent::ToolCall(c) => names.push(c.name),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    (thought, text, names)
+}
+
+/// #1267: a Qwen-format reply that ends with a call in its open reasoning calls the tool when
+/// the request has tools; without tools, and in the GLM and Gemma formats, it stays reasoning.
+#[test]
+fn qwen_calls_in_open_reasoning_end_it_only_with_tools() {
+    let reply = "use lookup\n<tool_call>\n<function=lookup>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>";
+    let qwen = ChatFormat::detect(&tokenizer(
+        &["<think>", "</think>", "<tool_call>", "</tool_call>"],
+        "qwen35",
+    ))
+    .for_arch(Some("qwen35"));
+    assert_eq!(
+        split_reply(&qwen, true, reply),
+        (
+            "use lookup\n".into(),
+            String::new(),
+            vec!["lookup".to_string()]
+        )
+    );
+    assert_eq!(
+        split_reply(&qwen, false, reply),
+        (reply.into(), String::new(), vec![])
+    );
+    let glm = ChatFormat::detect(&tokenizer(
+        &[
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "<arg_key>",
+            "<arg_value>",
+        ],
+        "glm4",
+    ));
+    let gemma = ChatFormat::detect(&tokenizer(
+        &["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>"],
+        "qwen2",
+    ));
+    for format in [&glm, &gemma] {
+        assert!(!format.calls_end_reasoning);
+        assert_eq!(split_reply(format, true, reply).0, reply);
+    }
 }

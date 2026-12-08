@@ -522,3 +522,61 @@ fn other_archs_keep_control_think_tags_hidden() {
         ("a<think>b".into(), "a</think>b".into())
     );
 }
+
+/// #1267: a reply that ends with a call in its open reasoning (Fara1.5-4B) streams the
+/// reasoning before it, then the call, and finishes with `ToolCalls`.
+#[test]
+fn call_ending_open_reasoning_is_a_tool_call() {
+    let tok = tokenizer();
+    let (out, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let tools = [Tool {
+        name: "get".into(),
+        description: None,
+        parameters: serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+        strict: false,
+    }];
+    let spec = TextSpec {
+        grammar: false,
+        reasoning: Some(
+            ReasoningParser::new("<think>", "</think>", true)
+                .with_calls("<tool_call>", "</tool_call>"),
+        ),
+        trim_content: false,
+        tools: Some(Box::new(crate::engine::tool_parser::Qwen3CoderParser::new(
+            &tools, false,
+        ))),
+        stop: StopMatcher::new(Vec::new()),
+        logprobs: None,
+        shown: Vec::new(),
+        think_tags: None,
+        out,
+    };
+    let mut text = TextState::new(&tok, spec);
+    let reply = "call get\n<tool_call>\n<function=get>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call>";
+    for b in reply.bytes() {
+        assert_eq!(text.token(b as u32, None, true), None);
+    }
+    text.end(End {
+        flush: true,
+        reason: FinishReason::Stop,
+        stop_sequence: None,
+        usage: usage(reply.len()),
+        tools: true,
+    });
+    drop(text);
+    let (mut r, mut calls, mut reason) = (String::new(), Vec::new(), None);
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            TokenEvent::Reasoning(t) => {
+                assert!(calls.is_empty(), "reasoning after the call");
+                r.push_str(&t);
+            }
+            TokenEvent::ToolCall(c) => calls.push((c.name, c.arguments)),
+            TokenEvent::Finished { reason: f, .. } => reason = Some(f),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(r, "call get\n");
+    assert_eq!(calls, [("get".to_string(), "{\"n\":2}".to_string())]);
+    assert_eq!(reason, Some(FinishReason::ToolCalls));
+}

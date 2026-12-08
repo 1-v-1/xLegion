@@ -4,6 +4,17 @@
 //! Like [`super::stop::StopMatcher`], text that could still be the start of the tag we are
 //! waiting for is held back until it either completes the tag (and is dropped) or can no longer
 //! match (and is released).
+//!
+//! Tool calls left in the reasoning ([`ReasoningParser::with_calls`], #1267): some models
+//! (Fara1.5-4B, a Qwen3.5 fine-tune) write their `<tool_call>` blocks inside the think block and
+//! end the reply without closing it. When the request declares tools, complete call blocks in the
+//! open reasoning are held back; if the reply ends right after them (only whitespace between
+//! and after), the reasoning ends where the first block starts and the blocks go out as text,
+//! for the tool parser. Anything else after a block (more reasoning, `</think>`, a cut-off
+//! block) releases it as reasoning, as before, so a reply that closes its reasoning is split
+//! as it always was. llama.cpp's Qwen3-Coder parser and vLLM's qwen3 parser end the reasoning
+//! at a `<tool_call>` too (MIT / Apache-2.0); this keeps the narrower case of a reply that
+//! never closes it.
 
 use super::TokenEvent;
 
@@ -16,6 +27,19 @@ pub struct ReasoningParser {
     /// A tag was just consumed: drop one `\n` if it comes next.
     strip_pending: bool,
     held: String,
+    /// The open and close tags of a tool call that ends the reasoning when the reply ends
+    /// after it ([`Self::with_calls`]); `None`: calls in the reasoning stay reasoning.
+    calls: Option<(String, String)>,
+}
+
+/// What the held text, starting with a call's open tag, is ([`ReasoningParser::call_run`]).
+#[derive(Debug, PartialEq)]
+enum Run {
+    /// Calls that may still end the reasoning: held. `complete`: every block is closed and only
+    /// whitespace follows them.
+    Hold { complete: bool },
+    /// Not calls that end the reasoning: the first `n` bytes are reasoning.
+    Reasoning(usize),
 }
 
 impl ReasoningParser {
@@ -33,7 +57,15 @@ impl ReasoningParser {
             strip_newline: true,
             strip_pending: false,
             held: String::new(),
+            calls: None,
         }
+    }
+
+    /// Complete `open`...`close` blocks at the end of a reply whose reasoning never closed end
+    /// the reasoning: they go out as text, for the tool parser (see the module docs).
+    pub fn with_calls(mut self, open: impl Into<String>, close: impl Into<String>) -> Self {
+        self.calls = Some((open.into(), close.into()));
+        self
     }
 
     /// Whether a single newline right after a tag is dropped (default `true`).
@@ -57,6 +89,20 @@ impl ReasoningParser {
                     self.held.drain(..1);
                 }
             }
+            // A call in the open reasoning, before any close: the reasoning before it goes
+            // out, the call is held while it may still end the reply ([`Self::call_run`]).
+            if let Some(at) = self.call_start() {
+                let before: String = self.held.drain(..at).collect();
+                self.emit(&mut events, before);
+                match self.call_run() {
+                    Run::Hold { .. } => return events,
+                    Run::Reasoning(n) => {
+                        let text: String = self.held.drain(..n).collect();
+                        self.emit(&mut events, text);
+                        continue;
+                    }
+                }
+            }
             let tag = if self.inside {
                 &self.end_tag
             } else {
@@ -77,7 +123,11 @@ impl ReasoningParser {
             let keep = if tag.is_empty() || self.strip_pending {
                 0
             } else {
-                longest_suffix_prefix(&self.held, tag)
+                let call = match &self.calls {
+                    Some((open, _)) if self.inside => longest_suffix_prefix(&self.held, open),
+                    _ => 0,
+                };
+                longest_suffix_prefix(&self.held, tag).max(call)
             };
             let cut = self.held.len() - keep;
             let out: String = self.held.drain(..cut).collect();
@@ -86,10 +136,58 @@ impl ReasoningParser {
         }
     }
 
+    /// Where a call's open tag starts in the held text, when the reasoning is open, calls end
+    /// it ([`Self::with_calls`]) and no close comes before the tag.
+    fn call_start(&self) -> Option<usize> {
+        let (open, _) = self.calls.as_ref().filter(|_| self.inside)?;
+        let at = self.held.find(open.as_str())?;
+        let close = self.held.find(self.end_tag.as_str());
+        close.is_none_or(|c| at < c).then_some(at)
+    }
+
+    /// What the held text, which starts with a call's open tag, is: calls that may still end
+    /// the reasoning (closed blocks with only whitespace between them, then nothing, more
+    /// whitespace or the start of another open tag), or reasoning up to where that stops
+    /// (the reasoning's close inside a block, or other text after one).
+    fn call_run(&self) -> Run {
+        let Some((open, close)) = &self.calls else {
+            return Run::Reasoning(self.held.len());
+        };
+        let text = self.held.as_str();
+        let mut at = 0;
+        loop {
+            let body = at + open.len();
+            let end = text[body..].find(self.end_tag.as_str()).map(|e| body + e);
+            match text[body..].find(close.as_str()).map(|k| body + k) {
+                Some(k) if end.is_none_or(|e| k < e) => at = k + close.len(),
+                _ => {
+                    return match end {
+                        Some(e) => Run::Reasoning(e),
+                        None => Run::Hold { complete: false },
+                    };
+                }
+            }
+            let rest = text[at..].trim_start();
+            if rest.is_empty() {
+                return Run::Hold { complete: true };
+            }
+            if rest.starts_with(open.as_str()) {
+                at = text.len() - rest.len();
+            } else if open.starts_with(rest) {
+                return Run::Hold { complete: false };
+            } else {
+                return Run::Reasoning(at);
+            }
+        }
+    }
+
     /// End of generation: release whatever was held back. Unterminated reasoning stays
-    /// `Reasoning`.
+    /// `Reasoning`, except complete calls that end it ([`Self::with_calls`]): they are `Text`.
     pub fn finish(&mut self) -> Vec<TokenEvent> {
         let mut events = Vec::new();
+        if self.call_start() == Some(0) && self.call_run() == (Run::Hold { complete: true }) {
+            self.inside = false;
+        }
         let rest = std::mem::take(&mut self.held);
         self.emit(&mut events, rest);
         self.strip_pending = false;
@@ -121,243 +219,4 @@ pub(super) fn longest_suffix_prefix(text: &str, tag: &str) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use proptest::prelude::*;
-
-    /// Runs the pieces through a parser and merges adjacent events of the same kind into
-    /// `(reasoning, text)` strings.
-    fn collect(p: &mut ReasoningParser, pieces: &[&str]) -> (String, String) {
-        let mut events = Vec::new();
-        for piece in pieces {
-            events.extend(p.push(piece));
-        }
-        events.extend(p.finish());
-        let (mut r, mut t) = (String::new(), String::new());
-        for e in events {
-            match e {
-                TokenEvent::Reasoning(s) => r.push_str(&s),
-                TokenEvent::Text(s) => t.push_str(&s),
-                other => panic!("unexpected event {other:?}"),
-            }
-        }
-        (r, t)
-    }
-
-    fn think(inside: bool) -> ReasoningParser {
-        ReasoningParser::new("<think>", "</think>", inside)
-    }
-
-    fn s(a: &str, b: &str) -> (String, String) {
-        (a.to_string(), b.to_string())
-    }
-
-    #[test]
-    fn normal() {
-        let mut p = think(false);
-        assert_eq!(
-            collect(&mut p, &["<think>\nhmm</think>\n\nanswer"]),
-            s("hmm", "\nanswer")
-        );
-    }
-
-    #[test]
-    fn events_are_typed_and_ordered() {
-        let mut p = think(false);
-        let mut ev = p.push("hi <think>a</think>b");
-        ev.extend(p.finish());
-        assert_eq!(
-            ev,
-            vec![
-                TokenEvent::Text("hi ".into()),
-                TokenEvent::Reasoning("a".into()),
-                TokenEvent::Text("b".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn starts_inside() {
-        let mut p = think(true);
-        assert_eq!(
-            collect(&mut p, &["step one", " two</think>\n\nanswer"]),
-            s("step one two", "\nanswer")
-        );
-    }
-
-    #[test]
-    fn no_tags() {
-        let mut p = think(false);
-        assert_eq!(collect(&mut p, &["plain ", "text"]), s("", "plain text"));
-    }
-
-    #[test]
-    fn tags_split_at_every_byte_position() {
-        let input = "pre <think>\nréflexion</think>\n\nréponse";
-        for inside_input in [false, true] {
-            let input = if inside_input {
-                &input["pre <think>\n".len()..]
-            } else {
-                input
-            };
-            let expected = if inside_input {
-                s("réflexion", "\nréponse")
-            } else {
-                s("réflexion", "pre \nréponse")
-            };
-            for cut in 0..=input.len() {
-                if !input.is_char_boundary(cut) {
-                    continue;
-                }
-                let mut p = think(inside_input);
-                let got = collect(&mut p, &[&input[..cut], &input[cut..]]);
-                assert_eq!(got, expected, "cut at {cut}");
-            }
-        }
-    }
-
-    #[test]
-    fn one_byte_at_a_time() {
-        let input = "a<think>\nb</think>\nc<d";
-        let mut p = think(false);
-        let mut events = Vec::new();
-        for ch in input.chars() {
-            events.extend(p.push(&ch.to_string()));
-        }
-        events.extend(p.finish());
-        let text: String = events
-            .iter()
-            .filter_map(|e| match e {
-                TokenEvent::Text(t) => Some(t.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(text, "ac<d");
-    }
-
-    #[test]
-    fn lookalike_is_released() {
-        let mut p = think(false);
-        assert_eq!(
-            collect(&mut p, &["a <thi", "s is fine"]),
-            s("", "a <this is fine")
-        );
-        let mut p = think(false);
-        assert_eq!(collect(&mut p, &["tail <th"]), s("", "tail <th"));
-    }
-
-    #[test]
-    fn partial_tag_is_held_back() {
-        let mut p = think(false);
-        assert_eq!(p.push("x <th"), vec![TokenEvent::Text("x ".into())]);
-        assert_eq!(p.push("ink>r"), vec![TokenEvent::Reasoning("r".into())]);
-    }
-
-    #[test]
-    fn unterminated_reasoning_is_flushed_as_reasoning() {
-        let mut p = think(false);
-        assert_eq!(
-            collect(&mut p, &["<think>still going </thi"]),
-            s("still going </thi", "")
-        );
-        let mut p = think(true);
-        assert_eq!(collect(&mut p, &["never closed"]), s("never closed", ""));
-    }
-
-    #[test]
-    fn multibyte_around_tags() {
-        let mut p = think(false);
-        assert_eq!(
-            collect(&mut p, &["日本<think>", "é思", "考</think>", "語😀"]),
-            s("é思考", "日本語😀")
-        );
-    }
-
-    #[test]
-    fn only_one_newline_is_stripped() {
-        let mut p = think(false);
-        assert_eq!(
-            collect(&mut p, &["<think>\n\nx</think>\n\ny"]),
-            s("\nx", "\ny")
-        );
-    }
-
-    #[test]
-    fn newline_strip_can_be_disabled() {
-        let mut p = think(false).with_strip_newline(false);
-        assert_eq!(collect(&mut p, &["<think>\nx</think>\ny"]), s("\nx", "\ny"));
-    }
-
-    #[test]
-    fn newline_strip_works_across_pieces() {
-        let mut p = think(false);
-        assert_eq!(
-            collect(&mut p, &["<think>", "\n", "x</think>", "\n", "y"]),
-            s("x", "y")
-        );
-    }
-
-    #[test]
-    fn custom_tags() {
-        let mut p = ReasoningParser::new("[[", "]]", false);
-        assert_eq!(collect(&mut p, &["a[[b]]c"]), s("b", "ac"));
-    }
-
-    fn char_cuts(input: &str, mut cuts: Vec<usize>) -> Vec<&str> {
-        cuts = cuts.into_iter().map(|c| c % (input.len() + 1)).collect();
-        cuts.sort();
-        let mut pieces = Vec::new();
-        let mut last = 0;
-        for c in cuts {
-            let mut c = c;
-            while !input.is_char_boundary(c) {
-                c += 1;
-            }
-            if c > last {
-                pieces.push(&input[last..c]);
-                last = c;
-            }
-        }
-        pieces.push(&input[last..]);
-        pieces
-    }
-
-    proptest! {
-        /// Output equals the input minus the tags and the one stripped newline after each,
-        /// however the input is chunked.
-        #[test]
-        fn output_is_input_minus_tags(
-            pre in "[abcé <>/\n]{0,12}",
-            r in "[abcé <>/\n]{0,12}",
-            a in "[abcé <>/\n]{0,12}",
-            inside in any::<bool>(),
-            cuts in proptest::collection::vec(0usize..100, 0..8),
-        ) {
-            let (input, exp_r, exp_t) = if inside {
-                (format!("{r}</think>{a}"), r.clone(), a.strip_prefix('\n').unwrap_or(&a).to_string())
-            } else {
-                (
-                    format!("{pre}<think>{r}</think>{a}"),
-                    r.strip_prefix('\n').unwrap_or(&r).to_string(),
-                    format!("{pre}{}", a.strip_prefix('\n').unwrap_or(&a)),
-                )
-            };
-            let pieces = char_cuts(&input, cuts);
-            let mut p = think(inside);
-            let (got_r, got_t) = collect(&mut p, &pieces);
-            prop_assert_eq!(got_r, exp_r);
-            prop_assert_eq!(got_t, exp_t);
-        }
-
-        /// Without tags in the input, nothing is lost or changed.
-        #[test]
-        fn tagless_input_passes_through(
-            input in "[abcé <>/\n]{0,30}",
-            cuts in proptest::collection::vec(0usize..100, 0..8),
-        ) {
-            let pieces = char_cuts(&input, cuts);
-            let mut p = think(false);
-            prop_assert_eq!(collect(&mut p, &pieces), (String::new(), input.clone()));
-        }
-    }
-}
+mod tests;
