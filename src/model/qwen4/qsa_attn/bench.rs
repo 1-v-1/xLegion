@@ -139,47 +139,73 @@ fn block_mult(blocks: usize) -> usize {
     (7919..).find(|&m| gcd(m, blocks) == 1).unwrap()
 }
 
+/// Where [`scores_dec_ms`] keeps the pool keys.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecLayout {
+    /// The indexer cache (raw and pooled halves, each pool's key in its last member's row),
+    /// 64-row blocks in a scrambled order (a used cache).
+    Scrambled,
+    /// The same with the blocks in order (a fresh cache).
+    Seq,
+    /// Probe: the pool keys contiguous (256-byte rows, pool j in row j).
+    Compact,
+}
+
 /// One layout of [`scores_dec`] in [`scores_dec_ms`]: tokens a CTA takes (0: the launcher's
 /// pick), best ms per call, entries whose bits differ from ggml's chain, from the CPU rule, and
-/// from the one-token-a-CTA layout (#1245's kernel).
+/// from the first run.
 #[cfg(feature = "cuda")]
 pub struct ScoresDecRun {
     pub tpc: i32,
     pub ms: f64,
     pub differ_chain: usize,
     pub differ_cpu: usize,
-    pub differ_tpc1: usize,
+    pub differ_first: usize,
 }
 
 /// [`scores_dec`] against ggml's chain on `backend` for a decode step of `ng` tokens over
-/// `n_pool` listed pools (`legion qsa-bench --scores-dec`, #1245, #1251): F16 keys in an
-/// indexer-cache layout (raw and pooled halves, each pool's key in its last member's row, 64-row
-/// blocks in a scrambled order), token `t` seeing pools `t * 13 .. n_pool - t * 7` (every token
-/// another range, as an MTP verify step's tokens or a batch's sequences). Each of `tpcs` (tokens
-/// a CTA; the first should be 1) is run over `reps` calls, in rounds that put the chain and each
-/// layout in every position once (round r runs them rotated by r), so clock ramp or heat favours
-/// none; each one's time is its best call. Returns the chain's best ms per call and the op's runs.
+/// `n_pool` listed pools (`legion qsa-bench --scores-dec`, #1245, #1251, #1257): F16 keys in
+/// `layout`, token `t` seeing pools `t * 13 .. n_pool - t * 7` (every token another range, as an
+/// MTP verify step's tokens or a batch's sequences). As in the model, `layers` caches of their
+/// own (a buffer outside the graph's memory) are read one op each in one graph, so the keys come
+/// from DRAM and not from L2; a call's time is the graph's divided by `layers`. The chain and
+/// each of `tpcs` (tokens a CTA; the first should be 1) are run over `reps` graphs, in rounds
+/// that put each of them in every position once (round r runs them rotated by r), so clock ramp
+/// or heat favours none; each one's time is its best graph. Returns the chain's best ms per call
+/// and the op's runs.
 #[cfg(feature = "cuda")]
 pub fn scores_dec_ms(
     backend: &mut Backend,
     n_pool: usize,
     ng: usize,
     reps: usize,
+    layers: usize,
+    layout: DecLayout,
     tpcs: &[i32],
 ) -> (f64, Vec<ScoresDecRun>) {
     use crate::ggml::ComputeAllocator;
     let (d, nh) = (128usize, 4usize);
+    let layers = layers.max(1);
     let blocks = (4 * n_pool).div_ceil(64) + 1;
-    let rows = blocks * 64;
-    // Block b of the sequence sits in cache block (b * mult) % blocks.
+    // Cache rows and the pooled key's offset in a row (F16 elements).
+    let (rows, row, off) = match layout {
+        DecLayout::Compact => (n_pool, d, 0),
+        _ => (blocks * 64, 2 * d, d),
+    };
     let mult = block_mult(blocks);
     let cells: Vec<i32> = (0..n_pool)
         .map(|j| {
             let p = 4 * j + 3;
-            (((p / 64) * mult) % blocks * 64 + p % 64) as i32
+            match layout {
+                // Block b of the sequence sits in cache block (b * mult) % blocks.
+                DecLayout::Scrambled => (((p / 64) * mult) % blocks * 64 + p % 64) as i32,
+                DecLayout::Seq => p as i32,
+                DecLayout::Compact => j as i32,
+            }
         })
         .collect();
-    let cache = f16_bytes(&noise(2 * d * rows, 21));
+    let cache = f16_bytes(&noise(row * rows, 21));
     let q = noise(d * nh * ng, 22);
     let w = vec![1.0 / (d as f32).sqrt(); nh * ng];
     let vis: Vec<i32> = (0..ng)
@@ -191,51 +217,68 @@ pub fn scores_dec_ms(
         })
         .collect();
     let bias: Vec<f32> = (0..n_pool).map(|j| j as f32 * 1e-30).collect();
+    // The inputs, in a buffer of their own.
+    let ins = Context::new(2 * layers + 4, 0);
+    let idx: Vec<_> = (0..layers)
+        .map(|_| ins.new_tensor(types::F16, &[row as i64, rows as i64]))
+        .collect();
+    let ct: Vec<_> = (0..layers)
+        .map(|_| ins.new_tensor(types::I32, &[n_pool as i64]))
+        .collect();
+    let qt = ins.new_tensor(types::F32, &[d as i64, nh as i64, ng as i64]);
+    let wt = ins.new_tensor(types::F32, &[nh as i64, ng as i64]);
+    let vt = ins.new_tensor(types::I32, &[2, ng as i64]);
+    let bt = ins.new_tensor(types::F32, &[n_pool as i64]);
+    ins.alloc_tensors(backend.buffer_type()).unwrap();
+    for (i, c) in idx.iter().zip(&ct) {
+        i.set_bytes(&cache);
+        c.set_i32(&cells);
+    }
+    qt.set_f32(&q);
+    wt.set_f32(&w);
+    vt.set_i32(&vis);
+    bt.set_f32(&bias);
     let run = |backend: &mut Backend, fused: bool, reps: usize| -> (f64, Vec<f32>) {
-        let ctx = Context::new(16, 16);
-        let idx = ctx
-            .new_tensor(types::F16, &[2 * d as i64, rows as i64])
-            .as_input()
-            .as_output();
-        let pooled = ctx.view_2d(idx, [d as i64, rows as i64], idx.nb()[1], d * 2);
-        let qt = ctx
-            .new_tensor(types::F32, &[d as i64, nh as i64, ng as i64])
-            .as_input();
-        let ct = ctx.new_tensor(types::I32, &[n_pool as i64]).as_input();
-        let wt = ctx
-            .new_tensor(types::F32, &[nh as i64, ng as i64])
-            .as_input();
-        let vt = ctx.new_tensor(types::I32, &[2, ng as i64]).as_input();
-        let bt = ctx.new_tensor(types::F32, &[n_pool as i64]).as_input();
-        let out = if fused {
-            scores_dec(&ctx, qt, pooled, ct, wt, vt, bt)
-        } else {
-            let keys = ctx.reshape_3d(ctx.get_rows(pooled, ct), d as i64, 1, n_pool as i64);
-            let mask = pool_mask(&ctx, vt, n_pool as i64);
-            ctx.add(ctx.lightning_indexer(qt, keys, wt, mask), bt)
+        let ctx = Context::new(16 * layers, 16 * layers);
+        let outs: Vec<_> = idx
+            .iter()
+            .zip(&ct)
+            .map(|(&ix, &c)| {
+                let pooled = ctx.view_2d(ix, [d as i64, rows as i64], ix.nb()[1], off * 2);
+                if fused {
+                    scores_dec(&ctx, qt, pooled, c, wt, vt, bt)
+                } else {
+                    let keys = ctx.reshape_3d(ctx.get_rows(pooled, c), d as i64, 1, n_pool as i64);
+                    let mask = pool_mask(&ctx, vt, n_pool as i64);
+                    ctx.add(ctx.lightning_indexer(qt, keys, wt, mask), bt)
+                }
+                .as_output()
+            })
+            .collect();
+        let mut graph = ctx.new_graph(16 * layers);
+        for &o in &outs {
+            graph.expand(o);
         }
-        .as_output();
-        let mut graph = ctx.new_graph(16);
-        graph.expand(out);
         ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
             .unwrap();
-        idx.set_bytes(&cache);
-        qt.set_f32(&q);
-        ct.set_i32(&cells);
-        wt.set_f32(&w);
-        vt.set_i32(&vis);
-        bt.set_f32(&bias);
         backend.compute(&graph).unwrap();
-        // The cache is marked an output too, so ggml-alloc keeps it intact (as the model's own
-        // buffer is) and every timed call reads the same keys.
-        let got = out.to_f32();
+        let got = outs[0].to_f32();
+        // Every layer reads the same keys: the same scores.
+        for o in &outs[1..] {
+            assert!(
+                o.to_f32()
+                    .iter()
+                    .zip(&got)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
         let mut ms = f64::INFINITY;
         for _ in 0..reps.max(1) {
             let t0 = std::time::Instant::now();
             backend.compute(&graph).unwrap();
             ms = ms.min(t0.elapsed().as_secs_f64() * 1e3);
         }
-        (ms, got)
+        (ms / layers as f64, got)
     };
     // None: ggml's chain; Some(tpc): the op with that layout. The bits compared below are each
     // one's first output.
@@ -274,7 +317,7 @@ pub fn scores_dec_ms(
             let want = if j < first || j >= end {
                 f32::NEG_INFINITY
             } else {
-                let at = (cells[j] as usize * 2 * d + d) * 2;
+                let at = (cells[j] as usize * row + off) * 2;
                 let h: Vec<u16> = (0..d)
                     .map(|i| u16::from_ne_bytes([cache[at + 2 * i], cache[at + 2 * i + 1]]))
                     .collect();
@@ -290,20 +333,20 @@ pub fn scores_dec_ms(
             cpu[t * n_pool + j] = want;
         }
     }
-    let mut runs = Vec::new();
+    let mut out = Vec::new();
     let mut first: Option<Vec<f32>> = None;
     for ((&tpc, op), &ms) in tpcs.iter().zip(outs).zip(&best[1..]) {
-        let differ_tpc1 = first.as_deref().map_or(0, |f| differ(f, &op));
-        runs.push(ScoresDecRun {
+        let differ_first = first.as_deref().map_or(0, |f| differ(f, &op));
+        out.push(ScoresDecRun {
             tpc,
             ms,
             differ_chain: differ(&chain, &op),
             differ_cpu: differ(&cpu, &op),
-            differ_tpc1,
+            differ_first,
         });
         first.get_or_insert(op);
     }
-    (chain_ms, runs)
+    (chain_ms, out)
 }
 
 /// [`scores_prompt_ms`]'s result: ms per call of each way to a prompt chunk's indexer scores and

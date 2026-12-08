@@ -66,6 +66,14 @@ pub struct QsaBenchArgs {
     /// bit for bit, the tensor-core one's score error and top-512 picks against them.
     #[arg(long, value_delimiter = ',')]
     scores_prompt: Vec<usize>,
+    /// Caches of their own --scores-dec reads, one op each in a graph (as the model's layers:
+    /// the keys come from DRAM, not L2).
+    #[arg(long, default_value_t = 8)]
+    scores_dec_layers: usize,
+    /// Where --scores-dec keeps the keys: scrambled (a used indexer cache), seq (a fresh one)
+    /// or compact (probe: the pool keys contiguous).
+    #[arg(long, default_value = "scrambled")]
+    scores_dec_layout: String,
 }
 
 #[cfg(feature = "cuda")]
@@ -75,24 +83,46 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     if !args.scores_dec.is_empty() {
         let mut differ = 0;
+        let layout = match args.scores_dec_layout.as_str() {
+            "scrambled" => qsa_bench::DecLayout::Scrambled,
+            "seq" => qsa_bench::DecLayout::Seq,
+            "compact" => qsa_bench::DecLayout::Compact,
+            l => anyhow::bail!("--scores-dec-layout {l}: scrambled, seq or compact"),
+        };
         for &n in &args.scores_dec {
             anyhow::ensure!(n >= 64, "--scores-dec {n}: at least 64 pools");
             for &ng in &args.scores_dec_tokens {
                 anyhow::ensure!((1..8).contains(&ng), "--scores-dec-tokens {ng}: 1 to 7");
-                let (chain, runs) =
-                    qsa_bench::scores_dec_ms(&mut gpu, n, ng, args.reps, &[1, 0, ng as i32]);
-                let mut line =
-                    format!("decode scores: {n} pools x {ng} tokens: ggml chain {chain:.4} ms");
+                let (chain, runs) = qsa_bench::scores_dec_ms(
+                    &mut gpu,
+                    n,
+                    ng,
+                    args.reps,
+                    args.scores_dec_layers,
+                    layout,
+                    &[1, 0, ng as i32],
+                );
+                // Effective bandwidth over the unique bytes: each listed key once (256), its cell
+                // and bias, and the writes. Layouts that take fewer tokens a CTA load a key once per
+                // CTA that sees it, so their real traffic is higher than this counts.
+                let gbs = |ms: f64| (n * (256 + 8 + 4 * ng)) as f64 / ms * 1e-6;
+                let mut line = format!(
+                    "decode scores ({layout:?}): {n} pools x {ng} tokens: ggml chain {chain:.4} ms"
+                );
                 for r in &runs {
                     let name = match r.tpc {
                         0 => "auto".to_string(),
                         t => format!("{t} tok/CTA"),
                     };
                     line += &format!(
-                        ", {name} {:.4} ms ({}/{}/{} differ: chain/CPU/1 tok)",
-                        r.ms, r.differ_chain, r.differ_cpu, r.differ_tpc1
+                        ", {name} {:.4} ms {:.0} GB/s unique ({}/{}/{} differ: chain/CPU/1 tok)",
+                        r.ms,
+                        gbs(r.ms),
+                        r.differ_chain,
+                        r.differ_cpu,
+                        r.differ_first
                     );
-                    differ += r.differ_chain + r.differ_cpu + r.differ_tpc1;
+                    differ += r.differ_chain + r.differ_cpu + r.differ_first;
                 }
                 println!("{line}");
             }
