@@ -134,6 +134,7 @@ impl ChatFormat {
                 think: None,
                 stray_close: None,
                 stop_on_close: false,
+                calls_end_reasoning: false,
             };
         }
         // Muse Glimmer: messages `<|start|>assistant to=RECIPIENT<|message|>...` ending in
