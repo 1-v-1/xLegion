@@ -5425,6 +5425,9 @@ impl Model {
             },
         };
         tap.tap("ffn_moe_logits", il, logits);
+        // On CUDA `router_mv`'s weights node launches the one kernel that writes the logits,
+        // the ids and the weights; its logits and ids nodes launch nothing.
+        let by_router_mv = routed.is_some();
         let (selected, w) = if !router {
             // ggml's chain, whose steps the taps name
             let probs = ctx.soft_max(logits);
@@ -5456,8 +5459,13 @@ impl Model {
         // ggml-cuda runs as one fused top-k MoE kernel instead of nine (with
         // `--stable-fusions`, whatever the layout).
         if router {
-            // With `--decode-fuse` the tail op finds the weights itself.
-            graph.borrow_mut().expand(if df { selected } else { w });
+            // With `--decode-fuse` the tail op finds the weights itself, but `router_mv`'s
+            // weights node goes in all the same: without it nothing wrote the logits and ids
+            // the experts and the tail read (#1243: an MMU fault on compute capability 9.0+,
+            // where steps of 1-3 tokens take `router_mv`).
+            graph
+                .borrow_mut()
+                .expand(if df && !by_router_mv { selected } else { w });
         } else {
             stable_fusions::pin_router(graph, logits, w);
         }

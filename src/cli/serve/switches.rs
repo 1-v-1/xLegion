@@ -692,8 +692,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// (#410): speculative (MTP) outputs can move unless --moe-combine is on too. Off by default.
     #[arg(long, help_heading = HEADING)]
     shexp_gate: bool,
-    /// CUDA, Qwen3.8-Flash-Next, steps of up to 64 tokens (decode and MTP verify): fewer, larger
-    /// kernels in place of ggml's small ops. Each MoE layer's tail (the router weights, the
+    /// CUDA, qwen4exp models (Qwen3.8-Flash-Next, Qwen4-35B-A3B), steps of up to 64 tokens
+    /// (decode and MTP verify): fewer, larger kernels in place of ggml's small ops. Each MoE layer's tail (the router weights, the
     /// weighted sum of the routed experts and the gated shared expert) runs as one kernel, the
     /// router's and the shared expert's gate logits come from one matmul (up to 3 tokens), and
     /// each gated DeltaNet layer's output norm and gate run as one op (about 7 kernels fewer
