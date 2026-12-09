@@ -1614,7 +1614,7 @@ impl Model {
             // step runs through `micro_layer` take no projection; serve warns about the mix.)
             // The stream width goes with the layer: a bundled vector takes effect on the width
             // of the model that builds this graph.
-            if cvec::steered(il, e) {
+            if cvec::steered(il, e as usize) {
                 res = flush(res, &mut pending);
                 let w = self.w(&format!("blk.{il}.hc_attn_up.weight"))?;
                 res = cvec::project(ctx, il, res, w)?;
