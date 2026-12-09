@@ -1517,6 +1517,11 @@ pub struct LongPrompts {
     /// steps keep the chunks of an unlent cache, so the same outputs (0: never). `None` until
     /// the engine loads: then the model's default ([`short_prompt_default`]).
     pub short_min_tokens: Option<usize>,
+    /// Image tokens left from which a prompt with images borrows the cache for staging as a
+    /// short prompt does (0: never; #1369): image tokens route to fewer experts than text, and
+    /// read in place a step re-reads the hot uncached ones. `None` until the engine loads:
+    /// then the model's default ([`short_image_default`]).
+    pub short_image_tokens: Option<usize>,
     pub batch_tokens: usize,
     /// Tokens per step when no sequence is decoding: a prompt alone is read in as few steps as
     /// possible, as the pipeline fills and drains once per step (a 123K prompt in two 64K steps
@@ -1551,6 +1556,7 @@ impl Default for LongPrompts {
         Self {
             min_tokens: 2048,
             short_min_tokens: None,
+            short_image_tokens: None,
             batch_tokens: 65536,
             alone_tokens: 262144,
             micro: 4096,
@@ -1625,6 +1631,26 @@ pub fn short_prompt_default(glm: bool, stages: usize, gated: bool) -> usize {
     }
 }
 
+/// Image tokens from which a prompt with images borrows the cache for staging over several
+/// stages ([`LongPrompts::short_image_tokens`], #1369). Read in place, image tokens' steps
+/// re-read the few hot uncached experts they route to (a step's expert matmul fetches an
+/// expert once per token tile): on an AC922 with 2 GPUs, Qwen3.8-Flash-Next images of 797 /
+/// 504 tokens prefill in 2.85 / 2.0 s staged vs 3.4 / 2.33 s in place, and their replies end
+/// sooner too. The 329-token one gains 0.1 s (1.70 vs 1.80 s), less than the reply's first
+/// steps lose to the refill after the lend, and text of these lengths gains next to nothing.
+pub const SHORT_IMAGE_PROMPT: usize = 384;
+
+/// [`LongPrompts::short_image_tokens`]' default: [`SHORT_IMAGE_PROMPT`] over several stages for
+/// a model whose graph builds an unlent step's ops in a short lend (`gated`, not
+/// GLM-5.3-Flash's or DeepSeek's own graph), else 0.
+pub fn short_image_default(stages: usize, gated: bool) -> usize {
+    if stages > 1 && gated {
+        SHORT_IMAGE_PROMPT
+    } else {
+        0
+    }
+}
+
 /// Whether the bounded host tier's short prompts borrow the cache by default
 /// ([`SHORT_GATE_PROMPT`]) when their staged passes do not learn RAM slots
 /// (`LEGION_DEBUG_SLOT_LEARN=0`, [`crate::residency::host_tier::slot_learn`]; they do by
@@ -1658,6 +1684,12 @@ impl LongPrompts {
     /// [`Self::short_min_tokens`] when it is set and below [`Self::min_tokens`].
     pub fn short_from(&self) -> Option<usize> {
         self.short_min_tokens
+            .filter(|&n| n > 0 && n < self.min_tokens)
+    }
+
+    /// [`Self::short_image_tokens`] when it is set and below [`Self::min_tokens`].
+    pub fn short_image_from(&self) -> Option<usize> {
+        self.short_image_tokens
             .filter(|&n| n > 0 && n < self.min_tokens)
     }
 
@@ -4523,6 +4555,10 @@ impl LmEngine {
             short_min_tokens: Some(cfg.long_prompts.short_min_tokens.unwrap_or_else(|| {
                 short_prompt_default(glm, layout.stages.len(), short_gate && route_gated)
             })),
+            short_image_tokens: Some(
+                (cfg.long_prompts.short_image_tokens)
+                    .unwrap_or_else(|| short_image_default(layout.stages.len(), short_gate)),
+            ),
             ..cfg.long_prompts
         };
         if let Some(prune) = &cfg.glm_prune {
@@ -6519,6 +6555,7 @@ impl LmEngine {
             lent_short: false,
             short_gate,
             short_gated: false,
+            short_restore: false,
             can_lend: cfg.long_prompts.min_tokens > 0,
             long_step,
             long_past,
@@ -7036,6 +7073,10 @@ struct Worker {
     /// Whether the cache is lent for a short prompt (not a long one, nor only for mapping the
     /// KV pools' tail) with [`Self::short_gate`] on: its steps build an unlent step's ops.
     short_gated: bool,
+    /// Whether the last restore of the cache followed a short prompt's lend over several
+    /// stages ([`Self::short_gated`], #1369): the steps after it do not wait for its refill
+    /// ([`Self::wait_refill_at_admit`]).
+    short_restore: bool,
     /// Whether lending is possible (cleared after a failure).
     can_lend: bool,
     /// #1216: per stage, its long prompt step's compute buffers as measured at load (empty:
@@ -8489,6 +8530,7 @@ impl Worker {
             tracing::warn!(error = %e, "could not restore the expert cache");
             self.can_lend = false;
         }
+        self.short_restore = self.short_gated && self.exec.n_stages() > 1;
         self.lent = false;
         self.lent_short = false;
         self.short_gated = false;
@@ -8503,6 +8545,17 @@ impl Worker {
             kv_tail,
             "expert cache restored, refilling"
         );
+    }
+
+    /// Whether a step that runs without the lend first waits for the refill the last restore
+    /// started ([`Executor::experts_step_unlent`], #37 round 28). Not
+    /// after a short prompt's lend over several stages (#1369): such a lend takes nearly all of
+    /// the cache, so its refill maps each GPU's cache again and copies it back (~0.28 s on two
+    /// V100s), which the reply's first decode step waited for. The steps run on with every
+    /// lent expert read from host memory, and an after-step takes the refill in once its
+    /// thread is done: the same expert matmuls on the same weights, so the same outputs.
+    fn wait_refill_at_admit(&self) -> bool {
+        !self.short_restore
     }
 
     /// #1216: the longest micro-chunk (in whole KV blocks, at least [`MIN_LENT_MICRO`]) whose
@@ -8788,12 +8841,19 @@ impl Worker {
         // chunks and micro-chunks of an unlent cache, so its outputs stay the same.
         let left = |s: &Seq<'_>| s.prompt.len() - s.n_past;
         let long = self.can_lend && prefilling.iter().any(|s| left(s) >= self.long.min_tokens);
+        // #1369: a prompt with that many image tokens left too.
+        let images = |s: &Seq<'_>| {
+            s.media()
+                .map_or(0, |m| m.image_tokens(s.n_past..s.prompt.len()))
+        };
         let short = self.can_lend
             && !long
-            && self
+            && (self
                 .long
                 .short_from()
-                .is_some_and(|n| prefilling.iter().any(|s| left(s) >= n));
+                .is_some_and(|n| prefilling.iter().any(|s| left(s) >= n))
+                || (self.long.short_image_from())
+                    .is_some_and(|n| prefilling.iter().any(|s| images(s) >= n)));
         if (long || short) && !self.lent {
             let end = prefilling.iter().map(|s| s.prompt.len()).max().unwrap_or(0);
             // Every prompt's tokens: they share the big steps a lend sizes for (#37).
@@ -8871,6 +8931,7 @@ impl Worker {
         // #37: a step that runs without the lend lets the expert cache's lent tails take
         // their VRAM back as it starts, so its after-step can swap over every slot.
         if !self.lent
+            && self.wait_refill_at_admit()
             && let Err(e) = self.exec.experts_step_unlent()
         {
             tracing::warn!(error = %e, "could not refill the expert cache");

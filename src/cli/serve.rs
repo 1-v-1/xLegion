@@ -1437,6 +1437,14 @@ struct EngineArgs {
     /// routed expert in host memory, or the host expert tier), 0 otherwise.
     #[arg(long, value_name = "N")]
     short_prompt_tokens: Option<usize>,
+    /// Model engine with --prefill-staging: a shorter prompt than --long-prompt-tokens with at
+    /// least this many image tokens left borrows the expert cache for staging, as
+    /// --short-prompt-tokens does (0: never). Image tokens route to fewer experts than text,
+    /// which in-place expert reads fetch again and again. Default: 384 over several GPUs
+    /// (not for GLM-5.3-Flash or DeepSeek, whose short prompts use --short-prompt-tokens),
+    /// 0 on one GPU.
+    #[arg(long, value_name = "N")]
+    short_image_tokens: Option<usize>,
     /// Model engine: tokens per forward pass while a long prompt borrows the cache.
     #[arg(long, default_value_t = LongPrompts::default().batch_tokens)]
     long_batch_tokens: usize,
@@ -2389,6 +2397,7 @@ pub async fn run(
                         0
                     },
                     short_min_tokens: e.short_prompt_tokens,
+                    short_image_tokens: e.short_image_tokens,
                     batch_tokens: e.long_batch_tokens,
                     alone_tokens: e.long_alone_tokens,
                     micro: e.long_pipeline_micro,
