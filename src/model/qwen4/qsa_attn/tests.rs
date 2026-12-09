@@ -949,9 +949,20 @@ fn cuda_top_k_matches_cpu_and_ggml() {
         (70001, 48, 512, 300),
         (262144, 32, 512, 0),
         (262144, 32, 512, 300),
+        // topk_cand_kernel (#1244): the fallback (a third of each row tied), and the top of each
+        // row in one window (levels u32::MAX: topk_scores_cluster).
+        (70001, 48, 512, 3),
+        (131072, 48, 512, u32::MAX),
+        (40961, 48, 512, u32::MAX),
+        // More picks than the sampled kernel takes: topk_wide_kernel.
+        (70000, 16, 1500, 0),
     ];
     for (i, &(n, rows, k, levels)) in cases.iter().enumerate() {
-        let scores = topk_scores(n, rows, levels, 11 + i as u64);
+        let scores = if levels == u32::MAX {
+            super::bench::topk_scores_cluster(n, rows, 11 + i as u64)
+        } else {
+            topk_scores(n, rows, levels, 11 + i as u64)
+        };
         let reps = if rows >= 1024 { 5 } else { 1 };
         let (own, ggml, t_own, t_ggml) = topk_case(&mut gpu, &scores, n as i64, k as i64, reps);
         let mut want = vec![0i32; k * rows];

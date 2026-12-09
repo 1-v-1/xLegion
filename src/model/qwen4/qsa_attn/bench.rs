@@ -71,20 +71,52 @@ pub(crate) fn topk_scores(n: usize, rows: usize, levels: u32, seed: u64) -> Vec<
     v
 }
 
-/// [`top_k`] of `k` over `rows` score rows of `n` pools ([`topk_scores`] with `levels`) on
-/// `backend` (`legion qsa-bench --topk`, #1240): the best time of a call over `reps` calls, and
-/// how many rows differ from the CPU rule ([`top_k_row`], the order included).
+/// [`topk_scores`] without ties, the top of each row in one window of `n / 64` pools (a
+/// different place each row): what a sample of the row sees least well (#1244).
+#[cfg(feature = "cuda")]
+pub(crate) fn topk_scores_cluster(n: usize, rows: usize, seed: u64) -> Vec<f32> {
+    let mut v = topk_scores(n, rows, 0, seed);
+    let w = (n / 64).max(1);
+    for (r, row) in v.chunks_mut(n).enumerate() {
+        let at = (r * 7919) % (n - w + 1);
+        for x in &mut row[at..at + w] {
+            *x += 1.0;
+        }
+    }
+    v
+}
+
+/// The score rows of `legion qsa-bench --topk`.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Debug)]
+pub enum TopkData {
+    /// [`topk_scores`] without ties.
+    Plain,
+    /// [`topk_scores`] rounded to this many levels.
+    Ties(u32),
+    /// [`topk_scores_cluster`].
+    Cluster,
+}
+
+/// [`top_k`] of `k` over `rows` score rows of `n` pools (`data`) on `backend` (`legion
+/// qsa-bench --topk`, #1240): the best time of a call over `reps` calls, and how many rows
+/// differ from the CPU rule ([`top_k_row`], the order included).
 #[cfg(feature = "cuda")]
 pub fn topk_ms(
     backend: &mut Backend,
     n: usize,
     rows: usize,
     k: usize,
-    levels: u32,
+    data: TopkData,
     reps: usize,
 ) -> (f64, usize) {
     use crate::ggml::ComputeAllocator;
-    let scores = topk_scores(n, rows, levels, 11 + n as u64);
+    let seed = 11 + n as u64;
+    let scores = match data {
+        TopkData::Plain => topk_scores(n, rows, 0, seed),
+        TopkData::Ties(levels) => topk_scores(n, rows, levels, seed),
+        TopkData::Cluster => topk_scores_cluster(n, rows, seed),
+    };
     let ctx = Context::new(8, 8);
     let s = ctx
         .new_tensor(types::F32, &[n as i64, rows as i64])

@@ -1637,7 +1637,8 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
 
 // ---- qsa_topk: one CTA of TK_T threads per row. Thread t owns the row's entries
 // [t * per, (t + 1) * per), in registers (PER >= per) or read again on every pass (PER == 0;
-// the launcher takes topk_wide_kernel, below, for rows of more than 64 entries a thread).
+// the launcher takes topk_cand_kernel or topk_wide_kernel, below, for rows of more than 64
+// entries a thread).
 // Three radix passes (11, 11 and 10 bits) find the k-th largest key with warp-aggregated
 // shared-memory histograms; one block scan then places each thread's entries above the
 // threshold and its tied ones (the lowest indexes first) in index order.
@@ -1863,12 +1864,10 @@ __device__ __forceinline__ void tw_load(const float * src, int n, int i, bool ve
     }
 }
 
-__global__ void __launch_bounds__(TK_T) topk_wide_kernel(legion_qsa_topk p) {
-    __shared__ int hist[TK_BINS];
-    __shared__ int sw[TK_T / 32];
-    __shared__ uint32_t s_digit;
-    __shared__ int s_need;
-
+// One row (blockIdx.x) of topk_wide_kernel; topk_cand_kernel's fallback. hist: TK_BINS ints,
+// sw: TK_T / 32.
+__device__ __forceinline__ void topk_wide_row(const legion_qsa_topk & p, int * hist, int * sw, uint32_t & s_digit,
+                                              int & s_need) {
     const int row = blockIdx.x, t = threadIdx.x, lane = t % 32;
     const float * src = (const float *) ((const char *) p.score + row * p.score_nb1);
     const bool vec = ((uintptr_t) src & 15) == 0;
@@ -1966,6 +1965,229 @@ __global__ void __launch_bounds__(TK_T) topk_wide_kernel(legion_qsa_topk p) {
         }
         a_base += tile_a;
         e_base += tile_e;
+    }
+}
+
+__global__ void __launch_bounds__(TK_T) topk_wide_kernel(legion_qsa_topk p) {
+    __shared__ int hist[TK_BINS];
+    __shared__ int sw[TK_T / 32];
+    __shared__ uint32_t s_digit;
+    __shared__ int s_need;
+    topk_wide_row(p, hist, sw, s_digit, s_need);
+}
+
+// The k-th largest key among every thread's reg[0 .. nv) (nv may differ by thread, PER is the
+// CTA's), with topk_kernel's three radix passes; *need_out: how many entries equal to it the
+// top k take. hist: TK_BINS ints, sw: TK_T / 32.
+template <int PER>
+__device__ __forceinline__ uint32_t tk_select(const uint32_t (&reg)[PER], int nv, int k, int * hist, int * sw,
+                                              uint32_t & s_digit, int & s_need, int * need_out) {
+    const int t = threadIdx.x, lane = t % 32;
+    uint32_t prefix = 0, pmask = 0;
+    int need = k;
+    const int shifts[3] = {21, 10, 0};
+    const int widths[3] = {11, 11, 10};
+    for (int pass = 0; pass < 3; pass++) {
+        const int shift = shifts[pass];
+        const uint32_t nb = 1u << widths[pass];
+        for (int i = t; i < TK_BINS; i += TK_T) {
+            hist[i] = 0;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < PER; j++) {
+            const bool in = j < nv && (reg[j] & pmask) == prefix;
+            const unsigned act = __ballot_sync(0xffffffff, in);
+            if (in) {
+                const int bin = (int) ((reg[j] >> shift) & (nb - 1));
+                const unsigned peers = __match_any_sync(act, bin);
+                if (lane == __ffs(peers) - 1) {
+                    atomicAdd(&hist[bin], __popc(peers));
+                }
+            }
+        }
+        __syncthreads();
+        constexpr int BPT = TK_BINS / TK_T;
+        const int b_hi = (int) nb - 1 - t * BPT;
+        int mine = 0;
+#pragma unroll
+        for (int b = 0; b < BPT; b++) {
+            mine += b_hi - b >= 0 ? hist[b_hi - b] : 0;
+        }
+        int total;
+        const int before = topk_scan(mine, sw, &total);
+        if (before < need && before + mine >= need) {
+            int acc = before;
+            for (int b = 0; b < BPT; b++) {
+                const int c = hist[b_hi - b];
+                if (acc + c >= need) {
+                    s_digit = (uint32_t) (b_hi - b);
+                    s_need = need - acc;
+                    break;
+                }
+                acc += c;
+            }
+        }
+        __syncthreads();
+        prefix |= s_digit << shift;
+        pmask |= (nb - 1) << shift;
+        need = s_need;
+        __syncthreads();
+    }
+    *need_out = need;
+    return prefix;
+}
+
+// ---- qsa_topk for wide rows with few picks (#1244): topk_wide_kernel reads the row from DRAM
+// four times (three radix passes and the emit). Here a sample of TC_S entries (TC_CH chunks of
+// 32, spread evenly over the row) gives a threshold: its r-th largest key, r chosen by the
+// launcher so that about 2 k + 6 n / TC_S entries of the row reach it. One sweep, with no block
+// barrier (the radix passes' pattern: a warp reads 1 KB in a row), appends every entry at or
+// above it, key and index, to shared memory in any order (one atomic a warp and step). With at
+// least k of them and at most TC_CAP they hold every entry at or above the row's k-th largest
+// key, so topk_kernel's radix select over them finds the row's threshold and `need` (a
+// histogram does not depend on the order). The entries above the threshold and those at it,
+// as (at it ? 2^31 : 0) | index, sorted (bitonic, in shared memory) give the output: the ones
+// above in index order, then the ones at it in index order, of which the first k are taken.
+// That is topk_kernel's output to the bit. Otherwise (fewer than k, more than TC_CAP, or more
+// than TK_BINS above or at the threshold: many ties) the row takes topk_wide_kernel's sweeps.
+// About 1.03 reads of the row instead of 4.
+
+constexpr int TC_S = TK_T * TW_V;       // sampled entries: TW_V a thread
+constexpr int TC_CH = TC_S / 32;        // chunks of 32 entries (128 bytes)
+constexpr int TC_CAP = 3072;            // appended entries
+constexpr int TC_PER = TC_CAP / TK_T;   // appended entries a thread in the select
+constexpr int TC_SMEM = (TK_BINS + 2 * TC_CAP) * (int) sizeof(int);
+// From 40K pools (160K of context): below it topk_wide_kernel's four sweeps mostly hit L2 and
+// take the same time (GB10, 4096 rows: 2.52 vs 2.57 ms at 32769 pools; 4.20 vs 3.60 at 47500).
+constexpr int TC_MIN_N = 40960;
+static_assert(TC_CAP % TK_T == 0, "topk_cand_kernel shape");
+
+__global__ void __launch_bounds__(TK_T, 3) topk_cand_kernel(legion_qsa_topk p, int r) {
+    extern __shared__ int tc_smem[];
+    int * hist = tc_smem;  // the radix histograms, then the sort
+    uint32_t * ckey = (uint32_t *) (tc_smem + TK_BINS);
+    int * cidx = tc_smem + TK_BINS + TC_CAP;
+    __shared__ int sw[TK_T / 32];
+    __shared__ uint32_t s_digit;
+    __shared__ int s_need, s_cnt;
+
+    const int row = blockIdx.x, t = threadIdx.x, lane = t % 32;
+    const float * src = (const float *) ((const char *) p.score + row * p.score_nb1);
+    const bool vec = ((uintptr_t) src & 15) == 0;
+
+    // The sample: chunk c = t / 4 starts at c (n - 32) / (TC_CH - 1), rounded down to 8 entries.
+    uint32_t thr;
+    {
+        const int c = t / 4;
+        const int off = (int) ((int64_t) c * (p.n - 32) / (TC_CH - 1)) & ~7;
+        uint32_t ks[TW_V];
+        tw_load(src, p.n, off + (t % 4) * TW_V, vec, ks);
+        int unused;
+        thr = tk_select<TW_V>(ks, TW_V, r, hist, sw, s_digit, s_need, &unused);
+    }
+    if (t == 0) {
+        s_cnt = 0;
+    }
+    __syncthreads();
+
+    // The sweep: entries at or above thr, appended a warp at a time.
+    for (int base = 0; base < p.n; base += TW_TILE) {
+        const int i = base + t * TW_V;
+        uint32_t k[TW_V];
+        tw_load(src, p.n, i, vec, k);
+        int c = 0;
+#pragma unroll
+        for (int j = 0; j < TW_V; j++) {
+            c += i + j < p.n && k[j] >= thr;
+        }
+        if (__ballot_sync(0xffffffff, c > 0) == 0) {
+            continue;
+        }
+        int v = c;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffff, v, o);
+            v += lane >= o ? y : 0;
+        }
+        int wbase = 0;
+        if (lane == 31) {
+            wbase = atomicAdd(&s_cnt, v);
+        }
+        int pos = __shfl_sync(0xffffffff, wbase, 31) + v - c;
+#pragma unroll
+        for (int j = 0; j < TW_V; j++) {
+            if (i + j < p.n && k[j] >= thr) {
+                if (pos < TC_CAP) {
+                    ckey[pos] = k[j];
+                    cidx[pos] = i + j;
+                }
+                pos++;
+            }
+        }
+    }
+    __syncthreads();
+    const int total = s_cnt;
+    if (total < p.k || total > TC_CAP) {
+        topk_wide_row(p, hist, sw, s_digit, s_need);
+        return;
+    }
+
+    // The k-th largest of the appended keys (the row's): thread t takes [t * per, t * per + per).
+    const int per = (total + TK_T - 1) / TK_T;
+    const int j0 = t * per, nv = max(0, min(per, total - j0));
+    uint32_t reg[TC_PER];
+#pragma unroll
+    for (int j = 0; j < TC_PER; j++) {
+        reg[j] = j < nv ? ckey[j0 + j] : 0;
+    }
+    int need;  // the sort takes the first k, so `need` is implied
+    const uint32_t prefix = tk_select<TC_PER>(reg, nv, p.k, hist, sw, s_digit, s_need, &need);
+    (void) need;
+
+    // The entries above it and at it, as sort keys, to hist[0 .. m); then pad to a power of two.
+    int s = 0;
+#pragma unroll
+    for (int j = 0; j < TC_PER; j++) {
+        s += j < nv && reg[j] >= prefix;
+    }
+    int m;
+    int at = topk_scan(s, sw, &m);
+    if (m > TK_BINS) {
+        topk_wide_row(p, hist, sw, s_digit, s_need);
+        return;
+    }
+    uint32_t * buf = (uint32_t *) hist;
+#pragma unroll
+    for (int j = 0; j < TC_PER; j++) {
+        if (j < nv && reg[j] >= prefix) {
+            buf[at++] = (reg[j] == prefix ? 0x80000000u : 0u) | (uint32_t) cidx[j0 + j];
+        }
+    }
+    int m2 = 2;
+    while (m2 < m) {
+        m2 <<= 1;
+    }
+    for (int j = m + t; j < m2; j += TK_T) {
+        buf[j] = 0xffffffffu;
+    }
+    __syncthreads();
+    for (int size = 2; size <= m2; size <<= 1) {
+        for (int stride = size / 2; stride > 0; stride >>= 1) {
+            for (int j = t; j < m2 / 2; j += TK_T) {
+                const int lo = 2 * j - (j & (stride - 1)), hi = lo + stride;
+                const uint32_t a = buf[lo], b = buf[hi];
+                if ((a > b) == ((lo & size) == 0)) {
+                    buf[lo] = b;
+                    buf[hi] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    int32_t * dst = (int32_t *) ((char *) p.dst + row * p.dst_nb1);
+    for (int j = t; j < p.k; j += TK_T) {
+        dst[j] = (int32_t) (buf[j] & 0x7fffffffu);
     }
 }
 
@@ -2662,6 +2884,16 @@ int legion_qsa_topk_launch(const legion_qsa_topk * p, void * stream) {
         topk_kernel<32><<<p->rows, TK_T, 0, st>>>(*p);
     } else if (per <= 64) {
         topk_kernel<64><<<p->rows, TK_T, 0, st>>>(*p);
+    } else if (p->n >= TC_MIN_N && 4 * p->k <= TC_CAP) {
+        // The sample's r-th largest: the sample holds k TC_S / n of the row's top k on average;
+        // r is twice that + 6, so about 2 k + 6 n / TC_S entries of the row reach it (fewer
+        // than k or more than TC_CAP only takes the fallback, the same output).
+        const int r = min(TC_S, (int) ceil(2.0 * p->k * TC_S / p->n) + 6);
+        if (cudaFuncSetAttribute(topk_cand_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, TC_SMEM) !=
+            cudaSuccess) {
+            return 2;
+        }
+        topk_cand_kernel<<<p->rows, TK_T, TC_SMEM, st>>>(*p, r);
     } else {
         topk_wide_kernel<<<p->rows, TK_T, 0, st>>>(*p);
     }
