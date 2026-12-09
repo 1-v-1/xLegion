@@ -1612,7 +1612,9 @@ impl Model {
             // it here and project the streams: the next mixer then reads the projected
             // streams, as in the engine this feature was ported from. (Layers a `--tp-overlap`
             // step runs through `micro_layer` take no projection; serve warns about the mix.)
-            if cvec::steered(il) {
+            // The stream width goes with the layer: a bundled vector takes effect on the width
+            // of the model that builds this graph.
+            if cvec::steered(il, e) {
                 res = flush(res, &mut pending);
                 let w = self.w(&format!("blk.{il}.hc_attn_up.weight"))?;
                 res = cvec::project(ctx, il, res, w)?;

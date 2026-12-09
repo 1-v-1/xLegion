@@ -869,14 +869,17 @@ pub(super) struct ModelArgs {
     /// contiguous split. Every rank must pass the same file. Off by default.
     #[arg(long, requires = "tp_moe_ep", value_name = "FILE")]
     pub tp_moe_ep_place: Option<PathBuf>,
-    /// qwen4exp (Qwen3.8-Flash-Next): drop one direction from every hyper-connection stream
-    /// after each steered layer's FFN write (`h -= s · (h · v) · v`, per-layer directions).
-    /// `on` loads the vector bundled with Legion (`data/speed-projection/`, steers layers
-    /// 4-44, Strata's `--experimental-speed-projection on` profile); a path loads another
+    /// qwen4exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B): drop one direction from every
+    /// hyper-connection stream after each steered layer's FFN write (`h -= s · (h · v) · v`,
+    /// per-layer directions). `on` uses the vectors bundled with Legion
+    /// (`data/speed-projection/`), taking the one whose width is the model's stream width:
+    /// layers 4-44 for a 2560-wide Qwen3.8-Flash-Next (Strata's
+    /// `--experimental-speed-projection on` profile), every layer the file carries for a
+    /// 2048-wide Qwen4-35B-A3B (alesha-pro's refusal control vector). A path loads another
     /// `controlvector` GGUF (llama.cpp's format) and steers every layer it carries; `off`
-    /// (default) runs the stock model. The bundled vector is a refusal-direction projection:
+    /// (default) runs the stock model. The bundled vectors are refusal-direction projections:
     /// the model declines far fewer requests, and removing refusals removes a safety
-    /// behaviour - you are responsible for what the model writes with it on. The tables live
+    /// behaviour - you are responsible for what the model writes with them on. The tables live
     /// on each device the model runs on and only steered layers build a projection node (and
     /// fold their FFN write one mixer earlier than the fused combine would), so the rest of
     /// the model runs untouched; other architectures ignore the flag, and a vector of another
@@ -2149,33 +2152,30 @@ pub fn bind_numa(args: &mut ServeArgs) -> anyhow::Result<Option<Placement>> {
         .map_err(anyhow::Error::msg)
 }
 
-/// `--speed-projection`: load the control vector [`cvec`] before the model builds any graph.
-/// `off` (default) loads nothing; `on` takes the vector bundled in the repo and the range its
-/// package recommends; anything else names another `controlvector` GGUF, steering every layer
-/// it carries. A file the qwen4exp stack cannot use is a start-up error, not a silent drop.
+/// `--speed-projection`: hand the control vector to [`cvec`] before the model builds any
+/// graph. `off` (default) loads nothing; `on` prepares the vectors bundled in the repo, of
+/// which the model takes the one whose width is its own stream width at its first graph (the
+/// model is not loaded here yet); anything else names another `controlvector` GGUF, steering
+/// every layer it carries. A file the qwen4exp stack cannot use is a start-up error, not a
+/// silent drop.
 fn load_speed_projection(choice: &str, tp_overlap: legion::tp_net::Overlap) -> anyhow::Result<()> {
     use legion::model::qwen4::cvec;
-    let (bytes, name, range) = match choice {
-        "off" | "" => return Ok(()),
-        "on" => (
-            std::borrow::Cow::Borrowed(cvec::BUNDLED),
-            "data/speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
-                .to_string(),
-            cvec::BUNDLED_RANGE,
-        ),
-        path => {
-            let p = std::path::Path::new(path);
-            let bytes = std::fs::read(p)
-                .map_err(|e| anyhow::anyhow!("--speed-projection: cannot read {path}: {e}"))?;
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string());
-            // Every layer the file carries; the stack ignores a layer it does not have.
-            (std::borrow::Cow::Owned(bytes), name, (1, usize::MAX))
-        }
+    if matches!(choice, "off" | "") {
+        return Ok(());
+    }
+    let summary = if choice == "on" {
+        cvec::load_bundled().map_err(|e| anyhow::anyhow!("{e}"))?
+    } else {
+        let p = std::path::Path::new(choice);
+        let bytes = std::fs::read(p)
+            .map_err(|e| anyhow::anyhow!("--speed-projection: cannot read {choice}: {e}"))?;
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| choice.to_string());
+        // Every layer the file carries; the stack ignores a layer it does not have.
+        cvec::load(&bytes, &name, (1, usize::MAX)).map_err(|e| anyhow::anyhow!("{e}"))?
     };
-    let summary = cvec::load(&bytes, &name, range).map_err(|e| anyhow::anyhow!("{e}"))?;
     tracing::info!("speed projection (experimental): {summary}");
     if !matches!(tp_overlap, legion::tp_net::Overlap::Off) {
         tracing::warn!(

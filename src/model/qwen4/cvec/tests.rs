@@ -117,23 +117,52 @@ fn prepare_normalizes_and_clamps() {
     );
 }
 
+/// The bundled files against what the packages beside them say: the width, the layers they
+/// carry, and the unit norms their loaders assume.
 #[test]
-fn the_bundled_vector_is_what_its_package_says() {
-    let p = parse(BUNDLED, "bundled").expect("the bundled file parses");
+fn the_bundled_vectors_are_what_their_packages_say() {
+    // A third bundled width means a new model: its expectations belong here too.
+    assert_eq!(BUNDLED.len(), 2);
+    let read = |b: &Bundled| {
+        let p = parse(b.bytes, b.name).expect("a bundled file parses");
+        assert_eq!(p.model_hint.as_deref(), Some("qwen4exp"), "{}", b.name);
+        let l = prepare(&p, b.name, b.range).expect("its own range applies");
+        (p, l)
+    };
+
+    // Qwen3.8-Flash-Next: 47 directions of 2560, Strata's profile steered 4..44.
+    let (p, l) = read(&BUNDLED[0]);
     assert_eq!(p.n_embd, 2560, "Qwen3.8-Flash-Next is 2560 wide");
-    assert_eq!(p.model_hint.as_deref(), Some("qwen4exp"));
-    let layers: Vec<usize> = p.dirs.keys().copied().collect();
-    assert_eq!(layers.first(), Some(&1));
-    assert_eq!(layers.last(), Some(&47));
-    let l = prepare(&p, "bundled", BUNDLED_RANGE).unwrap();
+    assert_eq!(p.dirs.keys().min(), Some(&1));
+    assert_eq!(p.dirs.keys().max(), Some(&47));
     // Strata's profile steers 4..44 and reports 41 steered layers.
     let n = l.steered.iter().filter(|&&s| s).count();
     assert_eq!(n, 41, "{n} steered, expected 41");
     assert!(steers(&l, 4) && steers(&l, 44));
     assert!(!steers(&l, 3) && !steers(&l, 45));
-    // The package's directions are unit: the norms stay near 1, and every row stays unit.
-    for layer in 4..=44 {
-        let v = &l.dir[layer * 2560..(layer + 1) * 2560];
+    assert_unit_rows(&l, 4..=44);
+
+    // Qwen4-35B-A3B: 39 directions of 2048 (a 40-layer model, layer 0 has none), and its
+    // package runs every layer the file carries.
+    let (p, l) = read(&BUNDLED[1]);
+    assert_eq!(p.n_embd, 2048, "Qwen4-35B-A3B is 2048 wide");
+    assert_eq!(
+        p.dirs.keys().copied().collect::<Vec<_>>(),
+        (1..=39).collect::<Vec<_>>,
+        "one direction per layer of 1..39"
+    );
+    let n = l.steered.iter().filter(|&&s| s).count();
+    assert_eq!(n, 39, "{n} steered, expected 39");
+    assert!(steers(&l, 1) && steers(&l, 39));
+    assert!(!steers(&l, 40), "the model has no layer 40 to steer");
+    assert_unit_rows(&l, 1..=39);
+}
+
+/// Every row the vector steers is unit. The loader normalizes whatever a file ships, so this
+/// checks the file against its package rather than the loader against itself.
+fn assert_unit_rows(l: &Loaded, layers: std::ops::RangeInclusive<usize>) {
+    for layer in layers {
+        let v = &l.dir[layer * l.n_embd..(layer + 1) * l.n_embd];
         let mut nrm = 0f64;
         for &x in v {
             nrm += (x as f64) * (x as f64);
@@ -148,6 +177,27 @@ fn the_bundled_vector_is_what_its_package_says() {
             l.s[layer]
         );
     }
+}
+
+/// `--speed-projection on` prepares both bundled widths and lets each model take its own:
+/// 2560 for Qwen3.8-Flash-Next, 2048 for Qwen4-35B-A3B, nothing for a third width.
+#[test]
+fn pick_takes_the_vector_of_the_models_width() {
+    let table = |n_embd: usize| {
+        Arc::new(Loaded {
+            n_embd,
+            n_layers: 1,
+            dir: vec![],
+            s: vec![],
+            steered: vec![true],
+            summary: format!("{n_embd}"),
+        })
+    };
+    let waiting = vec![table(2560), table(2048)];
+    assert!(pick(&waiting, 2560).is_some_and(|l| l.summary == "2560"), "the 2560 table");
+    assert!(pick(&waiting, 2048).is_some_and(|l| l.summary == "2048"), "the 2048 table");
+    assert!(pick(&waiting, 4096).is_none(), "a model of another width runs stock");
+    assert!(pick(&[], 2048).is_none(), "nothing waits once the first graph has chosen");
 }
 
 /// The CPU op against the formula, on a graph built the way `project` builds one: streams of
@@ -166,8 +216,8 @@ fn cpu_op_projects_the_streams() {
     ]);
     let bytes = control_gguf("controlvector", "qwen4exp", 32, &d);
     load(&bytes, "test", (2, 2)).unwrap(); // only layer 2 steered
-    assert!(steered(2));
-    assert!(!steered(1) && !steered(3));
+    assert!(steered(2, e));
+    assert!(!steered(1, e) && !steered(3, e));
 
     let backend = Backend::cpu().unwrap();
     let ctx = Context::new(16, 16);
@@ -234,7 +284,7 @@ fn cpu_op_projects_the_streams() {
         7
     ));
     assert!(!loaded(), "the mismatch dropped the vector");
-    assert!(!steered(2), "cleared: the stack runs stock again");
+    assert!(!steered(2, e), "cleared: the stack runs stock again");
 }
 
 fn floats(b: &[u8]) -> Vec<f32> {

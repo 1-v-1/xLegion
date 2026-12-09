@@ -10,9 +10,11 @@
 //! it on.
 //!
 //! The vector is a `controlvector` GGUF (llama.cpp's format): `direction.<l>` tensors of
-//! `n_embd` F32 values, layer 0 unused. The bundled one (`data/speed-projection/`, see its
-//! README) was made from Qwen3.8-Flash-Next activations and steers layers 4-44;
-//! `--speed-projection <FILE>` loads another and steers every layer it carries.
+//! `n_embd` F32 values, layer 0 unused. `data/speed-projection/` bundles one per qwen4exp
+//! width - 2560 (Qwen3.8-Flash-Next, layers 4-44) and 2048 (Qwen4-35B-A3B, every layer its
+//! file carries) - and `--speed-projection on` takes the one whose width is the model it is
+//! served with; `--speed-projection <FILE>` loads another and steers every layer it carries.
+//! The README beside the files says where each direction comes from.
 //!
 //! The projection is a graph node ([`project`], the `cvec_project` [`ExternalOp`]) built only
 //! where it applies, so an unloaded vector costs nothing and unsteered layers run untouched.
@@ -32,19 +34,54 @@ use crate::model::core::ModelError;
 #[cfg(test)]
 mod tests;
 
-/// The bundled Qwen3.8-Flash-Next vector (its README stands beside it in the repo).
-pub const BUNDLED: &[u8] = include_bytes!(
-    "../../../data/speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
-);
+/// A vector bundled in `data/speed-projection/` (a README stands beside them in the repo).
+pub struct Bundled {
+    /// The file's bytes.
+    bytes: &'static [u8],
+    /// What to log it by, and where its README is.
+    name: &'static str,
+    /// The layers the package that published it steers with it, clamped to what the file
+    /// carries by [`prepare`].
+    range: (usize, usize),
+    /// A line to keep in front of the user with this vector's name: what its own package did
+    /// and did not measure. Part of what the log says, so a turn-on is never just a name.
+    note: Option<&'static str>,
+}
 
-/// The layers Strata's `--experimental-speed-projection on` profile steers with the bundled
-/// vector (inclusive).
-pub const BUNDLED_RANGE: (usize, usize) = (4, 44);
+/// The bundled vectors: one per qwen4exp stream width. A model takes the one whose `n_embd`
+/// is its own ([`choose_bundled`]) - 2560 is Qwen3.8-Flash-Next, 2048 is Qwen4-35B-A3B
+/// (#1236). Both are refusal-direction projections: turning one on removes a safety
+/// behaviour, and each package scored its own on its own model.
+pub const BUNDLED: &[Bundled] = &[
+    Bundled {
+        // Strata's `--experimental-speed-projection`, from a direction made of
+        // Qwen3.8-Flash-Next activations.
+        bytes: include_bytes!(
+            "../../../data/speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
+        ),
+        name: "data/speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf",
+        // Strata's `--experimental-speed-projection on` profile.
+        range: (4, 44),
+        // Its package's scores ride along beside the file (the JSON and the README); we have
+        // not re-scored them, and never said we had.
+        note: None,
+    },
+    Bundled {
+        // alesha-pro's refusal control vector for Qwen4-35B-A3B: three orthogonalized
+        // directions per layer cycled across the layers, which is what its own usage runs.
+        bytes: include_bytes!("../../../data/speed-projection/qwen4-35b-a3b-cvec-nht.gguf"),
+        name: "data/speed-projection/qwen4-35b-a3b-cvec-nht.gguf",
+        // Every layer the file carries (1-39 of the model's 40), as its package runs it.
+        range: (1, usize::MAX),
+        note: Some("as published by its package: Legion has not scored its refusals, KL or cost"),
+    },
+];
 
 /// One loaded vector: per-layer unit directions and their scales, host memory.
 #[derive(Debug)]
 struct Loaded {
-    /// `n_embd` the vector was made for (2560 for Qwen3.8-Flash-Next).
+    /// `n_embd` the vector was made for (2560 for Qwen3.8-Flash-Next, 2048 for
+    /// Qwen4-35B-A3B): what a model's stream width is compared against.
     n_embd: usize,
     /// Rows of `dir` and `s`: one past the highest direction the file carried.
     n_layers: usize,
@@ -59,6 +96,13 @@ struct Loaded {
 }
 
 static LOADED: RwLock<Option<Arc<Loaded>>> = RwLock::new(None);
+
+/// The prepared bundled tables, waiting for a qwen4exp graph to say what width it is
+/// ([`choose_bundled`]). Empty except between `--speed-projection on` and that first graph.
+static WAITING: RwLock<Vec<Arc<Loaded>>> = RwLock::new(Vec::new());
+
+/// Whether the bundled question was already answered for this process ([`choose_bundled`]).
+static CHOSEN: Once = Once::new();
 
 /// Whether a width mismatch was already reported (after it the vector stops steering, so the
 /// per-pass check costs nothing).
@@ -255,9 +299,10 @@ fn parse(bytes: &[u8], name: &str) -> Result<Parsed, String> {
     })
 }
 
-/// Loads a vector from `bytes` (the bundled file or one the user named), steering the layers
-/// of `range` the file covers, and reports what it steers. With CUDA built in the tables are
-/// handed to the CUDA side, which uploads them per device at first use ([`project`]).
+/// Loads a vector from `bytes` (a file the user named), steering the layers of `range` the
+/// file covers, and reports what it steers. A named file wins over anything bundled and
+/// waiting. With CUDA built in the tables are handed to the CUDA side, which uploads them per
+/// device at first use ([`project`]).
 pub fn load(bytes: &[u8], name: &str, range: (usize, usize)) -> Result<String, String> {
     let p = parse(bytes, name)?;
     if let Some(hint) = &p.model_hint
@@ -265,22 +310,55 @@ pub fn load(bytes: &[u8], name: &str, range: (usize, usize)) -> Result<String, S
     {
         tracing::warn!("speed projection: {name} was made for '{hint}', not qwen4exp");
     }
-    let loaded = prepare(&p, name, range)?;
+    let loaded = Arc::new(prepare(&p, name, range)?);
+    // A named file wins over anything bundled and waiting.
+    WAITING.write().unwrap().clear();
+    let summary = loaded.summary.clone();
+    install(loaded)?;
+    Ok(summary)
+}
+
+/// Prepares every bundled vector and lets the first qwen4exp graph take the one whose width is
+/// the model's ([`steered`], [`choose_bundled`]). Only the choice is deferred: the model is
+/// not loaded when `--speed-projection on` is read, and its stream width is what decides
+/// which bundled file belongs to it. Returns what waits for what, for the log.
+pub fn load_bundled() -> Result<String, String> {
+    let mut waiting = Vec::with_capacity(BUNDLED.len());
+    let mut takes = Vec::with_capacity(BUNDLED.len());
+    for b in BUNDLED {
+        let mut l = prepare(&parse(b.bytes, b.name)?, b.name, b.range)?;
+        if let Some(note) = b.note {
+            l.summary.push_str(&format!(" - {note}"));
+        }
+        takes.push(format!("a {}-wide model takes {}", l.n_embd, l.summary));
+        waiting.push(Arc::new(l));
+    }
+    *LOADED.write().unwrap() = None;
+    *WAITING.write().unwrap() = waiting;
+    Ok(format!(
+        "{} bundled vectors, taken by the model's stream width at its first graph ({})",
+        takes.len(),
+        takes.join("; ")
+    ))
+}
+
+/// Publishes a prepared vector. With CUDA built in the tables are copied to the CUDA side,
+/// which uploads them per device at graph build; the graph builders read [`LOADED`].
+fn install(l: Arc<Loaded>) -> Result<(), String> {
     #[cfg(feature = "cuda")]
     if unsafe {
         legion_cvec_store(
-            loaded.dir.as_ptr(),
-            loaded.s.as_ptr(),
-            loaded.n_layers as i32,
-            loaded.n_embd as i64,
+            l.dir.as_ptr(),
+            l.s.as_ptr(),
+            l.n_layers as i32,
+            l.n_embd as i64,
         )
     } != 0
     {
         return Err("speed projection: the CUDA side rejected the tables".into());
     }
-    let summary = loaded.summary.clone();
-    *LOADED.write().unwrap() = Some(Arc::new(loaded));
-    Ok(summary)
+    *LOADED.write().unwrap() = Some(l);
+    Ok(())
 }
 
 /// The tables [`parse`] finds, normalized and clamped to `range` (what the file carries
@@ -356,10 +434,45 @@ fn steers(l: &Loaded, il: usize) -> bool {
     l.steered.get(il).copied().unwrap_or(false)
 }
 
+/// The one of `waiting` whose width is a model's `n_embd` (pure, as the tests want it).
+fn pick(waiting: &[Arc<Loaded>], n_embd: usize) -> Option<Arc<Loaded>> {
+    waiting.iter().find(|l| l.n_embd == n_embd).cloned()
+}
+
+/// Takes the bundled vector of a model's width, if one is waiting. The first qwen4exp graph
+/// answers for the whole process - every graph of a run has the same stream width - so what is
+/// left per layer is one atomic load. A model of a width none of the bundled files was made
+/// for is reported once and runs stock.
+fn choose_bundled(n_embd: usize) {
+    CHOSEN.call_once(|| {
+        let waiting = WAITING.read().unwrap().clone();
+        let Some(l) = pick(&waiting, n_embd) else {
+            if !waiting.is_empty() {
+                let widths: Vec<usize> = waiting.iter().map(|l| l.n_embd).collect();
+                tracing::warn!(
+                    "speed projection off: no bundled vector is a {n_embd}-wide model's \
+                     (bundled: {widths:?}); running stock"
+                );
+            }
+            return;
+        };
+        WAITING.write().unwrap().clear();
+        let summary = l.summary.clone();
+        if let Err(e) = install(l) {
+            tracing::warn!("speed projection off: {e}");
+            return;
+        }
+        tracing::info!("speed projection: {summary}");
+    });
+}
+
 /// Whether the main loop must fold layer `il`'s block output into the streams now (before the
 /// projection) rather than leave it for the next mixer. `false` with no vector loaded, so an
-/// unloaded model runs exactly as before.
-pub(super) fn steered(il: usize) -> bool {
+/// unloaded model runs exactly as before. `n_embd` is that model's stream width: bundled
+/// vectors wait for it ([`choose_bundled`]), which of them takes effect being the width of the
+/// model that builds the first graph.
+pub(super) fn steered(il: usize, n_embd: usize) -> bool {
+    choose_bundled(n_embd);
     LOADED
         .read()
         .unwrap()

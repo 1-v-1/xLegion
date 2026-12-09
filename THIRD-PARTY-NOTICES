@@ -337,3 +337,12 @@ Qwen3.8-Flash-Next experimental speed projection
   control vector made from Qwen3.8-Flash-Next activations; the Qwen Community
   License 1.0 of the model applies to it. A refusal-direction projection:
   see the README beside the file for what turning it on does.
+
+Qwen4-35B-A3B refusal control vector (NHT)
+  data/speed-projection/qwen4-35b-a3b-cvec-nht.gguf
+  Copied unchanged from https://huggingface.co/alesha-pro/
+  Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF (qwen4-35b-a3b-cvec-nht.gguf, sha256
+  71a74c30…2121c55), Apache-2.0; the base model Qwen/Qwen4-35B-A3B is
+  Apache-2.0 too. The 2048-wide twin of the entry above, carrying one of three
+  orthogonalized refusal directions per layer: see the README beside the file
+  for what it is, and for the fact that we have not scored it here.
