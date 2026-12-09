@@ -138,6 +138,7 @@ impl Model {
             n,
             exclusive: false,
             split,
+            mtp: false,
         };
         let w = |name: &str| self.lw(il, name);
 

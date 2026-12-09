@@ -1533,6 +1533,10 @@ pub struct Pass<'a> {
     /// ([`GroupShape::last_only`], [`paged::attention_last`]); shared by the groups, which run
     /// one after another. `None`: every row computed.
     pub(crate) split: Option<Tensor<'a>>,
+    /// An MTP head drafts from this step's captured rows ([`StepOpts::mtp`]): a capture of
+    /// the last layer is what that head reads, not a draft model's tap (qwen4exp's
+    /// hyper-connection streams against a block input).
+    pub(crate) mtp: bool,
 }
 
 impl<'a> Pass<'a> {
@@ -3594,6 +3598,7 @@ impl Model {
             n,
             exclusive: false,
             split: None,
+            mtp: opts.mtp,
         };
         let arch = &hp.arch;
         let x = match inputs.res_in {

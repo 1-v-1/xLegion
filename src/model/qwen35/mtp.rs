@@ -90,6 +90,7 @@ impl Model {
             n,
             exclusive: false,
             split: None,
+            mtp: false,
         };
         let w = |name: &str| self.lw(il, name);
         let tok = ctx.get_rows(self.w("token_embd.weight")?, inputs.tokens);

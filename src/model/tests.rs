@@ -27,7 +27,12 @@ fn qwen4exp_parses_to_the_qwen4_module() {
     let q = qwen4::params(&hp).expect("qwen4exp hyperparameters");
     assert_eq!(hp.arch.residual_streams(), q.hc.n);
     assert!(hp.arch.sigmoid_gate() && hp.arch.output_ready() && hp.arch.mtp());
-    assert!(!hp.arch.external_drafters());
+    // A draft model's taps (DFlash, #1373): the next layer's block input, the last layer's
+    // in its own run.
+    assert!(hp.arch.external_drafters());
+    assert_eq!(hp.arch.capture_runs_in(0, hp.n_layer), 1);
+    let last = hp.n_layer - 1;
+    assert_eq!(hp.arch.capture_runs_in(last, hp.n_layer), last);
     let c = hp
         .arch
         .token_conv(&hp)

@@ -185,6 +185,7 @@ impl Model {
             n,
             exclusive: !hp.arch.mtp_sees_own_position(),
             split: None,
+            mtp: false,
         };
         // It writes no cache: keep the cell inputs in the graph so they get memory.
         pass.graph.borrow_mut().expand(inputs.cells);

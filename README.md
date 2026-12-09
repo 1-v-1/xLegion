@@ -219,6 +219,7 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 | Legion | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | none ²³ | 37-38 | 113.3 | 264.0 | 4,272 | 4,455 | 4,067 |
 | vLLM 0.35.0rc1 ²⁴ | NVFP4 | none | 40-41 | 120.3 | 283.1 | 4,606 | 4,859 | 5,324 |
 | Legion | NVFP4 | MTP ²⁵ | **57-69** | **132.4** | 262.4 | 4,077 | **4,372** | 3,990 |
+| Legion | NVFP4 | DFlash 2 ²⁸ | **58-103** | 128.4 | 243.2 | 4,234 | 4,430 | 4,031 |
 | vLLM 0.35.0rc1 ²⁴ | NVFP4 | MTP n=2 | 54-66 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 |
 | Legion | [Q5_K_M GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | none ²⁷ | **54-55** | **116.8** | **224.2** | **3,146** | **3,154** | **2,963** |
 | llama.cpp b12062 | Q5_K_M GGUF | none ²⁷ | 51-53 | 105.2 | 177.6 | 2,119 | 2,051 | 1,853 |
@@ -329,6 +330,14 @@ accepted length 1.7-2.3 at 1 user and 2.1 at 4 users, no drafting at 16 users; w
 110.7, 241.0, 2,900, 3,063, 2,908. llama.cpp drafts with the file's own MTP layer (`--spec-type draft-mtp`, 29-53% of
 drafts accepted). Legion 2026-12-09 (one server without drafting, the mean of two with MTP), llama.cpp 2026-12-07
 (two servers each).
+
+²⁸ [RadixArk's DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (5 layers, blocks of 8),
+`--spec dflash` with the default adaptive depth (see the run command), 2026-12-09, this section's client. Mean accepted
+length 3.3 at 1 user (up to 7 drafts), 2.0 at 4 users; at 16 users the depth policy mostly stops drafting but the
+drafter still takes in every token, 8% under the row without drafting. Greedy text differs from that row after 200-250
+characters (the verify steps round differently) and is the same with the adaptive depth, `--deterministic` and
+`--deterministic --spec-k 3`. With `--deterministic --spec-k 3`: 60 / 83 / 72 tok/s, 132.2 at 4 users, 286.1 at 16.
+vLLM cannot run this drafter for this model yet.
 
 Measured 2026-10-20 to 2026-12-09. Each new speed record is added here.
 

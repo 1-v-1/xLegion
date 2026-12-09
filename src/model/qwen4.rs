@@ -620,6 +620,30 @@ pub(crate) fn step_pools_new(g: &Group<'_>, kpool: usize) -> usize {
     }
 }
 
+/// The layer whose block input a draft model's capture of layer `il` (of `n_layer`) is: the
+/// next one (vLLM's `block_input` tap at aux layer `il + 1`, #1373), `None` for the last
+/// layer (the final mixer's output). `LEGION_DEBUG_QWEN4_TAP_OWN=1`: layer `il`'s own block
+/// input (a probe of the tap's offset).
+fn tap_block(il: usize, n_layer: usize) -> Option<usize> {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OWN.get_or_init(|| std::env::var("LEGION_DEBUG_QWEN4_TAP_OWN").is_ok_and(|v| v == "1")) {
+        return Some(il);
+    }
+    (il + 1 < n_layer).then_some(il + 1)
+}
+
+/// Whether `--tp-overlap` may run a step's split layers in two micro-batches with this
+/// rank's draft-model `taps` requested, `draft_taps` telling whether any rank's steps capture
+/// them ([`crate::tp_net::micro::draft_taps`]): only when neither does, as the micro-batched
+/// layers do not hand their block inputs out (#1373). Without `--tp-draft-split` only rank 0
+/// holds the draft model and requests taps, so its own `taps` alone would split the
+/// followers' steps but not rank 0's and the ranks' exchanges would differ; `draft_taps`
+/// comes from the config every rank shares, so every rank makes the same choice. Steps of
+/// servers without a block drafter (MTP's capture, plain steps) keep the micro-batches.
+fn micro_with_taps(taps: &[usize], draft_taps: bool) -> bool {
+    taps.is_empty() && !draft_taps
+}
+
 /// The per-layer embedding's conv history at a prompt group's captures
 /// ([`crate::model::core::capture`]): the `hist` inputs of `x` (`[width, n_tok, ..]`) before
 /// each, into its saved slot.
@@ -1435,14 +1459,19 @@ impl Model {
     /// only and the result is the final mixer's output for those rows (`[n_embd, n_out]`);
     /// without, the residual streams. With `capture`, the last layer runs on every row and the
     /// second result is the residual streams of all of them, `[n_embd × hc, n]` (what an MTP
-    /// head reads), before the output rows are cropped.
+    /// head reads), before the output rows are cropped. The third is a draft model's `taps`
+    /// (layers `il`, see [`Qwen4Params`]'s `layers`): layer `il + 1`'s block input for every row, or
+    /// for the last layer the final mixer's output for every row, `[n_embd, n]` F32 each, in
+    /// the order of `taps`. With the last layer among them, that layer runs on every row too.
+    #[allow(clippy::type_complexity)]
     fn hc_layers<'a>(
         &'a self,
         pass: &Pass<'a>,
         x: Tensor<'a>,
         capture: bool,
+        taps: &[usize],
         layers: std::ops::Range<usize>,
-    ) -> Result<(Tensor<'a>, Option<Tensor<'a>>), ModelError> {
+    ) -> Result<(Tensor<'a>, Option<Tensor<'a>>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
         let hp = &self.hp;
         let q4 = self.qwen4();
@@ -1456,6 +1485,17 @@ impl Model {
             ctx.reshape_3d(x, e, hc.n, n)
         };
         let last = layers.end == hp.n_layer;
+        // A draft model's taps: the block inputs this stage computes, then the final mixer's.
+        let final_tap = last && taps.iter().any(|&t| tap_block(t, hp.n_layer).is_none());
+        let mut tapped: Vec<(usize, Tensor<'a>)> = Vec::with_capacity(taps.len());
+        let as_tap = |t: Tensor<'a>| {
+            let t = if t.ty() == types::F32 {
+                t
+            } else {
+                ctx.cast(t, types::F32)
+            };
+            if t.is_contiguous() { t } else { ctx.cont(t) }
+        };
         // A block's output waits to be combined into the streams until the next mixer, which
         // does both in one op on a GPU (see `hc_mix_after`).
         let mut pending: Option<(Tensor<'a>, Tensor<'a>)> = None;
@@ -1549,7 +1589,10 @@ impl Model {
                 res = ctx.reshape_3d(flat, e, hc.n, m);
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
-                micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
+                let draft_taps = sp.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
+                if micro_with_taps(taps, draft_taps) {
+                    micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
+                }
             }
             if let Some(st) = micro.as_mut() {
                 self.micro_layer(pass, il, st)?;
@@ -1565,6 +1608,11 @@ impl Model {
             } else {
                 gather_in(h, il, "attn_q.weight")
             };
+            for &t in taps {
+                if tap_block(t, hp.n_layer) == Some(il) {
+                    tapped.push((t, as_tap(h)));
+                }
+            }
             let mut attn = if hp.is_recurrent(il) {
                 self.delta_net(pass, il, h)?
             } else {
@@ -1572,6 +1620,7 @@ impl Model {
             };
             if il + 1 == hp.n_layer
                 && !capture
+                && !final_tap
                 && let Some(rows) = pass.out_rows
             {
                 // Everything below is per token: keep only the rows that produce logits.
@@ -1616,18 +1665,37 @@ impl Model {
             res = gather(res, &mut pending);
         }
         res = flush(res, &mut pending);
+        if final_tap {
+            // The final mixer over every row for the drafter; the logits keep their own mixer
+            // over the output rows below, so their bits do not depend on the tap.
+            let mixed = self.hc_mix(ctx, res, "output_hc", false, false)?.0;
+            tapped.push((hp.n_layer - 1, as_tap(mixed)));
+        }
+        if let Some(il) = taps.iter().find(|il| !tapped.iter().any(|(t, _)| t == *il)) {
+            // (A tap of a layer this stage does not run, or one the loop above skipped.)
+            return Err(ModelError::Unsupported(format!(
+                "a draft model's tap of layer {il} (the next layer's block input) in this step"
+            )));
+        }
+        tapped.sort_by_key(|(il, _)| taps.iter().position(|t| t == il));
         if !last {
-            return Ok((ctx.reshape_2d(res, e * hc.n, n), None));
+            return Ok((ctx.reshape_2d(res, e * hc.n, n), None, tapped));
         }
         let all = capture.then(|| ctx.reshape_2d(res, e * hc.n, n));
         if n_out == 0 {
-            return Ok((res, all));
+            return Ok((res, all, tapped));
         }
-        if capture && let Some(rows) = pass.out_rows {
+        if (capture || final_tap)
+            && let Some(rows) = pass.out_rows
+        {
             let flat = ctx.get_rows(ctx.reshape_2d(res, e * hc.n, n), rows);
             res = ctx.reshape_3d(flat, e, hc.n, n_out);
         }
-        Ok((self.hc_mix(ctx, res, "output_hc", false, false)?.0, all))
+        Ok((
+            self.hc_mix(ctx, res, "output_hc", false, false)?.0,
+            all,
+            tapped,
+        ))
     }
 
     /// Adds the per-layer n-gram embedding to the residual streams `res` in layer `il`.
@@ -2933,8 +3001,13 @@ impl Arch for Qwen4Params {
         m.qsa_mask(pass, il, gi, iq, mask)
     }
 
-    /// The hyper-connection stack ([`Model::hc_layers`]); a capture is the residual streams
-    /// of the last layer, which is what the MTP head reads.
+    /// The hyper-connection stack ([`Model::hc_layers`]). For an MTP head (`pass.mtp`) a
+    /// capture is the residual streams of the last layer, which is what that head reads. For
+    /// a draft model (DFlash, #1373) a capture of layer `il` is the next layer's block input
+    /// (its attention mixer's output, after the per-layer embedding), and of the last layer
+    /// the final mixer's output, `[n_embd, n]` each: the `block_input` tap of vLLM's Qwen4Exp
+    /// (vllm#72364, its aux layer `il + 1`), which RadixArk's Qwen4-35B-A3B DFlash 2 drafter
+    /// reads.
     fn layers<'a>(
         &self,
         m: &'a Model,
@@ -2944,13 +3017,23 @@ impl Arch for Qwen4Params {
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let n_layer = m.hp.n_layer;
-        assert!(
-            capture.iter().all(|&il| il + 1 == n_layer),
-            "hyper-connection models capture the last layer only"
-        );
         let last = layers.end == n_layer;
-        let (out, all) = m.hc_layers(pass, x, last && !capture.is_empty(), layers)?;
-        Ok((out, all.map(|r| (n_layer - 1, r)).into_iter().collect()))
+        if pass.mtp {
+            assert!(
+                capture.iter().all(|&il| il + 1 == n_layer),
+                "an MTP head reads the last layer only"
+            );
+            let (out, all, _) = m.hc_layers(pass, x, last && !capture.is_empty(), &[], layers)?;
+            return Ok((out, all.map(|r| (n_layer - 1, r)).into_iter().collect()));
+        }
+        let (out, _, taps) = m.hc_layers(pass, x, false, capture, layers)?;
+        Ok((out, taps))
+    }
+
+    /// A draft model's capture of layer `il` is the next layer's block input
+    /// ([`Self::layers`]), of the last layer the final mixer's output.
+    fn capture_runs_in(&self, il: usize, n_layer: usize) -> usize {
+        tap_block(il, n_layer).unwrap_or(n_layer.saturating_sub(1))
     }
 
     /// The last layer ends in the final mixer over the output rows.
@@ -2981,9 +3064,5 @@ impl Arch for Qwen4Params {
         shape: &'a [GroupShape],
     ) -> Result<(Graph<'a>, MtpGraph<'a>), ModelError> {
         m.build_mtp_qwen4(ctx, kv, rec, shape)
-    }
-
-    fn external_drafters(&self) -> bool {
-        false
     }
 }

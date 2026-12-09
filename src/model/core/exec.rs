@@ -1992,6 +1992,14 @@ impl Executor {
     /// [`Model::has_mtp`]), laid out like the target's: same block ids.
     pub fn enable_mtp(&mut self) -> Result<(), ModelError> {
         assert!(self.model.has_mtp(), "the model has no MTP head");
+        if !self.mtp_enabled {
+            // A capture of the last layer changes with it (`StepOpts::mtp`: qwen4exp's
+            // residual streams instead of a draft model's tap): no target graph built before
+            // is reused.
+            for s in &mut self.stages {
+                s.forget_graphs();
+            }
+        }
         self.mtp_enabled = true;
         // The head's wide matrices requantized, so each draft pass reads fewer bytes (drafts
         // only: the output stays exact).
@@ -4018,10 +4026,11 @@ impl Executor {
             return Vec::new();
         }
         let layers = &self.stages[s].layers;
+        let (arch, n_layer) = (&self.model.hp.arch, self.model.hp.n_layer);
         self.hidden
             .iter()
             .copied()
-            .filter(|il| layers.contains(il))
+            .filter(|&il| layers.contains(&arch.capture_runs_in(il, n_layer)))
             .collect()
     }
 

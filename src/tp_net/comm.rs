@@ -931,6 +931,8 @@ pub struct Comm {
     seq_par: AtomicUsize,
     /// `--tp-overlap` ([`Comm::set_overlap`]).
     overlap: AtomicU8,
+    /// Whether some rank's steps capture taps for a draft model ([`Comm::set_draft_taps`]).
+    draft_taps: AtomicBool,
     /// The pinned buffers the CUDA graphs allocated so far would grow them to, `(cap, sets)`
     /// (none yet: `None`; [`Comm::note_need`], #1133).
     planned: Mutex<Option<(usize, usize)>>,
@@ -1063,6 +1065,7 @@ impl Comm {
             bf16_min: AtomicUsize::new(usize::MAX),
             seq_par: AtomicUsize::new(0),
             overlap: AtomicU8::new(Overlap::Off as u8),
+            draft_taps: AtomicBool::new(false),
             planned: Mutex::new(None),
             #[cfg(feature = "cuda")]
             pinned: Mutex::new(None),
@@ -1113,6 +1116,19 @@ impl Comm {
     /// the same.
     pub fn set_overlap(&self, overlap: Overlap) {
         self.overlap.store(overlap as u8, Ordering::Release);
+    }
+
+    /// Sets whether some rank's steps capture taps for a draft model (`--spec dflash|dspark`,
+    /// which without `--tp-draft-split` only rank 0 holds), before the first exchange. Every
+    /// rank must set the same, from the config they share: `--tp-overlap`'s micro-batches
+    /// then stay off on every rank, so all of them issue the same exchanges (#1373).
+    pub fn set_draft_taps(&self, on: bool) {
+        self.draft_taps.store(on, Ordering::Release);
+    }
+
+    /// [`Comm::set_draft_taps`].
+    pub fn draft_taps(&self) -> bool {
+        self.draft_taps.load(Ordering::Acquire)
     }
 
     /// `--tp-overlap`.

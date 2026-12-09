@@ -29,6 +29,16 @@ The same command plus the checkpoint's own MTP head:
 The draft depth follows the measured step times (up to 8 drafts on a GB10). Adding `--deterministic --spec-k 3`
 fixes it at 3, so the text repeats run to run; it is slower at 1 and 4 users (see below).
 
+## Legion, DFlash 2
+
+The first command plus RadixArk's DFlash 2 drafter, `RadixArk/Qwen4-35B-A3B-Dflash2` (the downloaded snapshot, BF16
+safetensors as shipped):
+
+```sh
+  --spec dflash \
+  --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2
+```
+
 ## Long context
 
 The first command with `--ctx-size 1048576` (the model's native context). One 1M context and the 16 sequences share
@@ -87,6 +97,15 @@ MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the
   run; with `--deterministic` it repeats. A chat with thinking on and a tool splits the reasoning and returns the
   tool call.
 
+DFlash 2 (2026-12-09, the adaptive depth): 57.8 / 102.8 / 75.3 tok/s on the same chats, 128.4 total at 4 users, 243.2
+at 16; prefill 4,234 / 4,430 / 4,031 (the drafter takes in the prompt as it runs). Mean accepted length 3.3 on the
+chats (up to 7 drafts a step), 2.0 at 4 users; at 16 users the depth policy mostly stops drafting, but every token is
+still taken in, so 16 users run 8% under no drafting. The chats' text is the same with the adaptive depth,
+`--deterministic` (k 7: 58.6 / 104.8 / 76.5, 108.9 at 4 users, 273.1 at 16) and `--deterministic --spec-k 3`
+(59.7 / 83.2 / 71.5, 132.2, 286.1), and differs from the text without drafting after 200-250 characters. The drafter
+reads the next layer's block input after layers 19, 23, 27, 31 and 35 (vLLM's `block_input` tap); vLLM itself refuses
+DFlash for this architecture so far.
+
 Long context (2026-12-07, one request each, prefill / decode tok/s):
 
 | Prompt tokens | Legion | vLLM |
@@ -105,6 +124,8 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 - `--ctx-size` (`131072`, `1048576` for long context): Maximum tokens per sequence (prompt plus output). The KV cache is shared, so short requests do not reserve it.
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
 - `--spec` (`mtp`): Speculative decoding with the checkpoint's own multi-token-prediction head. The head's experts are BF16 in the file and are requantized to Q8_0 at load (54 MiB); drafts use a 4-bit copy of the output head. Every draft is verified by the full model.
+- `--spec` (`dflash`, DFlash 2 command): Speculative decoding with a block-diffusion drafter: one pass of a small model that reads the target's hidden states drafts up to 7 tokens, and one verify step checks them. Output-moving: the verify steps round differently from plain decode.
+- `--spec-draft` (`RadixArk/Qwen4-35B-A3B-Dflash2`): The drafter, RadixArk's DFlash 2 checkpoint for this model (5 layers, blocks of 8, Apache-2.0).
 
 ## Optional
 

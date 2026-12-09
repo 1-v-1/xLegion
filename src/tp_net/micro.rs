@@ -68,6 +68,12 @@ pub fn overlap(comm: i32) -> Overlap {
     super::comm(comm).map_or(Overlap::Off, |c| c.overlap())
 }
 
+/// Whether some rank's steps capture taps for a draft model ([`super::Comm::set_draft_taps`];
+/// off without a communicator).
+pub fn draft_taps(comm: i32) -> bool {
+    super::comm(comm).is_some_and(|c| c.draft_taps())
+}
+
 /// Micro-batches of fewer columns than this leave a step whole ([`worth`]). On a GPU a
 /// micro-batch's matmuls may split K differently from the whole share's, and below about this
 /// size they did (#1176: a 1,536-token prompt's greedy text moved, a 4,096-token one's did

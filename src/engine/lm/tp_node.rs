@@ -277,6 +277,9 @@ pub(super) fn start(
         tp_net::Comm::with_rails(t.rank, data, t.timeout, transport, t.rails).map_err(device)?;
     comm.set_collectives(t.wire, t.seq_par);
     comm.set_overlap(t.overlap);
+    // Rank 0's draft model taps its steps (every rank's with `--tp-draft-split`): the same
+    // answer on every rank, so `--tp-overlap` splits steps alike on all of them (#1373).
+    comm.set_draft_taps(drafts_on_rank0(cfg));
     tracing::info!(
         rank = t.rank,
         ranks = n,
