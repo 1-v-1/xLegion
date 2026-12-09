@@ -225,8 +225,8 @@ pub(super) fn command() -> clap::Command {
 /// Parses the command line, applies `serve --numa` while the process has one thread (#422), then
 /// runs the command on a multi-threaded runtime whose threads inherit that binding.
 pub fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    let numa = match &cli.command {
+    let mut cli = Cli::parse();
+    let numa = match &mut cli.command {
         Command::Serve(args) => serve::bind_numa(args)?,
         Command::CommBench(_) => {
             comm_bench::prepare_env();

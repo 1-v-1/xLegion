@@ -15,10 +15,14 @@
 //! - the hash constants (`layer_multipliers`, `ngram_heads_offsets/vocab_sizes`, I64 tensors)
 //!   become metadata, read exactly;
 //! - the n-gram table's shards (`ngram_embedding.shard_<i>`) are one `per_layer_token_embd`
-//!   in index order. Here the table is not copied: the shards lie back to back in one file,
-//!   so the tensor is that file range as shipped (FP8 E4M3 bytes as `I8`, or BF16), read row
-//!   by row from the file by the n-gram reader like a GGUF's table (never loaded, never in
-//!   VRAM). Rows of shards stored out of index order are found through
+//!   in index order. Here the table is not copied: where the shards lie back to back in one
+//!   file (Flash-Next's checkpoint), the tensor is that file range as shipped (FP8 E4M3 bytes
+//!   as `I8`, or BF16), read row by row from the file by the n-gram reader like a GGUF's table
+//!   (never loaded, never in VRAM). Where they are spread over several files (Qwen4-35B-A3B's
+//!   checkpoint: 128 shards over 5 files), the tensor is a [`crate::gguf::Recipe::Gather`] of
+//!   those ranges, which the n-gram reader reads in place as the parts of one table, each from
+//!   its own file ([`crate::model::core::Model::ngram_table_info`]); the weights leave it out.
+//!   Rows of shards stored out of index order are found through
 //!   [`crate::model::qwen4::KEY_PLE_BLOCK_ORDER`]; an FP8 table's scale is
 //!   [`crate::model::qwen4::KEY_PLE_FP8_SCALE`].
 //!
@@ -34,7 +38,7 @@ use serde_json::Value as Json;
 use super::qwen35::{linear_attention, text_config, v_order};
 use super::{Builder, num_f, num_u};
 use crate::ggml::types;
-use crate::gguf::Value;
+use crate::gguf::{FileRange, Value};
 use crate::model::qwen4::{KEY_PLE_BLOCK_ORDER, KEY_PLE_BLOCK_ROWS, KEY_PLE_FP8_SCALE};
 use crate::safetensors::Dtype;
 
@@ -356,8 +360,10 @@ fn full_attention(
 /// - `nextn.enorm` / `nextn.hnorm`: `pre_fc_norm_embedding` / `pre_fc_norm_hidden`, `+ 1`;
 /// - `nextn.hc_head_*`: the head's output mixer (`mtp.hyper_connection_mixer`).
 ///
-/// Its routed experts stay as shipped too: block-scaled FP8 ones (`FP8_BLOCK_SCALES`, the
-/// NVFP4 checkpoint's) as I8 E4M3 bytes plus an F32 scale grid ([`crate::model::fp8_block`]).
+/// Its routed experts stay as shipped too: block-scaled FP8 ones (`FP8_BLOCK_SCALES`,
+/// Flash-Next NVFP4's) as I8 E4M3 bytes plus an F32 scale grid ([`crate::model::fp8_block`]),
+/// BF16 ones fused over all experts (Qwen4-35B-A3B NVFP4's) as row ranges of the fused
+/// tensors ([`fused_experts`]).
 /// The head layer's attention is dense (`compress_ratios` 0), as in the released head GGUF.
 pub(super) fn build_mtp(b: &mut Builder, config: &Json) -> Result<(), String> {
     let tc = text_config(config);
@@ -544,8 +550,8 @@ fn stack_fp8_blocks(
     b.add_computed(&out, types::F32, grid, compute)
 }
 
-/// One MoE block: router (F32), routed experts (ModelOpt NVFP4 repacked and stacked, or
-/// stacked as shipped), the gated shared expert.
+/// One MoE block: router (F32), routed experts (per expert: ModelOpt NVFP4 repacked and
+/// stacked, or stacked as shipped; or fused, as shipped), the gated shared expert.
 fn moe(
     b: &mut Builder,
     s: &dyn Fn(&str) -> String,
@@ -560,6 +566,90 @@ fn moe(
         vec![n_embd, n_expert],
         |x| x,
     )?;
+    // The per-expert layout wins when it is there, so a checkpoint that also carries fused
+    // copies loads as it did before; the fused one is used only when it is the only one.
+    if b.has(&s("mlp.experts.gate_up_proj")) && !b.has(&s("mlp.experts.0.gate_proj.weight")) {
+        fused_experts(b, s, d, n_embd, n_expert, ff)?;
+    } else {
+        per_expert(b, s, d, n_embd, n_expert, ff)?;
+    }
+    for (g, h) in [
+        ("ffn_gate_shexp", "gate_proj"),
+        ("ffn_up_shexp", "up_proj"),
+        ("ffn_down_shexp", "down_proj"),
+    ] {
+        b.direct(
+            &d(&format!("{g}.weight")),
+            &s(&format!("mlp.shared_expert.{h}.weight")),
+            None,
+        )?;
+    }
+    b.computed_f32(
+        &d("ffn_gate_inp_shexp.weight"),
+        &s("mlp.shared_expert_gate.weight"),
+        vec![n_embd],
+        |x| x,
+    )
+}
+
+/// Routed experts fused over all experts, as transformers 5 stores them (Qwen4-35B-A3B's MTP
+/// head, BF16): `experts.gate_up_proj` `[n_expert, 2 ff, n_embd]`, each expert's gate rows and
+/// then its up rows, and `experts.down_proj` `[n_expert, n_embd, ff]`. Read as shipped: the
+/// gate and up halves are row ranges of the fused tensor, the down projection is it whole.
+fn fused_experts(
+    b: &mut Builder,
+    s: &dyn Fn(&str) -> String,
+    d: &dyn Fn(&str) -> String,
+    n_embd: u64,
+    n_expert: u64,
+    ff: u64,
+) -> Result<(), String> {
+    let (gu, down) = (s("mlp.experts.gate_up_proj"), s("mlp.experts.down_proj"));
+    let (e, f, n) = (n_expert as usize, ff as usize, n_embd as usize);
+    if e == 0 || f == 0 || n == 0 {
+        return Err(format!(
+            "`{gu}`: fused experts need non-zero dimensions, got {e} experts of {f} x {n}"
+        ));
+    }
+    let f2 = f
+        .checked_mul(2)
+        .ok_or_else(|| format!("`{gu}`: expert size {f} is too large"))?;
+    for (src, want) in [(&gu, [e, f2, n]), (&down, [e, n, f])] {
+        let (_, t) = b.source(src)?;
+        if t.shape != want || !matches!(t.dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32) {
+            return Err(format!(
+                "`{src}`: {} {:?}, expected fused BF16/F16/F32 experts {want:?}",
+                t.dtype.name(),
+                t.shape
+            ));
+        }
+    }
+    for (g, half) in [("ffn_gate_exps", 0), ("ffn_up_exps", ff)] {
+        let rows: Vec<(u64, u64)> = (0..n_expert).map(|x| (x * 2 * ff + half, ff)).collect();
+        b.gather_rows(
+            &d(&format!("{g}.weight")),
+            &gu,
+            &rows,
+            vec![n_embd, ff, n_expert],
+        )?;
+    }
+    b.direct(
+        &d("ffn_down_exps.weight"),
+        &down,
+        Some(vec![ff, n_embd, n_expert]),
+    )
+}
+
+/// Routed experts one tensor per expert and projection: ModelOpt NVFP4 repacked and stacked,
+/// block-scaled FP8 or plain ones stacked as shipped.
+fn per_expert(
+    b: &mut Builder,
+    s: &dyn Fn(&str) -> String,
+    d: &dyn Fn(&str) -> String,
+    n_embd: u64,
+    n_expert: u64,
+    ff: u64,
+) -> Result<(), String> {
     for (g, h, shape) in [
         ("ffn_gate_exps", "gate_proj", vec![n_embd, ff, n_expert]),
         ("ffn_up_exps", "up_proj", vec![n_embd, ff, n_expert]),
@@ -579,23 +669,7 @@ fn moe(
             b.stack(&name, &srcs, shape)?;
         }
     }
-    for (g, h) in [
-        ("ffn_gate_shexp", "gate_proj"),
-        ("ffn_up_shexp", "up_proj"),
-        ("ffn_down_shexp", "down_proj"),
-    ] {
-        b.direct(
-            &d(&format!("{g}.weight")),
-            &s(&format!("mlp.shared_expert.{h}.weight")),
-            None,
-        )?;
-    }
-    b.computed_f32(
-        &d("ffn_gate_inp_shexp.weight"),
-        &s("mlp.shared_expert_gate.weight"),
-        vec![n_embd],
-        |x| x,
-    )
+    Ok(())
 }
 
 /// The per-layer n-gram embedding's metadata and table (see the module docs).
@@ -657,37 +731,23 @@ fn ple(
         let (file, t) = b.source(&name)?;
         shards.push((name, file, t));
     }
-    let (_, file, first) = &shards[0];
-    let (file, dtype, shape) = (*file, first.dtype.clone(), first.shape.clone());
+    let (_, _, first) = &shards[0];
+    let (dtype, shape) = (first.dtype.clone(), first.shape.clone());
     let [rows, dim] = shape[..] else {
         return Err(format!("n-gram shard 0: shape {shape:?}, expected 2-D"));
     };
-    let bytes = first.nbytes() as u64;
-    for (name, f, t) in &shards {
-        if *f != file || t.dtype != dtype || t.shape != shape {
+    for (name, _, t) in &shards {
+        if t.dtype != dtype || t.shape != shape {
             return Err(format!(
-                "`{name}`: the n-gram shards must share one file, dtype and shape"
+                "`{name}`: the n-gram shards must share one dtype and shape"
             ));
         }
     }
-    // Back to back in the file, in some order: block `i`'s position in it.
-    let mut by_offset: Vec<(u64, usize)> = shards
-        .iter()
-        .enumerate()
-        .map(|(i, (_, _, t))| (t.data_range.start as u64, i))
-        .collect();
-    by_offset.sort_unstable();
-    let start = by_offset[0].0;
-    let mut position = vec![0u64; shards.len()];
-    for (p, &(off, i)) in by_offset.iter().enumerate() {
-        if off != start + p as u64 * bytes {
-            return Err(format!(
-                "`{}`: the n-gram shards are not back to back in their file",
-                shards[i].0
-            ));
-        }
-        position[i] = p as u64;
-    }
+    let (position, runs) = ngram_runs(
+        shards
+            .iter()
+            .map(|(_, f, t)| (*f, t.data_range.start as u64, t.nbytes() as u64)),
+    );
     let ty = match dtype {
         Dtype::F8E4M3 => {
             let scale =
@@ -713,14 +773,42 @@ fn ple(
         )?;
     }
     b.set(&k("embedding_length_per_layer_input"), u(dim as u64))?;
-    b.push(
-        "per_layer_token_embd.weight",
-        ty,
-        vec![dim as u64, rows as u64 * n_parts],
-        file,
-        start,
-    );
+    let shape = vec![dim as u64, rows as u64 * n_parts];
+    match runs[..] {
+        // One file range (Flash-Next's checkpoint): the tensor is that range.
+        [run] => b.push(
+            "per_layer_token_embd.weight",
+            ty,
+            shape,
+            run.file,
+            run.offset,
+        ),
+        // Over several files or ranges: the ranges in that order, which the n-gram reader
+        // reads in place, each from its own file (never gathered into memory on a GPU).
+        _ => b.gather("per_layer_token_embd.weight", ty, shape, runs)?,
+    }
     Ok(())
+}
+
+/// The n-gram shards (per shard in index order: file, byte offset, bytes) as stored: ordered by
+/// file and offset, back-to-back shards of one file joined into one range. Returns each shard's
+/// position in that order (its block in the table the ranges make, back to back) and the
+/// ranges.
+fn ngram_runs(shards: impl Iterator<Item = (usize, u64, u64)>) -> (Vec<u64>, Vec<FileRange>) {
+    let shards: Vec<(usize, u64, u64)> = shards.collect();
+    let mut order: Vec<usize> = (0..shards.len()).collect();
+    order.sort_unstable_by_key(|&i| (shards[i].0, shards[i].1));
+    let mut position = vec![0u64; shards.len()];
+    let mut runs: Vec<FileRange> = Vec::new();
+    for (p, &i) in order.iter().enumerate() {
+        position[i] = p as u64;
+        let (file, offset, len) = shards[i];
+        match runs.last_mut() {
+            Some(r) if r.file == file && r.offset + r.len == offset => r.len += len,
+            _ => runs.push(FileRange { file, offset, len }),
+        }
+    }
+    (position, runs)
 }
 
 /// An integer tensor's values, exactly (the hash constants are 45-bit).
@@ -751,3 +839,6 @@ fn int_constants(b: &Builder, src: &str) -> Result<Vec<u64>, String> {
         .map(|x| u64::try_from(x).map_err(|_| format!("`{src}`: negative value {x}")))
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

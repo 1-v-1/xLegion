@@ -14,6 +14,7 @@ use crate::ggml::{self, ffi};
 mod companion;
 mod split;
 mod synth;
+mod unmerge;
 
 pub use companion::companion_path;
 
@@ -268,7 +269,7 @@ impl GgufFile {
         if path.is_dir() {
             return crate::hf::open(path, hf);
         }
-        companion::attach(split::open(path)?)
+        unmerge::apply(companion::attach(split::open(path)?)?)
     }
 
     fn open_single(path: &Path) -> Result<Self, GgufError> {

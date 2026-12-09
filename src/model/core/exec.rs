@@ -77,7 +77,11 @@ pub use mtp_graphs::set_kept as set_mtp_kept_graphs;
 pub use prompt_ahead::PromptNext;
 pub use prompt_ahead::set_enabled as set_prompt_build_ahead;
 pub use prompt_stats::set_logging as set_prompt_step_stats;
+pub use ready_buffers::enabled as prompt_buffer_reserve;
+pub use ready_buffers::kept_as_reserved as prompt_graphs_as_reserved;
+pub use ready_buffers::prompt_buffers;
 pub use ready_buffers::set_enabled as set_prompt_buffer_reserve;
+pub use ready_buffers::sharing as prompt_buffers_sharing;
 pub use remote::{Remote, from_wire, from_wire_with};
 pub use tp_lead::TpLead;
 pub use tp_media::MediaTable;
@@ -148,6 +152,12 @@ struct Stage {
     /// Compute buffers allocated at load for the kept prompt graphs, taken where a prompt
     /// graph would start a new allocator ([`ready_buffers`]).
     ready: Vec<ComputeAllocator>,
+    /// The reserved compute buffers the kept prompt graphs share instead (#836,
+    /// [`ready_buffers`]): each new prompt graph is allocated from one of them.
+    lanes: Vec<SharedAllocator>,
+    /// While a prompt graph is built beside the running one ([`prompt_ahead`]): the lane the
+    /// running graph is in, which the build must not plan or grow.
+    lane_running: Option<usize>,
     backend: Backend,
 }
 
@@ -187,9 +197,60 @@ impl Stage {
             flow_io_b: PinnedIo::default(),
             spare: None,
             ready: Vec::new(),
+            lanes: Vec::new(),
+            lane_running: None,
             layers,
             backend,
         })
+    }
+
+    /// The lane (index into `lanes`) kept graph `g` was allocated from, if any.
+    fn lane_of(&self, g: &KeptGraph) -> Option<usize> {
+        self.lanes.iter().position(|a| g.shares(a))
+    }
+
+    /// The lane a new prompt graph goes into: not the running graph's while one is built beside
+    /// it, else not the most recent prompt graph's. `None` without lanes.
+    fn pick_lane(&self) -> Option<usize> {
+        if self.lanes.len() < ready_buffers::PROMPT_BUFFERS {
+            return None;
+        }
+        let busy = self.lane_running.or_else(|| {
+            (self.mixed.iter().rev())
+                .filter(|(s, _)| !verify_kept::is_verify(s))
+                .find_map(|(_, g)| self.lane_of(g))
+        });
+        Some(match busy {
+            Some(b) => (b + 1) % self.lanes.len(),
+            None => 0,
+        })
+    }
+
+    /// Bytes kept graph `g`'s compute buffer counts for: its allocator's, none for a graph in a
+    /// lane (the lane counts once beside the graphs, [`Self::lanes_used_bytes`], #836).
+    fn graph_bytes(&self, g: &KeptGraph) -> usize {
+        if self.lane_of(g).is_some() {
+            0
+        } else {
+            g.allocator_size()
+        }
+    }
+
+    /// Bytes of the kept graphs' compute buffers: each graph's own, and each lane holding one
+    /// once (its graphs overlap in it, #836).
+    fn kept_bytes(&self) -> usize {
+        let graphs = || self.decode.iter().chain(&self.mixed);
+        let own: usize = graphs().map(|(_, g)| self.graph_bytes(g)).sum();
+        own + self.lanes_used_bytes()
+    }
+
+    /// Bytes of the lanes holding a kept graph, each once.
+    fn lanes_used_bytes(&self) -> usize {
+        let graphs = || self.decode.iter().chain(&self.mixed);
+        (self.lanes.iter())
+            .filter(|a| graphs().any(|(_, g)| g.shares(a)))
+            .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size())
+            .sum()
     }
 
     fn forget_graphs(&mut self) {
@@ -383,6 +444,39 @@ fn as_bytes_f32(values: &[f32]) -> &[u8] {
 
 type Kept = (Vec<GroupShape>, KeptGraph);
 
+/// Drops the kept graphs of `kept` allocated from `lane` (its buffer moved or was freed).
+fn drop_lane(kept: &mut Vec<Kept>, lane: &SharedAllocator) {
+    kept.retain(|(_, g)| !g.shares(lane));
+}
+
+/// After a lane failed to grow (#836): a stage's prompt graphs stop sharing. Its `lanes` go
+/// with the kept `mixed` graphs in them (a lane's memory is freed once no graph holds it, the
+/// running one's after it ran), and each prompt graph from now on takes a buffer of its own, no
+/// more of them than the KV fit charged ([`kept_as_charged`] on the executor's `prompt_kept`,
+/// `mixed_kept` and `lent`, at once, so the cap holds even when the build that left the lanes
+/// fails). Not one beside the lanes, which would hold a buffer more than the fit left room for.
+fn leave_lanes(
+    lanes: &mut Vec<SharedAllocator>,
+    mixed: &mut Vec<Kept>,
+    prompt_kept: &mut usize,
+    mixed_kept: &mut usize,
+    lent: bool,
+) {
+    for a in std::mem::take(lanes) {
+        drop_lane(mixed, &a);
+    }
+    kept_as_charged(prompt_kept, mixed_kept, lent);
+}
+
+/// [`Executor::keep_as_charged`] on its fields (`lent`: the expert cache is lent).
+fn kept_as_charged(prompt_kept: &mut usize, mixed_kept: &mut usize, lent: bool) {
+    let n = ready_buffers::kept_as_reserved(*prompt_kept, true, false);
+    *prompt_kept = n;
+    if !lent {
+        *mixed_kept = n;
+    }
+}
+
 fn kept_in<'k>(
     decode: &'k [Kept],
     mixed: &'k [Kept],
@@ -416,8 +510,9 @@ pub const LENT_SCRATCH: usize = 512 << 20;
 /// [`lent_scratch`]).
 fn step_hopeless(stage: &Stage, ctx: &Context, bytes: usize, lent: bool, before: usize) -> bool {
     let held = ctx.allocator_size();
+    // What dropping the kept graphs frees: not a lane (#836), whose graphs share its buffer.
     let kept = (stage.decode.iter().chain(&stage.mixed))
-        .map(|(_, g)| g.allocator_size())
+        .map(|(_, g)| stage.graph_bytes(g))
         .sum();
     let scratch = if lent && held <= before {
         LENT_SCRATCH
@@ -1504,8 +1599,24 @@ impl Executor {
         self.prompt_kept
     }
 
+    /// After a stage left its lanes ([`leave_lanes`], #836) or a lend dropped them
+    /// ([`Self::lend_experts`]): as many kept prompt graphs as the KV fit charged shared
+    /// buffers for, each in a buffer of its own ([`ready_buffers::kept_as_reserved`]), as at
+    /// a load whose lanes did not form. Fresh plans, so the same bits; the graphs kept go on
+    /// as kept.
+    fn keep_as_charged(&mut self) {
+        kept_as_charged(&mut self.prompt_kept, &mut self.mixed_kept, self.cache_lent);
+    }
+
+    /// Whether the kept prompt graphs share the buffers [`Self::reserve_prompt_buffers`]
+    /// reserved (#836, [`ready_buffers`]).
+    pub fn prompt_buffers_shared(&self) -> bool {
+        self.stages.iter().any(|s| !s.lanes.is_empty())
+    }
+
     /// Allocates now, on each stage that keeps its prompt graphs' buffers with headroom (an
-    /// integrated GPU's), one compute buffer per kept mixed graph, as big as a prompt step of
+    /// integrated GPU's), one compute buffer per kept mixed graph (with fresh plans on one
+    /// stage at most two, which the kept prompt graphs then share, #836), as big as a prompt step of
     /// `tokens` tokens after `n_past` needs ([`Self::measure_prompt_step`]), and writes each
     /// once ([`ready_buffers`]). Per stage: the buffers reserved and the bytes measured
     /// (`(0, 0)` where none is wanted). A buffer that does not fit is skipped with a warning.
@@ -1519,11 +1630,13 @@ impl Executor {
         // Not where a byte budget bounds the kept graphs (`set_compute_budget`): bigger
         // buffers would count against it.
         let budgeted = |s: usize| self.compute_budget.get(s).is_some_and(|&b| b > 0);
+        // Shared by the kept prompt graphs only where every graph is planned afresh (#836).
+        let sharing = ready_buffers::sharing(self.stages.len() == 1, crate::ggml::fresh_plans());
         let wanted: Vec<usize> = (self.stages.iter().enumerate())
             .map(|(s, st)| {
                 let kind = st.backend.device().kind();
                 let meta = st.backend.is_meta();
-                let n = ready_buffers::wanted(on, kind, meta, lent, self.mixed_kept);
+                let n = ready_buffers::wanted(on, kind, meta, lent, self.mixed_kept, sharing);
                 if budgeted(s) { 0 } else { n }
             })
             .collect();
@@ -1561,6 +1674,12 @@ impl Executor {
                 }
             }
             out.push((st.ready.len(), if wanted[s] > 0 { bytes } else { 0 }));
+            // Shared by the kept prompt graphs, each planned afresh (#836).
+            if ready_buffers::shared(sharing, st.ready.len()) {
+                st.lanes = (st.ready.drain(..))
+                    .map(|a| std::sync::Arc::new(std::sync::Mutex::new(a.with_fresh_plans(true))))
+                    .collect();
+            }
         }
         Ok(out)
     }
@@ -1589,11 +1708,12 @@ impl Executor {
         // The buffers reserved for the kept prompt graphs stay out of a measurement (its
         // graphs are dropped, and their buffers with them).
         let ready: Vec<_> = (self.stages.iter_mut())
-            .map(|s| std::mem::take(&mut s.ready))
+            .map(|s| (std::mem::take(&mut s.ready), std::mem::take(&mut s.lanes)))
             .collect();
         let out = self.measure_groups_now(parts);
-        for (s, r) in self.stages.iter_mut().zip(ready) {
+        for (s, (r, l)) in self.stages.iter_mut().zip(ready) {
             s.ready = r;
+            s.lanes = l;
         }
         out
     }
@@ -1760,11 +1880,17 @@ impl Executor {
                 .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size())
                 .sum()
         } else {
+            // The lanes once (#836), the graphs in them not again.
+            let lanes: usize = (st.lanes.iter())
+                .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size())
+                .sum();
             st.decode
                 .iter()
                 .chain(&st.mixed)
+                .filter(|(_, k)| st.lane_of(k).is_none())
                 .map(|(_, k)| k.allocator_size())
-                .sum()
+                .sum::<usize>()
+                + lanes
         };
         let piped = st.piped_shared.as_ref().map_or(0, |a| {
             a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size()
@@ -4185,9 +4311,14 @@ impl Executor {
                 })
                 .clone()
         });
-        let allocator = match shared {
-            Some(_) => None,
-            None => Some(
+        // A prompt graph where the kept prompt graphs share the reserved buffers (#836): the
+        // lane it goes into ([`Stage::pick_lane`]).
+        let mut lane = (!meta && !lent && !decode && !verify_kept::is_verify(shape))
+            .then(|| stage.pick_lane())
+            .flatten();
+        let allocator = match (&shared, lane) {
+            (Some(_), _) | (None, Some(_)) => None,
+            (None, None) => Some(
                 old.and_then(|(_, g)| g.into_allocator())
                     .filter(|a| same_memory(a.base_type(), buft))
                     // The first graph after an expert-cache restore: the buffer kept for it.
@@ -4219,7 +4350,10 @@ impl Executor {
             ),
         };
         let mut allocator = allocator;
-        let before = allocator.as_ref().map_or(0, ComputeAllocator::buffer_size);
+        let before = match lane {
+            Some(l) => (stage.lanes[l].lock().unwrap_or_else(|e| e.into_inner())).buffer_size(),
+            None => allocator.as_ref().map_or(0, ComputeAllocator::buffer_size),
+        };
         let t_build = std::time::Instant::now();
         // Out of memory with other graphs kept: once more without them (#430); then, where
         // there is unified memory, once more in a buffer that spills into host memory.
@@ -4377,7 +4511,45 @@ impl Executor {
                         }
                         Err(e) => return Err(e.into()),
                     },
-                    (None, None) => unreachable!(),
+                    // A prompt graph in a lane (#836).
+                    (None, None) => {
+                        let Some(l) = lane else { unreachable!() };
+                        let a = stage.lanes[l].clone();
+                        match ctx.alloc_graph_shared(&graph, &a) {
+                            // The buffer moved: the lane's other kept graphs point into the old
+                            // one (none of them runs: see `pick_lane`).
+                            Ok(moved) => {
+                                if moved {
+                                    drop_lane(&mut stage.mixed, &a);
+                                }
+                            }
+                            // A failed plan may have freed the lane's buffer: the stage leaves its
+                            // lanes (their graphs go with them), and this graph is built in a
+                            // buffer of its own as without lanes, not kept beside the other lane.
+                            Err(GgmlError::Alloc { .. }) => {
+                                // By field: `opts` holds the stage's other parts. The kept
+                                // count drops now, before an error below can return.
+                                leave_lanes(
+                                    &mut stage.lanes,
+                                    &mut stage.mixed,
+                                    &mut self.prompt_kept,
+                                    &mut self.mixed_kept,
+                                    lent,
+                                );
+                                tracing::debug!(
+                                    stage = s,
+                                    lane = l,
+                                    "out of memory in a shared prompt compute buffer: the \
+                                     shared buffers dropped, built in a buffer of its own"
+                                );
+                                lane = None;
+                                allocator =
+                                    Some(headroom::step_allocator(buft, padded, roomy, passes));
+                                continue;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                 }
                 KeptParts::new(&graph, &inputs.list())
             };
@@ -4691,6 +4863,15 @@ impl Executor {
         }
         self.keep_spares();
         self.drop_mixed();
+        // The shared prompt buffers too (#836): the lend wants their memory. Graphs kept after
+        // the restore take buffers of their own, no more than the KV fit charged.
+        let shared = self.prompt_buffers_shared();
+        for s in &mut self.stages {
+            s.lanes.clear();
+        }
+        if shared {
+            self.keep_as_charged();
+        }
         // A long prompt's steps share one graph shape but the last: one compute buffer per
         // stage, not one per shape kept.
         self.mixed_kept = LENT_MIXED_KEPT;

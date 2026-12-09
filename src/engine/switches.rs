@@ -341,6 +341,9 @@ pub struct Switches {
     /// qwen4exp's indexer scores on Volta's tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_tc`]).
     pub qsa_scores_tc: Option<bool>,
+    /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
+    /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
+    pub qsa_scores_mma: Option<bool>,
     /// qwen4exp's Volta prompt kernel accumulating in chains
     /// ([`crate::model::qwen4::qsa_attn::set_attn_chain`]).
     pub qsa_attn_chain: Option<bool>,
@@ -479,6 +482,9 @@ pub struct Switches {
     /// A decode or verify step's and an MTP draft pass's small input copies as one kernel
     /// launch per stage ([`crate::ggml::pinned_io::pack::set_input_pack`]; on by default).
     pub input_pack: Option<bool>,
+    /// Sparse attention's listed-pool tables built on the device from the block tables where
+    /// inputs are packed ([`crate::ggml::pinned_io::pools::set_pool_gen`]; on by default).
+    pub qsa_pool_gen: Option<bool>,
     /// A decode or verify step's next stage queued while the stage before it computes
     /// ([`crate::model::core::Executor::set_launch_ahead`]; on by default).
     pub launch_ahead: Option<bool>,
@@ -662,6 +668,10 @@ impl Switches {
         set(
             self.input_pack,
             crate::ggml::pinned_io::pack::set_input_pack,
+        );
+        set(
+            self.qsa_pool_gen,
+            crate::ggml::pinned_io::pools::set_pool_gen,
         );
         set(self.dense_mv, crate::model::dense_mv::set_dense_mv);
         set(self.q8_mv, core::set_q8_mv);
@@ -851,6 +861,7 @@ impl Switches {
             expert_mv::peer::set_ctas(n);
         }
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
+        set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
         set(self.qsa_pick_all, qsa_attn::set_pick_all);
         set(self.hc_mix, qwen4::hc::set_mix_op);

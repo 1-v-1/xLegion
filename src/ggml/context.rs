@@ -395,7 +395,10 @@ impl Context {
         placements: &[(&str, u64)],
     ) -> Result<Vec<usize>, GgmlError> {
         // SAFETY: see above; the file is only read through the mapping.
-        let map = unsafe { memmap2::MmapOptions::new().map_copy(file) }
+        // No swap reserved: only the few padding bytes written below ever get private copies,
+        // and with the reservation the kernel's default overcommit check refuses a file bigger
+        // than RAM + swap (a 38.6 GB model on a 16 GB box streaming its experts from the SSD).
+        let map = unsafe { memmap2::MmapOptions::new().no_reserve_swap().map_copy(file) }
             .map_err(|e| GgmlError::Map(e.to_string()))?;
         let mut map = map;
         // Ask for readahead of the whole mapping; best effort.
@@ -567,6 +570,12 @@ impl Context {
             Some(Alloc::Own(a)) => a.buffer_size(),
             Some(Alloc::Shared(a)) => a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size(),
         }
+    }
+
+    /// Whether this context's graph was allocated from `allocator`
+    /// ([`Self::alloc_graph_shared`]).
+    pub fn shares(&self, allocator: &SharedAllocator) -> bool {
+        matches!(&*self.allocator.borrow(), Some(Alloc::Shared(a)) if std::sync::Arc::ptr_eq(a, allocator))
     }
 
     /// Ends this context and returns its compute allocator (with its grown buffer) for reuse;
@@ -1544,6 +1553,11 @@ impl KeptGraph {
         }
     }
 
+    /// Whether the graph was allocated from `allocator` ([`Context::alloc_graph_shared`]).
+    pub fn shares(&self, allocator: &SharedAllocator) -> bool {
+        self.ctx.shares(allocator)
+    }
+
     /// Ends the graph and returns its compute allocator for reuse.
     pub fn into_allocator(self) -> Option<ComputeAllocator> {
         self.ctx.into_allocator()
@@ -2028,6 +2042,11 @@ static FRESH_PLANS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// turns it on; off by default, where the plans (and so the bits) stay as they were.
 pub fn set_fresh_plans(on: bool) {
     FRESH_PLANS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether compute allocators made now plan every graph afresh ([`set_fresh_plans`]).
+pub fn fresh_plans() -> bool {
+    FRESH_PLANS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // SAFETY: owned exclusively; moved between contexts, never shared.

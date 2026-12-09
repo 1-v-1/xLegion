@@ -34,6 +34,7 @@ pub use fused::{set_delta_prep, set_gated_norm, set_moe_combine, set_router_join
 pub(crate) mod gdn_mma;
 pub(crate) mod gdn_scan;
 pub(crate) mod graph_size;
+pub(crate) mod grid_y;
 #[cfg(feature = "cuda")]
 pub use gdn::bench as gdn_bench;
 pub use gdn::set_gdn;
@@ -123,6 +124,7 @@ pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
 pub use exec::{
     ChainOutput, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, Pool, PromptNext,
     Remote, StateCapture, StepPart, TpLead, default_verify_budget, from_wire, from_wire_with,
+    prompt_buffer_reserve, prompt_buffers, prompt_buffers_sharing, prompt_graphs_as_reserved,
     set_mtp_kept_graphs, set_prompt_buffer_reserve, set_prompt_build_ahead, set_prompt_step_stats,
     set_verify_kept_graphs, verify_kept_graphs,
 };
@@ -1472,6 +1474,12 @@ pub trait InputSink {
     fn f32(&mut self, t: Tensor<'_>, values: &[f32]);
     /// All of `t`, any type.
     fn bytes(&mut self, t: Tensor<'_>, bytes: &[u8]);
+    /// A sparse-attention group's listed-pool tables, built on the device from the sequences'
+    /// block tables ([`crate::ggml::pinned_io::pools`]) if this sink can; false: nothing
+    /// written, the caller writes them.
+    fn pools(&mut self, _p: &crate::ggml::pinned_io::pools::PoolTables<'_, '_>) -> bool {
+        false
+    }
 }
 
 /// Sets every input right away ([`Tensor::set_i32`], [`Tensor::set_f32`]).

@@ -371,12 +371,13 @@ pub fn host_tier_plan(
         .ngram_table()
         .then(|| crate::model::core::Model::ngram_table_info(gguf))
         .flatten()
-        .map(|t| Table {
-            bytes: t.bytes(),
+        .map(|parts| parts.iter().map(|p| p.bytes()).sum::<u64>())
+        .map(|bytes| Table {
+            bytes,
             cache: table_cache(
                 cfg.ngram.ram,
                 cfg.ngram.ram_cache_bytes,
-                t.bytes(),
+                bytes,
                 crate::residency::lookup_table::MemInfo::read().available,
             ),
             in_ram: matches!(cfg.ngram.io, TableIo::Ram | TableIo::Mmap),

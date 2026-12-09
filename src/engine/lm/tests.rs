@@ -179,6 +179,28 @@ fn short_prompts_borrow_the_cache_for_staging() {
     assert_eq!(with(4096, 2048).short_from(), None);
 }
 
+/// `--short-image-tokens` (#1369): prompts with images borrow the cache for staging by
+/// default over several stages, on the shared expert graph only, and only below
+/// `--long-prompt-tokens`.
+#[test]
+fn image_prompts_borrow_the_cache_over_several_stages() {
+    assert_eq!(short_image_default(2, true), SHORT_IMAGE_PROMPT);
+    assert_eq!(short_image_default(4, true), SHORT_IMAGE_PROMPT);
+    // One GPU, or GLM's and DeepSeek's own graphs: off.
+    assert_eq!(short_image_default(1, true), 0);
+    assert_eq!(short_image_default(2, false), 0);
+    assert_eq!(LongPrompts::default().short_image_from(), None);
+    let with = |image: usize, min: usize| LongPrompts {
+        short_image_tokens: Some(image),
+        min_tokens: min,
+        ..LongPrompts::default()
+    };
+    assert_eq!(with(0, 2048).short_image_from(), None);
+    assert_eq!(with(384, 2048).short_image_from(), Some(384));
+    assert_eq!(with(384, 0).short_image_from(), None);
+    assert_eq!(with(2048, 2048).short_image_from(), None);
+}
+
 /// #37: short prompts borrow the cache by default only where the prompt steps are
 /// routing-gated: one stage with a route gate and no split waits (`--prefill-stage-pieces`,
 /// which the residency's gate does not take either).

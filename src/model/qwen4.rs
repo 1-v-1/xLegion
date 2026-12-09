@@ -79,6 +79,7 @@ mod tp_overlap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::ggml::pinned_io::pools::{self, PoolSeq, PoolTables};
 use crate::ggml::{Context, Graph, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
@@ -149,6 +150,9 @@ pub struct PleParams {
     /// The table holds FP8 E4M3 bytes (an `I8` tensor) with this per-tensor scale, as a
     /// ModelOpt checkpoint ships it; `None` for ggml types.
     pub fp8_scale: Option<f32>,
+    /// The table tensor's type, for a table the weights leave out
+    /// ([`ngram_table_gathered`]); `None` without the tensor.
+    pub table_type: Option<crate::ggml::ffi::ggml_type>,
 }
 
 /// Metadata keys of a table read from a safetensors checkpoint ([`crate::hf`]), which stores
@@ -173,6 +177,17 @@ impl PleBlocks {
         let (b, i) = (r / self.rows, r % self.rows);
         self.position[b as usize] as u64 * self.rows + i
     }
+}
+
+/// The per-layer n-gram table's tensor.
+pub const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
+
+/// Whether `g`'s n-gram table is a gather of ranges over several files (a safetensors
+/// checkpoint's shards spread over its files, [`crate::hf`]): the weights leave it out (they
+/// would read it into memory), and only [`Model::ngram_table_info`]'s parts read it, in place.
+pub fn ngram_table_gathered(g: &GgufFile) -> bool {
+    g.tensor(NGRAM_TABLE).is_some()
+        && matches!(g.recipe(NGRAM_TABLE), Some(crate::gguf::Recipe::Gather(_)))
 }
 
 /// One table row of `ty` (`dim` elements, `src` its bytes) as f32: E4M3 codes times
@@ -250,6 +265,9 @@ pub struct QsaParams {
     pub kpool: usize,
     /// Per layer: its compress ratio, 0 for dense attention.
     pub ratios: Vec<u32>,
+    /// The MTP head's layer index (`block_count` minus the MTP layers): the head attends
+    /// sparsely when its ratio is above 0 (Qwen4-35B-A3B's; Flash-Next's head file has 0).
+    pub head: usize,
 }
 
 impl QsaParams {
@@ -339,6 +357,7 @@ fn parse_params(g: &GgufFile, arch: &str) -> Result<Qwen4Params, ModelError> {
                             as f32,
                     ),
                 },
+                table_type: g.tensor(NGRAM_TABLE).map(|t| t.ggml_type),
             };
             if ngram < 2
                 || n_heads == 0
@@ -388,6 +407,9 @@ fn parse_params(g: &GgufFile, arch: &str) -> Result<Qwen4Params, ModelError> {
                 top_k: u("attention.indexer.top_k")? as usize,
                 kpool: kpool as usize,
                 ratios,
+                head: (u("block_count")?)
+                    .saturating_sub(g.get_u64(&key("nextn_predict_layers")).unwrap_or(0))
+                    as usize,
             };
             if q.n_head == 0 || q.head_dim == 0 || q.top_k == 0 {
                 return Err(missing("attention.indexer.*"));
@@ -771,7 +793,8 @@ fn ple_conv_rows<'a>(
     ctx.reshape_2d(conv.expect("kernel size >= 1"), width, nt * ns)
 }
 
-/// A group's sparse-attention tables, filled on the host each step. Positions in `pool_idxs`
+/// A group's sparse-attention tables, filled each step (the listed pools' on the device where
+/// the sink can, [`pools`]). Positions in `pool_idxs`
 /// and `tail_idxs` are in the sequence's attention span (its position), cells elsewhere are
 /// rows of the indexer cache.
 #[derive(Clone, Copy)]
@@ -873,22 +896,24 @@ impl<'a> QsaInputs<'a> {
         };
         let cell =
             |blocks: &[u32], p: usize| (blocks[p / block] as usize * block + p % block) as i32;
-        let mut pool_cells = Vec::with_capacity(sh.n_pool);
-        let mut pool_bias: Vec<f32> = Vec::with_capacity(sh.n_pool);
-        let mut pool_idxs = Vec::with_capacity(sh.n_pool * kpool);
         let mut new_idxs = Vec::with_capacity(sh.n_new * kpool);
         let mut new_rep: Vec<i64> = Vec::with_capacity(sh.n_new);
         let mut new_first = Vec::with_capacity(sh.n_new);
-        // Per sequence: its first listed pool.
+        // Per sequence: its first listed pool; and its listed pools (all its complete ones).
         let mut first_pool = Vec::with_capacity(g.seqs.len());
+        let mut listed = Vec::with_capacity(g.seqs.len());
+        let mut n_listed = 0;
         for s in &g.seqs {
-            first_pool.push(pool_cells.len());
+            first_pool.push(n_listed);
             let end = s.n_past + sh.n_tok;
-            for b in 0..end / kpool {
+            listed.push(PoolSeq {
+                blocks: s.blocks,
+                n_pools: end / kpool,
+            });
+            n_listed += end / kpool;
+            // The pools the step completes: those whose last member is at or past n_past.
+            for b in (s.n_past + 1).saturating_sub(kpool) / kpool..end / kpool {
                 let last = b * kpool + kpool - 1;
-                pool_cells.push(cell(s.blocks, last));
-                pool_bias.push(b as f32 * 1e-30);
-                pool_idxs.extend((0..kpool).map(|k| (b * kpool + k) as i32));
                 if last >= s.n_past {
                     new_idxs.extend((0..kpool).map(|k| cell(s.blocks, b * kpool + k)));
                     new_rep.push(cell(s.blocks, last) as i64);
@@ -896,11 +921,29 @@ impl<'a> QsaInputs<'a> {
                 }
             }
         }
-        assert!(pool_cells.len() < sh.n_pool && new_rep.len() <= sh.n_new);
+        assert!(n_listed < sh.n_pool && new_rep.len() <= sh.n_new);
         // Padding: listed pools read a scratch row (finite, never scored: masked); pool keys
         // to compute go to scratch rows of their own (so no two entries write one row).
         let pad = kv.scratch_cell(0) as i32;
-        pool_idxs.resize(sh.n_pool * kpool, sentinel);
+        // The listed pools' tables: built on the device from the block tables where the sink
+        // can (#1247), else here; the same bytes either way.
+        let tables = PoolTables {
+            cells: self.pool_cells,
+            idxs: self.pool_idxs,
+            bias: self.pool_bias,
+            kpool,
+            block,
+            sentinel,
+            pad,
+            seqs: &listed,
+        };
+        if !sink.pools(&tables) {
+            let (pool_cells, pool_idxs, pool_bias) =
+                pools::host(&listed, kpool, block, sh.n_pool, sentinel, pad);
+            sink.f32(self.pool_bias, &pool_bias);
+            sink.i32(self.pool_cells, &pool_cells);
+            sink.i32(self.pool_idxs, &pool_idxs);
+        }
         let n_pad = sh.n_new - new_rep.len();
         assert!(n_pad < QSA_SCRATCH, "too many padded pool updates");
         for j in 0..n_pad {
@@ -909,9 +952,6 @@ impl<'a> QsaInputs<'a> {
             new_rep.push(c as i64);
             new_first.push(0);
         }
-        pool_cells.resize(sh.n_pool, pad);
-        pool_bias.resize(sh.n_pool, 0.0);
-        sink.f32(self.pool_bias, &pool_bias);
         let mut new_pos = Vec::with_capacity(4 * sh.n_new);
         for _ in 0..4 {
             new_pos.extend(&new_first);
@@ -935,8 +975,6 @@ impl<'a> QsaInputs<'a> {
             }
         }
         let bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
-        sink.bytes(self.pool_cells, &bytes(&pool_cells));
-        sink.bytes(self.pool_idxs, &bytes(&pool_idxs));
         sink.bytes(self.pool_vis, &bytes(&vis));
         sink.bytes(self.tail_idxs, &bytes(&tail));
         sink.bytes(self.new_idxs, &bytes(&new_idxs));
@@ -1167,7 +1205,8 @@ impl Model {
                 && hc_up_mix::rebuild()
                 && hc_up_mix::fits_up_bf16(up, n, hc_n)
                 && hc_norm::rebuild_xnb_fits(res.ne()[0], hc_n, inj.ne()[1], n);
-            let streams16 = bf16 && xnb_rebuilt;
+            // (The BF16-stream kernels, `hc_post_norm_b16_kernel`, take 2560-wide streams only.)
+            let streams16 = bf16 && xnb_rebuilt && res.ne()[0] == 2560;
             let res = if streams16 { res } else { f32_streams(res) };
             // On a V100, the gated mix as one op that also writes the block input as F16, the
             // operand ggml-cuda's cuBLAS GEMMs convert it to in each of its Q8_0 projections, so
@@ -1780,20 +1819,42 @@ impl Model {
         Ok(true)
     }
 
-    /// Where the per-layer n-gram table is in the model file (`(tensor, type, row elements)`),
-    /// for [`Self::set_ngram_table`]; `None` for models without one.
+    /// Where the per-layer n-gram table is in the model's files, for [`Self::set_ngram_table`]:
+    /// one range of one file, or (a safetensors checkpoint whose shards are spread over several
+    /// files, [`ngram_table_gathered`]) the ranges of its gather, in order; `None` for models
+    /// without one.
     pub fn ngram_table_info(
         gguf: &crate::gguf::GgufFile,
-    ) -> Option<crate::residency::lookup_table::TableFile> {
-        let t = gguf.tensor("per_layer_token_embd.weight")?;
-        let path = gguf.shard_paths().nth(t.file_index)?.to_path_buf();
+    ) -> Option<Vec<crate::residency::lookup_table::TableFile>> {
+        use crate::residency::lookup_table::TableFile;
+        let t = gguf.tensor(NGRAM_TABLE)?;
         let (dim, n_rows) = (*t.shape.first()?, *t.shape.get(1)?);
-        Some(crate::residency::lookup_table::TableFile {
-            path,
-            offset: t.offset,
-            n_rows,
-            row_bytes: crate::ggml::row_size(t.ggml_type, dim as usize),
-        })
+        let row_bytes = crate::ggml::row_size(t.ggml_type, dim as usize);
+        let path = |file: usize| Some(gguf.shard_paths().nth(file)?.to_path_buf());
+        match gguf.recipe(NGRAM_TABLE) {
+            None => Some(vec![TableFile {
+                path: path(t.file_index)?,
+                offset: t.offset,
+                n_rows,
+                row_bytes,
+            }]),
+            Some(crate::gguf::Recipe::Gather(ranges)) => {
+                let parts = ranges
+                    .iter()
+                    .map(|r| {
+                        (row_bytes > 0 && r.len.is_multiple_of(row_bytes as u64)).then_some(())?;
+                        Some(TableFile {
+                            path: path(r.file)?,
+                            offset: r.offset,
+                            n_rows: r.len / row_bytes as u64,
+                            row_bytes,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (parts.iter().map(|p| p.n_rows).sum::<u64>() == n_rows).then_some(parts)
+            }
+            Some(crate::gguf::Recipe::Computed(_)) => None,
+        }
     }
 
     /// Reads the per-layer n-gram table's rows through `table` (opened on
@@ -1995,14 +2056,18 @@ impl Model {
         let ple = params(&self.hp)
             .and_then(|p| p.ple.as_ref())
             .expect("per-layer embedding");
-        let table = self
-            .weights
-            .get("per_layer_token_embd.weight")
-            .expect("per_layer_token_embd.weight");
-        let ty = table.ty();
+        // A table the weights left out ([`ngram_table_gathered`]) is read through the store.
+        let table = self.weights.get(NGRAM_TABLE);
+        let (ty, n_rows) = match (table, &self.ngram) {
+            (Some(t), _) => (t.ty(), t.ne()[1] as usize),
+            (None, Some(store)) => (
+                ple.table_type.expect("the n-gram table's type"),
+                store.n_rows() as usize,
+            ),
+            (None, None) => panic!("{NGRAM_TABLE}: neither loaded nor read through a store"),
+        };
         let dim = ple.head_dim as usize;
         let row_bytes = crate::ggml::row_size(ty, dim);
-        let n_rows = table.ne()[1] as usize;
         assert!(
             rows.iter().all(|&r| (r as usize) < n_rows),
             "n-gram row outside the {n_rows}-row table"
@@ -2021,7 +2086,7 @@ impl Model {
             }
             None => (
                 table
-                    .host_bytes()
+                    .and_then(|t| t.host_bytes())
                     .expect("per_layer_token_embd.weight must be in host memory"),
                 rows.iter().map(|&r| r as usize).collect(),
             ),
@@ -2054,6 +2119,20 @@ impl Model {
             });
         }
         out
+    }
+}
+
+/// `w` times `h` as the indexer's projections take it: ggml's matmuls; from the F16 copy of
+/// `h` the mixer wrote, where it did (#774), or the BF16 cast of `h` the step's projections
+/// share, where there is one (#1176: a BF16 all-gather of `h`, so the widened `h` need not be
+/// written for these).
+fn qsa_mm<'a>(ctx: &'a Context, w: Tensor<'a>, h: Tensor<'a>) -> Tensor<'a> {
+    match crate::model::core::f16_joined(ctx, w, h) {
+        Some((w16, h16)) => ctx.mul_mat(w16, h16),
+        None => match crate::model::core::bf16_cast_joined(ctx, w, h) {
+            Some(hb) => ctx.mul_mat(w, hb),
+            None => ctx.mul_mat(w, h),
+        },
     }
 }
 
@@ -2112,17 +2191,26 @@ impl Model {
         };
         let (ctx, n) = (pass.ctx, pass.n);
         let d = q.head_dim;
-        // ggml's matmuls; from the F16 copy of `h` the mixer wrote, where it did (#774), or the
-        // BF16 cast of `h` the step's projections share, where there is one (#1176: a BF16
-        // all-gather of `h`, so the widened `h` need not be written for these).
-        let mm = |w: Tensor<'a>| match crate::model::core::f16_joined(ctx, w, h) {
-            Some((w16, h16)) => ctx.mul_mat(w16, h16),
-            None => match crate::model::core::bf16_cast_joined(ctx, w, h) {
-                Some(hb) => ctx.mul_mat(w, hb),
-                None => ctx.mul_mat(w, h),
-            },
-        };
-        let k_raw = mm(self.lw(il, "indexer.k_proj.weight")?);
+        self.qsa_raw_keys(pass, il, h)?;
+        let qi = qsa_mm(ctx, self.lw(il, "indexer.q_proj.weight")?, h);
+        let qi = ctx.reshape_3d(qi, d, q.n_head, n);
+        let w = self.lw(il, "indexer.q_norm.weight")?;
+        Ok(Some(self.norm_rope(ctx, qi, w, pass.pos)))
+    }
+
+    /// For sparse-attention layer `il`: caches this step's raw indexer keys of `h`'s tokens
+    /// (with a zero pool-key slot, as llama.cpp writes them), [`Self::qsa_prepare`] without
+    /// the query.
+    fn qsa_raw_keys<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<(), ModelError> {
+        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
+        let (ctx, n) = (pass.ctx, pass.n);
+        let d = q.head_dim;
+        let k_raw = qsa_mm(ctx, self.lw(il, "indexer.k_proj.weight")?, h);
         let direct = pass
             .kv
             .direct_idx(il)
@@ -2137,11 +2225,24 @@ impl Model {
             pass.kv
                 .idx_write(ctx, &mut pass.graph.borrow_mut(), il, rows, pass.cells);
         }
+        Ok(())
+    }
 
-        let qi = mm(self.lw(il, "indexer.q_proj.weight")?);
-        let qi = ctx.reshape_3d(qi, d, q.n_head, n);
-        let w = self.lw(il, "indexer.q_norm.weight")?;
-        Ok(Some(self.norm_rope(ctx, qi, w, pass.pos)))
+    /// A take-in pass of the sparse MTP head's layer `il` (no output rows, so no attention):
+    /// what its attention would leave in the indexer cache, its rows' raw keys
+    /// ([`Self::qsa_raw_keys`]) and the pool keys of the pools it completes
+    /// ([`Self::qsa_pool_keys`], every group), for later draft passes to score and pool.
+    fn qsa_take_in<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<(), ModelError> {
+        self.qsa_raw_keys(pass, il, h)?;
+        for gi in 0..pass.group.len() {
+            self.qsa_pool_keys(pass, il, gi)?;
+        }
+        Ok(())
     }
 
     /// Group `gi`'s pool keys in sparse-attention layer `il`: those of the pools this step
@@ -2217,7 +2318,18 @@ impl Model {
         let (d, kpool) = (q.head_dim, q.kpool as i64);
         let n_pool = sh.n_pool as i64;
         let pooled = self.qsa_pool_keys(pass, il, gi)?;
+        // Only prompt groups may take the tensor-core scores (--qsa-scores-mma); decode and
+        // verify steps keep the exact ones.
+        let prompt = sh.n_tok > 1 && !sh.verify;
         let keys = || ctx.reshape_3d(ctx.get_rows(pooled, inp.pool_cells), d, 1, n_pool);
+        // The exact scores read the F16 pool keys in place where they can (#1248).
+        let exact_keys = || {
+            if qsa_attn::scores_keys_in_place(pooled) {
+                (pooled, Some(inp.pool_cells))
+            } else {
+                (keys(), None)
+            }
+        };
         if let Some((a, ng)) = share {
             // A rank's share (#1176 r37): ggml's CUDA scores for the share's columns (each
             // token's an FMA chain of its own) and their picks.
@@ -2233,7 +2345,8 @@ impl Model {
                 1.0 / (d as f32).sqrt(),
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, ng);
-            let score = qsa_attn::scores_exact(ctx, qg, keys(), w, vis, inp.pool_bias);
+            let (k, c) = exact_keys();
+            let score = qsa_attn::scores_exact(ctx, qg, k, c, w, vis, inp.pool_bias, prompt);
             let n_top = n_pool.min(q.top_k as i64 / kpool);
             return Ok((score, qsa_attn::top_k(ctx, score, n_top)));
         }
@@ -2265,7 +2378,23 @@ impl Model {
             )
         } else if own_top && qsa_attn::scores_exact_fit(q.n_head, d, ng) {
             // ggml's CUDA scores, mask and bias, bit for bit, in one op.
-            qsa_attn::scores_exact(ctx, qg, keys(), w, inp.pool_vis, inp.pool_bias)
+            let (k, c) = exact_keys();
+            qsa_attn::scores_exact(ctx, qg, k, c, w, inp.pool_vis, inp.pool_bias, prompt)
+        } else if own_top
+            && crate::model::cluster_select::on_cuda()
+            && qsa_attn::scores_dec_fit(q.n_head, d, ng, pooled)
+        {
+            // Decode steps (#1245): ggml's chain bit for bit in one op that reads the F16 pool
+            // keys in place (the chain's F32 copy of every listed key grew with the context).
+            qsa_attn::scores_dec(
+                ctx,
+                qg,
+                pooled,
+                inp.pool_cells,
+                w,
+                inp.pool_vis,
+                inp.pool_bias,
+            )
         } else {
             let mask = qsa_attn::pool_mask(ctx, inp.pool_vis, n_pool);
             ctx.add(ctx.lightning_indexer(qg, keys(), w, mask), inp.pool_bias)
@@ -2408,9 +2537,18 @@ impl Model {
         let n_pool = sh.n_pool as i64;
         let n_top = n_pool.min(q.top_k as i64 / kpool);
         let pooled = self.qsa_pool_keys(pass, il, gi)?;
-        let keys = ctx.reshape_3d(ctx.get_rows(pooled, inp.pool_cells), d, 1, n_pool);
+        // The F16 pool keys in place where they can be (#1248), else one F32 copy for every
+        // chunk.
+        let (keys, cells) = if qsa_attn::scores_keys_in_place(pooled) {
+            (pooled, Some(inp.pool_cells))
+        } else {
+            let keys = ctx.reshape_3d(ctx.get_rows(pooled, inp.pool_cells), d, 1, n_pool);
+            (keys, None)
+        };
         let (qnb, es) = (iq.nb(), pass.pos.element_size());
         let ng = chunks.iter().map(|c| c.0 + c.1).max().unwrap_or(0) as i64;
+        // As in qsa_top: the tensor-core scores for prompt groups only.
+        let prompt = sh.n_tok > 1 && !sh.verify;
         // The first chunk's select makes the group's rows, each later one writes its rows over
         // them in place (no concat: the rows are written once).
         let mut rows: Option<Tensor<'a>> = None;
@@ -2423,7 +2561,7 @@ impl Model {
                 1.0 / (d as f32).sqrt(),
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, m);
-            let score = qsa_attn::scores_exact(ctx, qg, keys, w, vis, inp.pool_bias);
+            let score = qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
             let top = qsa_attn::top_k(ctx, score, n_top);
             let tail = crate::model::core::cols(ctx, inp.tail_idxs, a, m);
             let pos = ctx.view_2d(pass.pos, [m, 1], m as usize * es, first * es);
@@ -2563,6 +2701,12 @@ impl Qwen4Params {
 impl Arch for Qwen4Params {
     fn name(&self) -> &'static str {
         "qwen4exp"
+    }
+
+    /// The head's layer is a sparse-attention layer (its ratio above 0): its passes take the
+    /// per-group inputs as the target's sparse layers do.
+    fn mtp_sparse(&self) -> bool {
+        self.qsa.as_ref().is_some_and(|q| q.layer(q.head))
     }
 
     fn default_spec_k(&self) -> Option<usize> {

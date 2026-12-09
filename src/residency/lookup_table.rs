@@ -1,8 +1,9 @@
 //! A big host lookup table read a few rows at a time: qwen4exp's per-layer n-gram embedding
 //! (`per_layer_token_embd`, 26.8 GiB of 90-byte IQ4_NL rows, 16 rows per token), and hashed
 //! n-gram memories like DeepSeek's Engram. The table is a row range of a model file, or several
-//! ranges of one file numbered on from one to the next ([`LookupTable::open_parts`]: Engram's
-//! per-layer tables). Every step the CPU fetches the rows its tokens hash to; the model then
+//! ranges numbered on from one to the next ([`LookupTable::open_parts`]: Engram's per-layer
+//! tables in one file, or a safetensors checkpoint's n-gram shards spread over several of its
+//! files, each part in its own). Every step the CPU fetches the rows its tokens hash to; the model then
 //! dequantizes them and adds them to the residual stream. The table never goes to VRAM: VRAM is for expert slots.
 //!
 //! Where the rows come from ([`TableIo`]):
@@ -387,8 +388,9 @@ impl TableStats {
 
 /// A host lookup table (see the module docs).
 pub struct LookupTable {
-    /// The table's file, its first part's offset and every part's rows.
-    file: TableFile,
+    /// Every part's rows, and their size.
+    n_rows: u64,
+    row_bytes: usize,
     parts: Parts,
     tier: Tier,
     choice: TableChoice,
@@ -400,30 +402,37 @@ pub struct LookupTable {
 }
 
 enum Tier {
-    /// ram and mmap: the table's bytes, mapped (the map covers whole pages around them);
-    /// `base`: the file offset of the map's first byte.
-    Mapped {
-        map: memmap2::Mmap,
-        base: u64,
-    },
+    /// ram and mmap: per file of the table ([`Parts::files`]) its parts' bytes, mapped (the map
+    /// covers whole pages around them) with the file offset of the map's first byte.
+    Mapped(Vec<(memmap2::Mmap, u64)>),
     Direct(Direct),
 }
 
-/// Where each row of a table is in its file: per part its first row, byte offset and rows, the
-/// rows numbered on from one part to the next.
+/// Where each row of a table is: per part its first row, file (an index into `files`), byte
+/// offset and rows, the rows numbered on from one part to the next.
 #[derive(Debug, Clone)]
 struct Parts {
     row_bytes: u64,
-    starts: Vec<(u64, u64, u64)>,
+    starts: Vec<(u64, usize, u64, u64)>,
+    /// The parts' files, each once, in the order they first come.
+    files: Vec<PathBuf>,
 }
 
 impl Parts {
     fn new(parts: &[TableFile]) -> Self {
         let mut first = 0;
+        let mut files: Vec<PathBuf> = Vec::new();
         let starts = parts
             .iter()
             .map(|p| {
-                let s = (first, p.offset, p.n_rows);
+                let f = match files.iter().position(|f| *f == p.path) {
+                    Some(f) => f,
+                    None => {
+                        files.push(p.path.clone());
+                        files.len() - 1
+                    }
+                };
+                let s = (first, f, p.offset, p.n_rows);
                 first += p.n_rows;
                 s
             })
@@ -431,24 +440,25 @@ impl Parts {
         Self {
             row_bytes: parts.first().map_or(0, |p| p.row_bytes as u64),
             starts,
+            files,
         }
     }
 
-    /// The file offset of row `r`.
-    fn at(&self, r: u32) -> u64 {
+    /// The file (an index into [`Self::files`]) and byte offset of row `r`.
+    fn at(&self, r: u32) -> (usize, u64) {
         let r = r as u64;
-        let (first, offset, _) = match self.starts.as_slice() {
+        let (first, file, offset, _) = match self.starts.as_slice() {
             [one] => *one,
-            s => s[s.partition_point(|&(first, _, _)| first <= r) - 1],
+            s => s[s.partition_point(|&(first, _, _, _)| first <= r) - 1],
         };
-        offset + (r - first) * self.row_bytes
+        (file, offset + (r - first) * self.row_bytes)
     }
 
-    /// Each part's bytes: (file offset, length).
-    fn ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+    /// Each part's bytes: (file, byte offset, length).
+    fn ranges(&self) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
         self.starts
             .iter()
-            .map(|&(_, offset, n)| (offset, n * self.row_bytes))
+            .map(|&(_, file, offset, n)| (file, offset, n * self.row_bytes))
     }
 }
 
@@ -469,10 +479,10 @@ impl LookupTable {
         Self::open_parts(vec![file], opts, topo)
     }
 
-    /// [`Self::open`] for a table in several row ranges of one file (`parts`, all of one row
-    /// size): row `r` of the table is row `r` of the first part, then of the next part on, and
-    /// so on. One tier, row cache and set of I/O threads serve them all; `auto` decides on
-    /// their total size.
+    /// [`Self::open`] for a table in several row ranges (`parts`, all of one row size, each in
+    /// its own file or the same one): row `r` of the table is row `r` of the first part, then of
+    /// the next part on, and so on. One tier, row cache and set of I/O threads serve them all;
+    /// `auto` decides on their total size.
     pub fn open_parts(
         parts: Vec<TableFile>,
         opts: &TableOptions,
@@ -482,12 +492,9 @@ impl LookupTable {
         let Some(head) = parts.first() else {
             return Err(invalid("a lookup table of no rows".into()));
         };
-        if let Some(p) = parts
-            .iter()
-            .find(|p| p.path != head.path || p.row_bytes != head.row_bytes)
-        {
+        if let Some(p) = parts.iter().find(|p| p.row_bytes != head.row_bytes) {
             return Err(invalid(format!(
-                "lookup table parts of other files or row sizes: {} ({} B rows) and {} ({} B)",
+                "lookup table parts of other row sizes: {} ({} B rows) and {} ({} B)",
                 head.path.display(),
                 head.row_bytes,
                 p.path.display(),
@@ -551,11 +558,12 @@ impl LookupTable {
         };
         let tier = match io {
             TableIo::Ram | TableIo::Mmap | TableIo::Auto => {
-                let (map, base) = map_parts(&file.path, &parts)?;
+                let maps = map_parts(&parts)?;
                 if io == TableIo::Ram {
                     let mut error = None;
                     choice.locked = true;
-                    for (offset, len) in parts.ranges() {
+                    for (f, offset, len) in parts.ranges() {
+                        let (map, base) = &maps[f];
                         let bytes = &map[(offset - base) as usize..][..len as usize];
                         let r = super::resident::make_resident(bytes, topo.zip(opts.node));
                         choice.locked &= r.locked;
@@ -565,7 +573,7 @@ impl LookupTable {
                         choice.reason += &format!("; not locked ({e}): its pages may be reclaimed");
                     }
                 }
-                Tier::Mapped { map, base }
+                Tier::Mapped(maps)
             }
             TableIo::Direct => {
                 let cache = match budget {
@@ -588,9 +596,9 @@ impl LookupTable {
                 if cache.budget && cache.replace == Replace::RoundRobin {
                     choice.reason += "; LEGION_DEBUG_NGRAM_OLD_POLICY: round-robin, no hot set";
                 }
-                if is_rotational(&file.path) == Some(true) {
+                if let Some(path) = parts.files.iter().find(|p| is_rotational(p) == Some(true)) {
                     tracing::warn!(
-                        path = %file.path.display(),
+                        path = %path.display(),
                         "direct reads of a lookup table from a rotational disk: every step waits \
                          on seeks; use an SSD or --ngram-io ram"
                     );
@@ -601,14 +609,15 @@ impl LookupTable {
                     opts.inflight
                 };
                 let keep_awake = (opts.keep_awake_ms > 0).then(|| {
-                    let (start, len) = parts.ranges().next().unwrap_or_default();
+                    let (file, start, len) = parts.ranges().next().unwrap_or_default();
                     KeepAwakeAt {
+                        file,
                         start,
                         len,
                         interval: std::time::Duration::from_millis(opts.keep_awake_ms),
                     }
                 });
-                match Direct::open(&file, cache, inflight, opts.aio_max, keep_awake, &cpus) {
+                match Direct::open(&parts, cache, inflight, opts.aio_max, keep_awake, &cpus) {
                     Ok(d) => {
                         let hot = d.cache.lock().unwrap_or_else(|e| e.into_inner()).hot_max();
                         choice.hot_rows = hot;
@@ -625,8 +634,7 @@ impl LookupTable {
                         choice.io = TableIo::Mmap;
                         choice.reason += &format!("; direct reads failed ({e}): mmap");
                         choice.ram_cache_bytes = 0;
-                        let (map, base) = map_parts(&file.path, &parts)?;
-                        Tier::Mapped { map, base }
+                        Tier::Mapped(map_parts(&parts)?)
                     }
                     Err(e) => return Err(e),
                 }
@@ -634,7 +642,8 @@ impl LookupTable {
         };
         choice.seconds = t.elapsed().as_secs_f64();
         Ok(Self {
-            file,
+            n_rows: file.n_rows,
+            row_bytes: file.row_bytes,
             parts,
             tier,
             choice,
@@ -649,11 +658,11 @@ impl LookupTable {
     }
 
     pub fn row_bytes(&self) -> usize {
-        self.file.row_bytes
+        self.row_bytes
     }
 
     pub fn n_rows(&self) -> u64 {
-        self.file.n_rows
+        self.n_rows
     }
 
     /// The direct tier's counters (zeros for the RAM tiers).
@@ -664,7 +673,7 @@ impl LookupTable {
                 hot_rows: d.cache.lock().unwrap_or_else(|e| e.into_inner()).pinned,
                 ..*d.stats.lock().unwrap_or_else(|e| e.into_inner())
             },
-            Tier::Mapped { .. } => TableStats::default(),
+            Tier::Mapped(_) => TableStats::default(),
         }
     }
 
@@ -672,12 +681,12 @@ impl LookupTable {
     /// cached at once and queues reads of the others' pages.
     pub fn issue(&self, rows: &[u32]) -> Ticket {
         assert!(
-            rows.iter().all(|&r| (r as u64) < self.file.n_rows),
+            rows.iter().all(|&r| (r as u64) < self.n_rows),
             "row outside the {}-row table",
-            self.file.n_rows
+            self.n_rows
         );
         match &self.tier {
-            Tier::Mapped { .. } => Ticket {
+            Tier::Mapped(_) => Ticket {
                 rows: rows.to_vec(),
                 pending: None,
                 missed: Vec::new(),
@@ -701,7 +710,7 @@ impl LookupTable {
     pub fn set_peer(&self, peer: Arc<dyn PeerRows>) -> bool {
         match &self.tier {
             Tier::Direct(d) => d.peer.set(peer).is_ok(),
-            Tier::Mapped { .. } => false,
+            Tier::Mapped(_) => false,
         }
     }
 
@@ -712,14 +721,14 @@ impl LookupTable {
     /// (the prompt's chunk it read ahead, the same chunk the other rank is at) is waited for
     /// first, so its rows are not read twice.
     pub fn read_for_peer(&self, rows: &[u32], urgent: bool) -> io::Result<Vec<u8>> {
-        if let Some(r) = rows.iter().find(|&&r| r as u64 >= self.file.n_rows) {
+        if let Some(r) = rows.iter().find(|&&r| r as u64 >= self.n_rows) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("row {r} outside the {}-row table", self.file.n_rows),
+                format!("row {r} outside the {}-row table", self.n_rows),
             ));
         }
         match &self.tier {
-            Tier::Mapped { .. } => self.collect(Ticket {
+            Tier::Mapped(_) => self.collect(Ticket {
                 rows: rows.to_vec(),
                 pending: None,
                 missed: Vec::new(),
@@ -731,7 +740,7 @@ impl LookupTable {
                 }
                 d.collect(
                     d.issue(&self.parts, rows, Ask::Peer { urgent }),
-                    self.file.row_bytes,
+                    self.row_bytes,
                 )
             }
         }
@@ -754,7 +763,7 @@ impl LookupTable {
             take
         };
         for t in taken {
-            let _ = d.collect(t, self.file.row_bytes);
+            let _ = d.collect(t, self.row_bytes);
         }
     }
 
@@ -785,7 +794,7 @@ impl LookupTable {
         let mut rows: Vec<u32> = rows
             .iter()
             .copied()
-            .filter(|&r| (r as u64) < self.file.n_rows)
+            .filter(|&r| (r as u64) < self.n_rows)
             .collect();
         rows.sort_unstable();
         rows.dedup();
@@ -803,15 +812,15 @@ impl LookupTable {
         );
         for t in tickets {
             // A failed prefetch only leaves rows uncached: their own read reports the error.
-            let _ = d.collect(t, self.file.row_bytes);
+            let _ = d.collect(t, self.row_bytes);
         }
     }
 
     /// Waits for `t`'s rows: their bytes, row after row (`rows.len() × row_bytes`).
     pub fn collect(&self, t: Ticket) -> io::Result<Vec<u8>> {
-        let rb = self.file.row_bytes;
+        let rb = self.row_bytes;
         match &self.tier {
-            Tier::Mapped { map, base } => {
+            Tier::Mapped(maps) => {
                 let parts = &self.parts;
                 let mut out = vec![0u8; t.rows.len() * rb];
                 // Rows not resident (mmap) are page faults: several threads wait on them at
@@ -821,7 +830,9 @@ impl LookupTable {
                 let cpus = self.cpus.as_slice();
                 let copy = |rows: &[u32], out: &mut [u8]| {
                     for (&r, dst) in rows.iter().zip(out.chunks_mut(rb)) {
-                        dst.copy_from_slice(&map[(parts.at(r) - base) as usize..][..rb]);
+                        let (f, at) = parts.at(r);
+                        let (map, base) = &maps[f];
+                        dst.copy_from_slice(&map[(at - base) as usize..][..rb]);
                     }
                 };
                 if threads == 1 {
@@ -853,21 +864,28 @@ impl LookupTable {
     }
 }
 
-/// Maps the whole pages around `parts` of `path` (from the first part's start to the last
-/// one's end); returns the map and the file offset of its first byte.
-fn map_parts(path: &Path, parts: &Parts) -> io::Result<(memmap2::Mmap, u64)> {
-    let f = File::open(path)?;
-    let lo = parts.ranges().map(|(o, _)| o).min().unwrap_or(0);
-    let hi = parts.ranges().map(|(o, n)| o + n).max().unwrap_or(0);
-    let start = lo - lo % PAGE;
-    // SAFETY: a read-only private mapping of a model file nothing writes while it is open.
-    let map = unsafe {
-        memmap2::MmapOptions::new()
-            .offset(start)
-            .len((hi - start) as usize)
-            .map(&f)?
-    };
-    Ok((map, start))
+/// Per file of `parts` ([`Parts::files`]), maps the whole pages around its parts (from the
+/// first one's start to the last one's end); returns each map and the file offset of its first
+/// byte.
+fn map_parts(parts: &Parts) -> io::Result<Vec<(memmap2::Mmap, u64)>> {
+    (0..parts.files.len())
+        .map(|i| {
+            let f = File::open(&parts.files[i])?;
+            let of_file = || parts.ranges().filter(move |&(file, _, _)| file == i);
+            let lo = of_file().map(|(_, o, _)| o).min().unwrap_or(0);
+            let hi = of_file().map(|(_, o, n)| o + n).max().unwrap_or(0);
+            let start = lo - lo % PAGE;
+            // SAFETY: a read-only private mapping of a model file nothing writes while it is
+            // open.
+            let map = unsafe {
+                memmap2::MmapOptions::new()
+                    .offset(start)
+                    .len((hi - start) as usize)
+                    .map(&f)?
+            };
+            Ok((map, start))
+        })
+        .collect()
 }
 
 /// The host memory this process may use, in bytes (zeros where unreadable): `/proc/meminfo`'s
@@ -1281,8 +1299,10 @@ struct PendingState {
     error: Option<String>,
 }
 
-/// One read: `len` bytes at the page-aligned `offset`, and where its rows go.
+/// One read: `len` bytes at the page-aligned `offset` of the table's file `file` (an index
+/// into [`Parts::files`]), and where its rows go.
 struct Job {
+    file: usize,
     offset: u64,
     len: usize,
     /// (index in the ticket's rows, byte offset of the row in the read).
@@ -1436,8 +1456,10 @@ impl PeerAsk {
     }
 }
 
-/// What [`keep_awake`] reads: a page of the bytes `start..start + len`, every `interval`.
+/// What [`keep_awake`] reads: a page of the bytes `start..start + len` of the table's file
+/// `file`, every `interval`.
 struct KeepAwakeAt {
+    file: usize,
     start: u64,
     len: u64,
     interval: std::time::Duration,
@@ -1494,7 +1516,7 @@ fn open_direct(path: &Path) -> io::Result<(File, bool)> {
 
 impl Direct {
     fn open(
-        file: &TableFile,
+        parts: &Parts,
         cache: CacheSpec,
         inflight: usize,
         aio_max: usize,
@@ -1502,14 +1524,20 @@ impl Direct {
         cpus: &[u32],
     ) -> io::Result<Self> {
         assert!(
-            file.row_bytes as u64 <= PAGE,
+            parts.row_bytes <= PAGE,
             "rows longer than a page are not supported"
         );
-        let (f, direct) = open_direct(&file.path)?;
-        let f = Arc::new(f);
+        let mut files = Vec::with_capacity(parts.files.len());
+        let mut direct = true;
+        for path in &parts.files {
+            let (f, d) = open_direct(path)?;
+            files.push(Arc::new(f));
+            direct &= d;
+        }
+        let files: Files = Arc::new(files);
         // Buffered AIO would read inside io_submit: only for O_DIRECT.
         let aio = (aio_max > 0 && direct)
-            .then(|| aio::Aio::new(f.clone()))
+            .then(|| aio::Aio::new(files.clone()))
             .flatten()
             .map(Box::new);
         let queue = Arc::new(Queue {
@@ -1518,20 +1546,20 @@ impl Direct {
         });
         // Until the table exists, an error stops and joins the threads already started.
         let workers = IoWorkers::start(&queue, inflight.max(1), |i| {
-            let (f, queue, cpus) = (f.clone(), queue.clone(), cpus.to_vec());
+            let (files, queue, cpus) = (files.clone(), queue.clone(), cpus.to_vec());
             std::thread::Builder::new()
                 .name(format!("table-io-{i}"))
                 .spawn(move || {
                     if !cpus.is_empty() {
                         let _ = pin_current_thread(&cpus);
                     }
-                    io_worker(&f, &queue)
+                    io_worker(&files, &queue)
                 })
         })?;
         let keep_awake = keep_awake
             .map(|k| {
                 keep_awake::KeepAwake::start(
-                    f.clone(),
+                    files[k.file].clone(),
                     k.start,
                     k.len,
                     k.interval,
@@ -1541,7 +1569,7 @@ impl Direct {
             })
             .transpose()?;
         // The cache's pages are first touched on the table's node.
-        let rb = file.row_bytes;
+        let rb = parts.row_bytes as usize;
         let cache = match cpus {
             [] => RowCache::new(cache, rb),
             cpus => {
@@ -1584,13 +1612,15 @@ impl Direct {
             }
         }
         // One read per page run a row needs (two pages when it straddles a boundary), each page
-        // read once per batch, in file order.
-        let mut by_page: HashMap<u64, (usize, Vec<(usize, usize)>)> = HashMap::new();
+        // read once per batch, in file order (file by file).
+        // (file, page) -> (read length, (index in `rows`, byte offset of the row in the read)).
+        type Uses = Vec<(usize, usize)>;
+        let mut by_page: HashMap<(usize, u64), (usize, Uses)> = HashMap::new();
         for &(i, r) in &missed {
-            let at = parts.at(r);
+            let (file, at) = parts.at(r);
             let page = at - at % PAGE;
             let len = (at + rb as u64).next_multiple_of(PAGE) - page;
-            let e = by_page.entry(page).or_insert((0, Vec::new()));
+            let e = by_page.entry((file, page)).or_insert((0, Vec::new()));
             e.0 = e.0.max(len as usize);
             e.1.push((i, (at - page) as usize));
         }
@@ -1643,7 +1673,8 @@ impl Direct {
         });
         let jobs: Vec<Job> = pages
             .into_iter()
-            .map(|(offset, (len, uses))| Job {
+            .map(|((file, offset), (len, uses))| Job {
+                file,
                 offset,
                 len,
                 uses,
@@ -1790,8 +1821,11 @@ impl Drop for IoWorkers {
     }
 }
 
+/// The direct tier's open files, by index in [`Parts::files`].
+type Files = Arc<Vec<Arc<File>>>;
+
 /// An I/O thread: takes reads off the queue until the table closes.
-fn io_worker(file: &File, queue: &Queue) {
+fn io_worker(files: &[Arc<File>], queue: &Queue) {
     let mut buf = Aligned::new(2 * PAGE as usize);
     loop {
         let job = {
@@ -1806,7 +1840,7 @@ fn io_worker(file: &File, queue: &Queue) {
                 q = queue.ready.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let read = read_full(file, buf.slice(job.len), job.offset);
+        let read = read_full(&files[job.file], buf.slice(job.len), job.offset);
         deliver(&job, read, buf.slice(job.len), false);
     }
 }

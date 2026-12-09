@@ -26,7 +26,7 @@ use crate::gguf::{Compute, GgufError, GgufFile, Recipe, Value};
 use crate::safetensors::{Checkpoint, Dtype};
 
 /// The checkpoints whose `model.visual.*` is a Qwen3-VL tower without deepstack layers.
-const MODEL_TYPES: [&str; 3] = ["qwen3_5", "qwen3_5_moe", "qwen4_exp"];
+const MODEL_TYPES: [&str; 4] = ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe"];
 
 const PREFIX: &str = "model.visual.";
 

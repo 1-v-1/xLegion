@@ -6,7 +6,7 @@ use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
 use crate::model::core::{KvPool, KvType, KvTypes, cols};
 
-pub(super) use super::bench::{f16_bytes, hparams, noise};
+pub(super) use super::bench::{f16_bytes, hparams, noise, topk_scores};
 
 fn bytes(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_ne_bytes()).collect()
@@ -860,27 +860,6 @@ fn top_k_row_takes_the_threshold_rule() {
     assert_eq!(out, [2, 0]);
 }
 
-/// Score rows as the indexer makes them: -inf outside each row's visible range, ties when
-/// `levels` > 0 (values rounded to that many steps), and zeros.
-fn topk_scores(n: usize, rows: usize, levels: u32, seed: u64) -> Vec<f32> {
-    let mut v = noise(n * rows, seed);
-    for (r, row) in v.chunks_mut(n).enumerate() {
-        let (first, end) = (r % 13, n - (3 * r) % (n / 2));
-        for (j, x) in row.iter_mut().enumerate() {
-            *x = if j < first || j >= end {
-                f32::NEG_INFINITY
-            } else if levels > 0 {
-                (x.abs() * levels as f32).floor()
-            } else if j % 17 == 0 {
-                0.0
-            } else {
-                x.abs()
-            };
-        }
-    }
-    v
-}
-
 /// [`top_k`] (and ggml's `top_k`) of `scores` (`[n, rows]`) on `backend`, with the time of each
 /// over `reps` runs.
 fn topk_case(
@@ -942,7 +921,7 @@ fn cpu_top_k_keeps_ggmls_pools() {
     );
 }
 
-/// On CUDA: the kernel equals the CPU rule exactly (registers and the re-reading path, with
+/// On CUDA: the kernel equals the CPU rule exactly (registers and the wide-row path, with
 /// ties), keeps ggml's finite picks where nothing ties at the threshold, and its time against
 /// ggml's at a 4K chunk of a 123K context (about 31K pools, 512 picks).
 #[cfg(feature = "cuda")]
@@ -964,9 +943,26 @@ fn cuda_top_k_matches_cpu_and_ggml() {
         (31000, 64, 512, 1000),
         (70000, 48, 512, 0),
         (70000, 48, 512, 300),
+        // topk_wide_kernel (#1240): unaligned rows (scalar loads, a ragged last tile), and a
+        // 1M context's 262K pools.
+        (70001, 48, 512, 0),
+        (70001, 48, 512, 300),
+        (262144, 32, 512, 0),
+        (262144, 32, 512, 300),
+        // topk_cand_kernel (#1244): the fallback (a third of each row tied), and the top of each
+        // row in one window (levels u32::MAX: topk_scores_cluster).
+        (70001, 48, 512, 3),
+        (131072, 48, 512, u32::MAX),
+        (40961, 48, 512, u32::MAX),
+        // More picks than the sampled kernel takes: topk_wide_kernel.
+        (70000, 16, 1500, 0),
     ];
     for (i, &(n, rows, k, levels)) in cases.iter().enumerate() {
-        let scores = topk_scores(n, rows, levels, 11 + i as u64);
+        let scores = if levels == u32::MAX {
+            super::bench::topk_scores_cluster(n, rows, 11 + i as u64)
+        } else {
+            topk_scores(n, rows, levels, 11 + i as u64)
+        };
         let reps = if rows >= 1024 { 5 } else { 1 };
         let (own, ggml, t_own, t_ggml) = topk_case(&mut gpu, &scores, n as i64, k as i64, reps);
         let mut want = vec![0i32; k * rows];
@@ -1020,7 +1016,7 @@ fn scores_exact_case(
     let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
     let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
     let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
-    let op = scores_exact(&ctx, q, keys, w, vis, bias).as_output();
+    let op = scores_exact(&ctx, q, keys, None, w, vis, bias, false).as_output();
     let mask = pool_mask(&ctx, vis, n_pool);
     let reference = ctx
         .add(ctx.lightning_indexer(q, keys, w, mask), bias)
@@ -1054,6 +1050,47 @@ fn scores_exact_case(
     };
     let (t_op, t_ref) = (time(&g_op), time(&g_ref));
     (op.to_f32(), reference.to_f32(), t_op, t_ref)
+}
+
+/// [`scores_exact`] reading F16 keys through the cells (#1248) gives the bits of the op on
+/// their F32 `get_rows` copy, on the CPU (on CUDA: `legion qsa-bench --scores-prompt`).
+#[test]
+fn scores_exact_cells_match_f32_copy() {
+    let (d, nh, ng, n_pool, rows) = (128i64, 4i64, 24i64, 70i64, 300i64);
+    let ctx = Context::new(32, 32);
+    let idx = ctx.new_tensor(types::F16, &[2 * d, rows]).as_input();
+    let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]).as_input();
+    let cells = ctx.new_tensor(types::I32, &[n_pool]).as_input();
+    let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
+    let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
+    let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
+    let copy = ctx.reshape_3d(ctx.get_rows(pooled, cells), d, 1, n_pool);
+    let a = scores_exact(&ctx, q, copy, None, w, vis, bias, false).as_output();
+    let b = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false).as_output();
+    let mut g = ctx.new_graph(32);
+    g.expand(a);
+    g.expand(b);
+    let mut backend = cpu();
+    ctx.alloc_graph(&g, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    idx.set_bytes(&f16_bytes(&noise((2 * d * rows) as usize, 7)));
+    q.set_f32(&noise((d * nh * ng) as usize, 8));
+    let c: Vec<i32> = (0..n_pool).map(|j| ((j * 37 + 11) % rows) as i32).collect();
+    cells.set_bytes(&bytes(&c));
+    w.set_f32(&vec![1.0 / (d as f32).sqrt(); (nh * ng) as usize]);
+    let v: Vec<i32> = (0..ng)
+        .flat_map(|t| [(t % 5) as i32, (n_pool - 2 * t) as i32])
+        .collect();
+    vis.set_bytes(&bytes(&v));
+    bias.set_f32(&(0..n_pool).map(|j| j as f32 * 1e-3).collect::<Vec<_>>());
+    backend.compute(&g).unwrap();
+    let (a, b) = (a.to_f32(), b.to_f32());
+    assert!(a.iter().any(|x| x.is_finite()) && a.iter().any(|x| x.is_infinite()));
+    assert!(
+        a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+        "in place vs F32 copy"
+    );
 }
 
 #[cfg(feature = "cuda")]
@@ -1394,4 +1431,85 @@ fn cuda_select_vis_is_the_scored_selection() {
         let cpu_chain = cpu_pick_from(&scores, pools, n_pool, n_top, n_tok);
         assert_eq!(picks, cpu_chain, "{pools:?} over {n_pool}: CUDA vs CPU");
     }
+}
+
+/// [`scores_dec`] on the CPU (#1245): with small integer queries and keys every sum is exact,
+/// so its warp-order sums equal a plain dot product; -inf outside each token's visible pools,
+/// the keys read through the cells from the pooled (second) half of an F16 cache row.
+#[test]
+fn cpu_scores_dec_reads_cells_and_masks() {
+    let (d, nh, ng, n_pool, rows) = (128i64, 4i64, 3i64, 50i64, 64i64);
+    let ctx = Context::new(16, 16);
+    let store = ctx.new_tensor(types::F16, &[2 * d, rows]).as_input();
+    let pooled = ctx.view_2d(store, [d, rows], store.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]).as_input();
+    let cells = ctx.new_tensor(types::I32, &[n_pool]).as_input();
+    let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
+    let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
+    let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
+    let out = scores_dec(&ctx, q, pooled, cells, w, vis, bias).as_output();
+    let mut g = ctx.new_graph(16);
+    g.expand(out);
+    let mut be = cpu();
+    ctx.alloc_graph(&g, ComputeAllocator::new(be.buffer_type()))
+        .unwrap();
+    let int = |n: usize, seed: u64| -> Vec<f32> {
+        noise(n, seed).iter().map(|x| (x * 4.0).round()).collect()
+    };
+    let st = int((2 * d * rows) as usize, 31);
+    store.set_bytes(&f16_bytes(&st));
+    let qv = int((d * nh * ng) as usize, 32);
+    q.set_f32(&qv);
+    let c: Vec<i32> = (0..n_pool).map(|j| ((j * 13 + 5) % rows) as i32).collect();
+    cells.set_bytes(&bytes(&c));
+    let wv: Vec<f32> = (0..nh * ng).map(|i| (1 + i % 3) as f32).collect();
+    w.set_f32(&wv);
+    let v = [0, 50, 3, 41, 10, 10];
+    vis.set_bytes(&bytes(&v));
+    let bv: Vec<f32> = (0..n_pool).map(|j| j as f32).collect();
+    bias.set_f32(&bv);
+    be.compute(&g).unwrap();
+    let got = out.to_f32();
+    let (d, nh) = (d as usize, nh as usize);
+    for t in 0..ng as usize {
+        for j in 0..n_pool as usize {
+            let want = if j < v[2 * t] as usize || j >= v[2 * t + 1] as usize {
+                f32::NEG_INFINITY
+            } else {
+                let key = &st[c[j] as usize * 2 * d + d..][..d];
+                (0..nh)
+                    .map(|h| {
+                        let qh = &qv[(t * nh + h) * d..][..d];
+                        let dot: f32 = qh.iter().zip(key).map(|(a, b)| a * b).sum();
+                        dot.max(0.0) * wv[t * nh + h]
+                    })
+                    .sum::<f32>()
+                    + bv[j]
+            };
+            assert_eq!(got[t * n_pool as usize + j], want, "token {t} pool {j}");
+        }
+    }
+}
+
+/// `--qsa-scores-mma` asks for the tensor-core scores only for prompt groups with keys read
+/// through the cells: decode and verify steps (`prompt` false) keep the exact kernel (#1238).
+#[test]
+fn scores_exact_mma_only_for_prompts() {
+    let (d, nh, ng, n_pool, rows) = (128i64, 4i64, 8i64, 70i64, 300i64);
+    let ctx = Context::new(32, 32);
+    let idx = ctx.new_tensor(types::F16, &[2 * d, rows]);
+    let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+    let q = ctx.new_tensor(types::F32, &[d, nh, ng]);
+    let cells = ctx.new_tensor(types::I32, &[n_pool]);
+    let w = ctx.new_tensor(types::F32, &[nh, ng]);
+    let vis = ctx.new_tensor(types::I32, &[2, ng]);
+    let bias = ctx.new_tensor(types::F32, &[n_pool]);
+    // SAFETY: nodes of this live context.
+    let mma = |t: Tensor<'_>| unsafe { crate::ggml::external_params(&*t.raw())[1] };
+    set_scores_mma(true);
+    let decode = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false);
+    let prompt = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    set_scores_mma(false);
+    let off = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, true);
+    assert_eq!((mma(decode), mma(prompt), mma(off)), (0, 1, 0));
 }

@@ -45,6 +45,42 @@ pub struct QsaBenchArgs {
     /// GB10 issues about 71.
     #[arg(long, default_value_t = 71.0)]
     peak_tflops: f64,
+    /// Instead of the attention kernels: the indexer's top-k over score rows of these many pools
+    /// (comma separated; a pool is 4 positions, so 262144 is a 1M context), --tokens rows and
+    /// 512 picks, timed and checked against the CPU rule: without ties, with ties, the top of
+    /// each row in one window, and a third of each row tied.
+    #[arg(long, value_delimiter = ',')]
+    topk: Vec<usize>,
+    /// Instead of the attention kernels: a decode step's indexer scores over these many pools
+    /// (comma separated), the one-pass op against ggml's chain (get_rows, mask, lightning
+    /// indexer, bias add) for --scores-dec-tokens tokens, timed and checked bit for bit against
+    /// the chain and the CPU rule. The op runs with one token a CTA (#1245's layout), with the
+    /// launcher's pick and with every token in a CTA (each listed key read once a step, #1251).
+    #[arg(long, value_delimiter = ',')]
+    scores_dec: Vec<usize>,
+    /// Instead of the attention kernels: a step's listed-pool tables for sequences of these many
+    /// positions (comma separated), 1 and 4 sequences, built on the host and copied (the
+    /// --no-qsa-pool-gen way) against built on the device from the block tables (#1247): host
+    /// time of each, and the device's tables checked bit for bit against the host's.
+    #[arg(long, value_delimiter = ',')]
+    pool_tables: Vec<usize>,
+    /// Tokens a step for --scores-dec (1 to 7: a decode or MTP verify step), comma separated.
+    #[arg(long, value_delimiter = ',', default_values_t = [1, 2, 3, 4, 5, 6, 7])]
+    scores_dec_tokens: Vec<usize>,
+    /// Instead of the attention kernels: a prompt chunk's indexer scores (--tokens tokens) over
+    /// these many pools (comma separated): ggml's chain, the exact op on an F32 copy of the keys,
+    /// in place (#1248) and on the tensor cores (#1238, sm_80+), timed; the exact ones checked
+    /// bit for bit, the tensor-core one's score error and top-512 picks against them.
+    #[arg(long, value_delimiter = ',')]
+    scores_prompt: Vec<usize>,
+    /// Caches of their own --scores-dec reads, one op each in a graph (as the model's layers:
+    /// the keys come from DRAM, not L2).
+    #[arg(long, default_value_t = 8)]
+    scores_dec_layers: usize,
+    /// Where --scores-dec keeps the keys: scrambled (a used indexer cache), seq (a fresh one)
+    /// or compact (probe: the pool keys contiguous).
+    #[arg(long, default_value = "scrambled")]
+    scores_dec_layout: String,
 }
 
 #[cfg(feature = "cuda")]
@@ -52,6 +88,144 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
     use legion::model::core::KvTypes;
     use legion::model::qwen4::{PromptKernel, qsa_bench};
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
+    if !args.pool_tables.is_empty() {
+        let mut differ = 0;
+        for &n in &args.pool_tables {
+            for ns in [1, 4] {
+                let (host, dev, bad) = qsa_bench::pool_tables_ms(&mut gpu, n, ns, args.reps);
+                println!(
+                    "pool tables: {ns} x {n} positions: host-built {host:.3} ms, device-built \
+                     {dev:.3} ms of host time, {bad} entries differ"
+                );
+                differ += bad;
+            }
+        }
+        anyhow::ensure!(differ == 0, "{differ} pool table entries differ");
+        return Ok(());
+    }
+    if !args.scores_dec.is_empty() {
+        let mut differ = 0;
+        let layout = match args.scores_dec_layout.as_str() {
+            "scrambled" => qsa_bench::DecLayout::Scrambled,
+            "seq" => qsa_bench::DecLayout::Seq,
+            "compact" => qsa_bench::DecLayout::Compact,
+            l => anyhow::bail!("--scores-dec-layout {l}: scrambled, seq or compact"),
+        };
+        for &n in &args.scores_dec {
+            anyhow::ensure!(n >= 64, "--scores-dec {n}: at least 64 pools");
+            for &ng in &args.scores_dec_tokens {
+                anyhow::ensure!((1..8).contains(&ng), "--scores-dec-tokens {ng}: 1 to 7");
+                let (chain, runs) = qsa_bench::scores_dec_ms(
+                    &mut gpu,
+                    n,
+                    ng,
+                    args.reps,
+                    args.scores_dec_layers,
+                    layout,
+                    &[1, 0, ng as i32],
+                );
+                // Effective bandwidth over the unique bytes: each listed key once (256), its cell
+                // and bias, and the writes. Layouts that take fewer tokens a CTA load a key once per
+                // CTA that sees it, so their real traffic is higher than this counts.
+                let gbs = |ms: f64| (n * (256 + 8 + 4 * ng)) as f64 / ms * 1e-6;
+                let mut line = format!(
+                    "decode scores ({layout:?}): {n} pools x {ng} tokens: ggml chain {chain:.4} ms"
+                );
+                for r in &runs {
+                    let name = match r.tpc {
+                        0 => "auto".to_string(),
+                        t => format!("{t} tok/CTA"),
+                    };
+                    line += &format!(
+                        ", {name} {:.4} ms {:.0} GB/s unique ({}/{}/{} differ: chain/CPU/1 tok)",
+                        r.ms,
+                        gbs(r.ms),
+                        r.differ_chain,
+                        r.differ_cpu,
+                        r.differ_first
+                    );
+                    differ += r.differ_chain + r.differ_cpu + r.differ_first;
+                }
+                println!("{line}");
+            }
+        }
+        anyhow::ensure!(differ == 0, "{differ} decode score entries differ");
+        return Ok(());
+    }
+    if !args.scores_prompt.is_empty() {
+        anyhow::ensure!(
+            args.tokens > 0,
+            "--scores-prompt needs --tokens of at least 1"
+        );
+        let mut differ = 0;
+        for &n in &args.scores_prompt {
+            anyhow::ensure!(n >= 512, "--scores-prompt {n}: at least 512 pools");
+            let r = qsa_bench::scores_prompt_ms(
+                &mut gpu,
+                n,
+                args.tokens,
+                512,
+                args.reps,
+                n * args.tokens <= 1 << 22,
+            );
+            println!(
+                "prompt scores: {n} pools x {} tokens: ggml chain {:.3} ms, exact on F32 copy \
+                 {:.3} ms, exact in place {:.3} ms, mma {:.3} ms{}; bits: copy vs chain {} \
+                 differ, in place vs copy {} differ, CPU vs CUDA {}; mma: {} entries differ, \
+                 error max {:.2e} mean {:.2e} of the row's largest |score|, top-512 overlap \
+                 mean {:.5} min {:.4}, {} of {} rows the same picks",
+                args.tokens,
+                r.chain_ms,
+                r.copy_ms,
+                r.in_place_ms,
+                r.mma_ms,
+                if r.mma_ran {
+                    ""
+                } else {
+                    " (MMA unavailable; exact kernel used)"
+                },
+                r.copy_differ,
+                r.in_place_differ,
+                r.cpu_differ
+                    .map_or("not checked".to_string(), |d| format!("{d} differ")),
+                r.mma_differ,
+                r.mma_max_rel,
+                r.mma_mean_rel,
+                r.overlap_mean,
+                r.overlap_min,
+                r.rows_same,
+                args.tokens
+            );
+            differ += r.copy_differ + r.in_place_differ + r.cpu_differ.unwrap_or(0);
+        }
+        anyhow::ensure!(differ == 0, "{differ} exact prompt score entries differ");
+        return Ok(());
+    }
+    if !args.topk.is_empty() {
+        let mut differ = 0;
+        for &n in &args.topk {
+            anyhow::ensure!(n >= 1024, "--topk {n}: at least 1024 pools");
+            // Ties(3): a third of each row ties at the threshold (the sampled kernel's fallback).
+            use qsa_bench::TopkData;
+            for (data, name) in [
+                (TopkData::Plain, "no ties"),
+                (TopkData::Ties(300), "ties"),
+                (TopkData::Cluster, "top in one window"),
+                (TopkData::Ties(3), "a third tied"),
+            ] {
+                let (ms, bad) = qsa_bench::topk_ms(&mut gpu, n, args.tokens, 512, data, args.reps);
+                println!(
+                    "top-k: {n} pools x {} rows, 512 picks, {name}: {ms:.3} ms/call, {:.0} GB/s of \
+                     scores, {bad} rows differ from the CPU rule",
+                    args.tokens,
+                    (n * args.tokens * 4) as f64 / ms * 1e-6
+                );
+                differ += bad;
+            }
+        }
+        anyhow::ensure!(differ == 0, "{differ} top-k rows differ from the CPU rule");
+        return Ok(());
+    }
     let kernels = args
         .kernels
         .iter()

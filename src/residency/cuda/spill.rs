@@ -563,7 +563,7 @@ fn registered(device: usize, keep: usize) -> Option<&'static mut SpillType> {
 /// the lent slots' VRAM waiting in their pool, mapped again for the step (no release of it,
 /// no new allocation the driver clears first), then new VRAM for the rest. Freed, the
 /// allocations go back to the pool for the restore. `None` when the hand-over is off
-/// (`LEGION_DEBUG_LEND_HANDOFF=0`) or nothing was lent to the pool.
+/// (the default; `LEGION_DEBUG_LEND_HANDOFF=1` turns it on) or nothing was lent to the pool.
 pub fn lent_type(device: usize) -> Option<BufferType> {
     if !super::lent_pool::is_open(device) {
         return None;

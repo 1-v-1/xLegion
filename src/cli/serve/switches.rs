@@ -903,6 +903,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// LEGION_QSA_SCORES_TC=1.
     #[arg(long, help_heading = HEADING)]
     qsa_scores_tc: bool,
+    /// qwen4exp prompt steps on compute capability 8.0+ (GB10, Hopper, Ampere, Ada; Volta keeps
+    /// the exact kernel): the sparse-attention indexer's pool scores on the tensor cores
+    /// (mma.m16n8k16, queries split into F16 high and low parts, keys the cache's F16), about
+    /// 2.2x faster than the exact kernel at depth on a GB10 (+4% prefill at 225K on
+    /// Flash-Next). FP32-level, not ggml's bits: the pools picked can shift, so opt-in.
+    #[arg(long, help_heading = HEADING)]
+    qsa_scores_mma: bool,
     /// qwen4exp prompt steps, Volta sparse-attention kernel (sm_70/75; sm_80+ GPUs run the
     /// mma.m16n8k16 kernel, which has none, and say so once): the hi and lo m8n8k4 products
     /// accumulate in chains across K steps (adapted from Strata-AC922), 17% faster at 32K. Opt-in:
@@ -1261,6 +1268,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// while the GPUs wait). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_input_pack: bool,
+    /// Sparse attention (qwen4exp, GLM-5.3-Flash): the host builds each step's listed-pool tables
+    /// (every complete pool's key cell, member positions and tie-break, 24 bytes a pool, 6 MB at
+    /// 1M positions) and they are copied in, instead of the default where inputs are packed: only
+    /// the block tables are copied and a kernel builds the tables ahead of the graph (#1247; the
+    /// same bytes, so the same output, without O(context) host work before every step). For
+    /// comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_qsa_pool_gen: bool,
     /// A decode or verify step over several GPUs (a layer split): each next stage's residual
     /// copy and graph are queued only after the host waited for the stage before it, instead
     /// of the default: queued while that stage computes, the next GPU waiting for it on an
@@ -1462,12 +1477,14 @@ pub(in crate::cli) struct SwitchArgs {
     no_prompt_build_ahead: bool,
     /// Do not allocate the kept prompt graphs' compute buffers at load (#836). By default, on
     /// an integrated GPU (a DGX Spark's GB10), the load measures a full prompt chunk at the
-    /// end of the context and allocates one buffer that big for each kept prompt graph,
-    /// writing it once, so the first long prompt after a start does not free and grow its
-    /// buffers chunk by chunk (each growth waits for the GPU: up to ~1 s per chunk). Holds
-    /// that memory from load (logged as "prompt compute buffers reserved"). The same plans
-    /// in bigger buffers, so the same bits. Use to save the memory or to compare against
-    /// the old behaviour.
+    /// end of the context and allocates buffers that big, writing each once, so the first
+    /// long prompt after a start does not free and grow its buffers chunk by chunk (each
+    /// growth waits for the GPU: up to ~1 s per chunk). Each kept prompt graph gets one; with
+    /// `--deterministic` (every graph planned afresh) on one GPU the three kept prompt graphs
+    /// share two such buffers instead (a new graph never goes into the running one's): the
+    /// same bits, one buffer less. Holds that memory from load (logged as "prompt compute
+    /// buffers reserved"). The same plans in bigger buffers, so the same bits. Use to save
+    /// the memory or to compare against the old behaviour.
     #[arg(long, help_heading = HEADING)]
     no_prompt_buffer_reserve: bool,
     /// Log one line per prompt step of 1,024 tokens or more (#836): its host phases (graph
@@ -1774,6 +1791,7 @@ impl SwitchArgs {
             expert_peer_share: self.expert_peer_share,
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
+            qsa_scores_mma: self.qsa_scores_mma.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),
@@ -1832,6 +1850,7 @@ impl SwitchArgs {
             ple: self.ple_ops.then_some(true),
             after_overlap: self.no_after_overlap.then_some(false),
             input_pack: self.no_input_pack.then_some(false),
+            qsa_pool_gen: self.no_qsa_pool_gen.then_some(false),
             launch_ahead: self.no_stage_launch_ahead.then_some(false),
             commit_beside_draft: self.no_commit_beside_draft.then_some(false),
             commit_last_late: self.commit_last_late.then_some(true),

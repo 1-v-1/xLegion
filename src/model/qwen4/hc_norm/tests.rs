@@ -569,13 +569,16 @@ fn cuda_hc_post_norm_xnb_gives_ggmls_down_projection() {
         println!("no BF16 tensor cores: skipped");
         return;
     }
-    for generic in [false, true] {
-        force_generic_post_norm(generic);
-        for n in [XNB_MIN_TOKENS, 300, 2058, 4096] {
-            let c = xnb_case(&mut gpu, 2560, 4, 4, n, 320);
-            assert!(c.plain == c.with, "{n} tokens: outputs moved");
-            assert!(c.xnb == bf16_bytes(&c.xn), "{n} tokens: xnb");
-            assert!(c.lo == c.lob, "{n} tokens: the down projection moved");
+    // qwen4exp's 2560-wide streams and Qwen4-35B-A3B's 2048-wide ones (#1236)
+    for (e, rank) in [(2560, 320), (2048, 256)] {
+        for generic in [false, true] {
+            force_generic_post_norm(generic);
+            for n in [XNB_MIN_TOKENS, 300, 2058, 4096] {
+                let c = xnb_case(&mut gpu, e, 4, 4, n, rank);
+                assert!(c.plain == c.with, "{e}, {n} tokens: outputs moved");
+                assert!(c.xnb == bf16_bytes(&c.xn), "{e}, {n} tokens: xnb");
+                assert!(c.lo == c.lob, "{e}, {n} tokens: the down projection moved");
+            }
         }
     }
     force_generic_post_norm(false);
