@@ -1226,8 +1226,9 @@ impl Model {
                 && hc_up_mix::rebuild()
                 && hc_up_mix::fits_up_bf16(up, n, hc_n)
                 && hc_norm::rebuild_xnb_fits(res.ne()[0], hc_n, inj.ne()[1], n);
-            // (The BF16-stream kernels, `hc_post_norm_b16_kernel`, take 2560-wide streams only.)
-            let streams16 = bf16 && xnb_rebuilt && res.ne()[0] == 2560;
+            // (The BF16-stream kernels, `hc_post_norm_b16_kernel`, take 2560- and, #1375,
+            // 2048-wide streams.)
+            let streams16 = bf16 && xnb_rebuilt && hc_norm::REG_WIDTHS.contains(&res.ne()[0]);
             let res = if streams16 { res } else { f32_streams(res) };
             // On a V100, the gated mix as one op that also writes the block input as F16, the
             // operand ggml-cuda's cuBLAS GEMMs convert it to in each of its Q8_0 projections, so

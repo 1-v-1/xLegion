@@ -15,7 +15,7 @@
 //! F32 rounding, 9e-6), so the [`MIN_TOKENS`] floor also keeps `--hc-bf16`'s output where it was.
 //!
 //! Taken where [`takes`]: a CUDA build, a compute capability 12.x GPU (the GB10, as
-//! `--hc-bf16`'s BF16 up-mix), qwen4exp's shape (rank [`M`], 4 streams of `e` values, `e` a
+//! `--hc-bf16`'s BF16 up-mix), qwen4exp's shape (a rank of [`RANKS`], 4 streams of `e` values, `e` a
 //! multiple of [`BK`]), steps of [`MIN_TOKENS`] or more and the kernels in the binary. The CPU
 //! implementation is a reference (the same rebuilt values, products summed in F32 in `k` order).
 
@@ -34,6 +34,10 @@ static HC_DOWN: ExternalOp = ExternalOp {
 
 /// Rows of the down weight the kernel takes (`HD_M`): the whole weight in one CTA.
 pub const M: i64 = 320;
+
+/// Every row count (rank) the kernels are built for, in `legion_hc_down_kernels`' order: [`M`]
+/// (Qwen3.8-Flash-Next) and 256 (`HD_M2`, Qwen4-35B-A3B, #1375).
+pub const RANKS: [i64; 2] = [M, 256];
 
 /// Fewest tokens of a step [`takes`] takes. On a GB10 the norm and down matmul together take
 /// 0.89x main's time at 1,536 tokens, 0.83x at 2,048 and 0.76x at 4,096, but 1.04x at 1,024 (the
@@ -110,14 +114,14 @@ pub(super) fn takes(down: Tensor<'_>, gamma: Tensor<'_>, streams: [i64; 4]) -> b
 }
 
 /// Whether the kernel takes a down weight of type `ty`, shape `ne` and strides `nb` times BF16
-/// streams of shape `streams` (`[e, hc, n]`): BF16 `[e · hc, M]` with 16-byte rows, 4 streams of
-/// a multiple of [`BK`] values, at least one token and below 2^31.
+/// streams of shape `streams` (`[e, hc, n]`): BF16 `[e · hc, m]` (`m` one of [`RANKS`]) with
+/// 16-byte rows, 4 streams of a multiple of [`BK`] values, at least one token and below 2^31.
 pub fn shape_fits(ty: ffi::ggml_type, ne: [i64; 4], nb: [usize; 4], streams: [i64; 4]) -> bool {
     let [k, m, w2, w3] = ne;
     let [e, hc, n, s3] = streams;
     ty == types::BF16
         && [w2, w3, s3] == [1, 1, 1]
-        && m == M
+        && RANKS.contains(&m)
         && hc == HC
         && e > 0
         && e % BK == 0
@@ -172,7 +176,7 @@ pub(super) fn mul_mat<'a>(
     ctx.external(
         &HC_DOWN,
         types::F32,
-        [M, n, 1, 1],
+        [down.ne()[1], n, 1, 1],
         &[down, res, scales, gamma],
     )
 }
@@ -322,7 +326,7 @@ mod cuda {
     use std::os::raw::{c_int, c_void};
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{BK, HC, M, ffi};
+    use super::{BK, HC, RANKS, ffi};
 
     /// `legion_hc_down` (src/cuda/hc_down.cu).
     #[repr(C)]
@@ -375,9 +379,9 @@ mod cuda {
     const THREADS: u32 = 512;
 
     unsafe extern "C" {
-        /// The GEMM for NT = 2, 3 and 4.
-        static legion_hc_down_kernels: [*const c_void; 3];
-        static legion_hc_down_smem: [c_int; 3];
+        /// The GEMM for NT = 2, 3 and 4, for each of [`RANKS`] in turn.
+        static legion_hc_down_kernels: [*const c_void; 6];
+        static legion_hc_down_smem: [c_int; 6];
         fn cudaLaunchKernel(
             func: *const c_void,
             grid: Dim3,
@@ -473,7 +477,8 @@ mod cuda {
             let (w, x, sc, g) = (&*dst.src[0], &*dst.src[1], &*dst.src[2], &*dst.src[3]);
             let (k, m) = (w.ne[0], w.ne[1]);
             let (e, hc, n) = (x.ne[0], x.ne[1], x.ne[2]);
-            let ok = m == M
+            let rank = RANKS.iter().position(|&r| r == m);
+            let ok = rank.is_some()
                 && hc == HC
                 && e % BK == 0
                 && k == e * hc
@@ -504,7 +509,7 @@ mod cuda {
             };
             let sms = crate::hw::per_device::current().map_or(0, crate::hw::per_device::sm_count);
             let nt = super::pick_nt(n, i64::from(sms));
-            let i = (nt - 2) as usize;
+            let i = 3 * rank.unwrap_or(0) + (nt - 2) as usize;
             let mut p = Params {
                 w: w.data as *const c_void,
                 x: x.data as *const c_void,

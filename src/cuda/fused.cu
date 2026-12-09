@@ -183,8 +183,8 @@ struct legion_moe_fold {
 int legion_hc_post_norm_fold_launch(const legion_hc_post_norm * p, const legion_moe_fold * f, void * stream);
 
 // hc_post_norm with BF16 residual streams for BF16 mixers (#1183, `legion serve --hc-bf16`,
-// opt-in: it moves output): the rebuilt BF16-xn form (sm_80+, qwen4exp's 4 x 2560 streams, 4
-// inject outputs, xnb and scale_at, no xq / xn16), with res' = out * w + res rounded to BF16
+// opt-in: it moves output): the rebuilt BF16-xn form (sm_80+, qwen4exp's 4 x 2560 or, #1375,
+// 4 x 2048 streams, 4 inject outputs, xnb and scale_at, no xq / xn16), with res' = out * w + res rounded to BF16
 // (__float2bfloat16_rn) and written as BF16 [e, hc, n_tok] at res_new (viewed as
 // __nv_bfloat16 *); the rounded values are the ones normed, rounded into xnb and injected, so
 // up_mix_bf16 rebuilding xn from the BF16 streams and the scales sees what the norm saw. in16:
@@ -1704,10 +1704,11 @@ __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_fold_kernel(legion
     }
 }
 
-// The BF16-stream kernels' layout (#1183): qwen4exp's 4 x 2560 values a token as pairs, thread
-// x taking pairs x + m * HC_THREADS (m < B16_PAIRS, B16_PS of them per stream). Pair q holds
-// values 2q and 2q + 1 of the token.
-constexpr int B16_PS = 5, B16_HC = 4, B16_PAIRS = B16_HC * B16_PS;
+// The BF16-stream kernels' layout (#1183): qwen4exp's 4 streams a token as pairs, thread x
+// taking pairs x + m * HC_THREADS (m < B16_HC * PS, PS of them per stream). Pair q holds values
+// 2q and 2q + 1 of the token. PS: pairs a thread per stream, 5 for Qwen3.8-Flash-Next's
+// 2560-wide streams, 4 for Qwen4-35B-A3B's 2048-wide ones (#1375; see b16_ps).
+constexpr int B16_HC = 4;
 
 // One column of a folded MoE tail: moe_fold_row's arithmetic for the expert at slot j (j0 the
 // first) of value v with router weight w.
@@ -1724,17 +1725,18 @@ __device__ __forceinline__ float moe_fold_step(float o, float v, float w, bool f
     }
 }
 
-// moe_fold_row for the pair layout: token t's MoE tail for this thread's B16_PS column pairs of
-// the e = 2560 columns into ov. Each column's value is moe_fold_row's (the same experts in the
-// same order, the same roundings), loaded two columns at a time (CS: evict-first).
-template <bool FMA, bool W, bool X16, bool CS = false>
+// moe_fold_row for the pair layout: token t's MoE tail for this thread's PS column pairs of
+// the e = 2 * PS * HC_THREADS columns into ov. Each column's value is moe_fold_row's (the same
+// experts in the same order, the same roundings), loaded two columns at a time (CS:
+// evict-first).
+template <bool FMA, bool W, bool X16, bool CS, int PS>
 __device__ __forceinline__ void moe_fold_pairs(const legion_moe_fold & f, int64_t t, float2 * ov) {
-    constexpr int E = 2 * B16_PS * HC_THREADS;
+    constexpr int E = 2 * PS * HC_THREADS;
     const float2 * x = (const float2 *) (f.x + t * (int64_t) f.k * E);
     const __nv_bfloat162 * x16 = (const __nv_bfloat162 *) (f.x16 + t * (int64_t) f.k * E);
     const float sgate = 1.0f / (1.0f + expf(-f.g[t * f.g_ld]));
     for (int j0 = 0; j0 < f.k; j0 += MOE_GROUP) {
-        float2 v[MOE_GROUP][B16_PS];
+        float2 v[MOE_GROUP][PS];
         float wj[MOE_GROUP];
 #pragma unroll
         for (int q = 0; q < MOE_GROUP; q++) {
@@ -1742,7 +1744,7 @@ __device__ __forceinline__ void moe_fold_pairs(const legion_moe_fold & f, int64_
                 const int64_t row = (int64_t) (j0 + q) * (E / 2);
                 wj[q] = W ? f.w[t * f.k + j0 + q] : 1.0f;
 #pragma unroll
-                for (int r = 0; r < B16_PS; r++) {
+                for (int r = 0; r < PS; r++) {
                     const int64_t at = row + threadIdx.x + r * HC_THREADS;
                     v[q][r] = X16 ? __bfloat1622float2(ld_s<CS>(x16 + at)) : ld_s<CS>(x + at);
                 }
@@ -1752,7 +1754,7 @@ __device__ __forceinline__ void moe_fold_pairs(const legion_moe_fold & f, int64_
         for (int q = 0; q < MOE_GROUP; q++) {
             if (j0 + q < f.k) {
 #pragma unroll
-                for (int r = 0; r < B16_PS; r++) {
+                for (int r = 0; r < PS; r++) {
                     ov[r].x = moe_fold_step<FMA, W>(ov[r].x, v[q][r].x, wj[q], j0 + q == 0);
                     ov[r].y = moe_fold_step<FMA, W>(ov[r].y, v[q][r].y, wj[q], j0 + q == 0);
                 }
@@ -1761,7 +1763,7 @@ __device__ __forceinline__ void moe_fold_pairs(const legion_moe_fold & f, int64_
     }
     const float2 * sh = (const float2 *) (f.sh + t * E);
 #pragma unroll
-    for (int r = 0; r < B16_PS; r++) {
+    for (int r = 0; r < PS; r++) {
         const float2 s = ld_s<CS>(sh + threadIdx.x + r * HC_THREADS);
         ov[r].x = __fadd_rn(ov[r].x, __fmul_rn(s.x, sgate));
         ov[r].y = __fadd_rn(ov[r].y, __fmul_rn(s.y, sgate));
@@ -1775,9 +1777,9 @@ __device__ __forceinline__ void moe_fold_pairs(const legion_moe_fold & f, int64_
 // access a full 128-byte line per warp (a BF16 one per value would move 64). FOLD: out is a
 // folded MoE tail (moe_fold_pairs), as hc_post_norm_fold_kernel makes it. CS (#1176 round 44):
 // the bytes read once (out or the tail's rows, the old streams) read evict-first.
-template <bool IN16, bool FOLD, bool FMA = false, bool W = false, bool X16 = false, bool CS = false>
+template <bool IN16, bool FOLD, bool FMA = false, bool W = false, bool X16 = false, bool CS = false, int PS = 5>
 __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_b16_kernel(legion_hc_post_norm p, legion_moe_fold f) {
-    constexpr int HC = B16_HC, NINJ = 4, PS = B16_PS, PAIRS = B16_PAIRS;
+    constexpr int HC = B16_HC, NINJ = 4, PAIRS = HC * PS;
     constexpr int n = 2 * PAIRS * HC_THREADS;
     __shared__ float red[HC_MAX][HC_THREADS / 32];
     const int64_t t = blockIdx.x;
@@ -1792,7 +1794,7 @@ __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_b16_kernel(legion_
     }
     float2 ov[PS] = {};
     if constexpr (FOLD) {
-        moe_fold_pairs<FMA, W, X16, CS>(f, t, ov);
+        moe_fold_pairs<FMA, W, X16, CS, PS>(f, t, ov);
     } else {
         const float * out = p.out + t * p.out_ld;
         if ((((uintptr_t) out) & 7) == 0) {
@@ -2249,22 +2251,54 @@ int legion_hc_post_norm_fold_launch(const legion_hc_post_norm * p, const legion_
 
 // hc_post_norm_b16_kernel of a folded MoE tail, the fold's variant picked as
 // legion_hc_post_norm_fold_launch picks it.
-template <bool IN16, bool CS>
+template <bool IN16, bool CS, int PS>
 static void hc_post_norm_b16_fold(const legion_hc_post_norm * p, const legion_moe_fold * f, cudaStream_t st) {
     const unsigned grid = (unsigned) p->n_tok;
     if (f->x16 != nullptr) {
         if (f->fma != 0) {
-            hc_post_norm_b16_kernel<IN16, true, true, true, true, CS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
+            hc_post_norm_b16_kernel<IN16, true, true, true, true, CS, PS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
         } else {
-            hc_post_norm_b16_kernel<IN16, true, false, true, true, CS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
+            hc_post_norm_b16_kernel<IN16, true, false, true, true, CS, PS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
         }
     } else if (f->w == nullptr) {
-        hc_post_norm_b16_kernel<IN16, true, false, false, false, CS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
+        hc_post_norm_b16_kernel<IN16, true, false, false, false, CS, PS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
     } else if (f->fma != 0) {
-        hc_post_norm_b16_kernel<IN16, true, true, true, false, CS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
+        hc_post_norm_b16_kernel<IN16, true, true, true, false, CS, PS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
     } else {
-        hc_post_norm_b16_kernel<IN16, true, false, true, false, CS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
+        hc_post_norm_b16_kernel<IN16, true, false, true, false, CS, PS><<<grid, HC_THREADS, 0, st>>>(*p, *f);
     }
+}
+
+// legion_hc_post_norm_b16_launch at PS pairs a thread per stream (checked by the caller).
+template <int PS>
+static void hc_post_norm_b16_go(const legion_hc_post_norm * p, const legion_moe_fold * f, int in16, bool cs,
+                                cudaStream_t st) {
+    if (f == nullptr) {
+        const legion_moe_fold none{};
+        if (in16 && cs) {
+            hc_post_norm_b16_kernel<true, false, false, false, false, true, PS><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
+        } else if (in16) {
+            hc_post_norm_b16_kernel<true, false, false, false, false, false, PS><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
+        } else if (cs) {
+            hc_post_norm_b16_kernel<false, false, false, false, false, true, PS><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
+        } else {
+            hc_post_norm_b16_kernel<false, false, false, false, false, false, PS><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
+        }
+    } else if (in16 && cs) {
+        hc_post_norm_b16_fold<true, true, PS>(p, f, st);
+    } else if (in16) {
+        hc_post_norm_b16_fold<true, false, PS>(p, f, st);
+    } else if (cs) {
+        hc_post_norm_b16_fold<false, true, PS>(p, f, st);
+    } else {
+        hc_post_norm_b16_fold<false, false, PS>(p, f, st);
+    }
+}
+
+// The BF16-stream kernels' pairs a thread per stream for a node's streams: 5 for 2560-wide ones
+// (Qwen3.8-Flash-Next), 4 for 2048-wide ones (Qwen4-35B-A3B, #1375); 0 for any other width.
+static int b16_ps(const legion_hc_post_norm * p) {
+    return p->e == 2 * 5 * HC_THREADS ? 5 : p->e == 2 * 4 * HC_THREADS ? 4 : 0;
 }
 
 int legion_hc_post_norm_b16_launch(const legion_hc_post_norm * p, const legion_moe_fold * f, int in16, void * stream) {
@@ -2274,44 +2308,28 @@ int legion_hc_post_norm_b16_launch(const legion_hc_post_norm * p, const legion_m
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    constexpr int E = 2 * B16_PS * HC_THREADS;
+    const int ps = b16_ps(p);
     // The pair layout's 4- and 8-byte accesses: every row starts on a pair.
     const bool aligned = (uintptr_t) p->res % (in16 ? 4 : 8) == 0 && p->res_ld % 2 == 0 &&
                          (uintptr_t) p->res_new % 4 == 0 && (uintptr_t) p->xnb % 4 == 0 &&
                          (uintptr_t) p->g % 8 == 0 && (uintptr_t) p->w % 8 == 0;
-    if (major < 8 || p->hc != B16_HC || p->n_inj != 4 || p->e != E || p->scale_at == 0 ||
+    if (major < 8 || p->hc != B16_HC || p->n_inj != 4 || ps == 0 || p->scale_at == 0 ||
         p->xq != nullptr || p->xn16 != nullptr || p->rs != nullptr || p->n_tok < 1 || !aligned) {
+        return -1;
+    }
+    // As legion_hc_post_norm_fold_launch, the rows read in pairs.
+    if (f != nullptr &&
+        (f->k < 1 || f->sh == nullptr || (f->w == nullptr && f->fma != 0) || (f->x == nullptr) == (f->x16 == nullptr) ||
+         (f->x16 != nullptr && f->w == nullptr) || (uintptr_t) f->sh % 8 != 0 ||
+         (f->x != nullptr && (uintptr_t) f->x % 8 != 0) || (f->x16 != nullptr && (uintptr_t) f->x16 % 4 != 0))) {
         return -1;
     }
     const cudaStream_t st = (cudaStream_t) stream;
     const bool cs = (__atomic_load_n(&g_stream_hints, __ATOMIC_RELAXED) & 1) != 0;
-    if (f == nullptr) {
-        const legion_moe_fold none{};
-        if (in16 && cs) {
-            hc_post_norm_b16_kernel<true, false, false, false, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
-        } else if (in16) {
-            hc_post_norm_b16_kernel<true, false><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
-        } else if (cs) {
-            hc_post_norm_b16_kernel<false, false, false, false, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
-        } else {
-            hc_post_norm_b16_kernel<false, false><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
-        }
-        return (int) cudaGetLastError();
-    }
-    // As legion_hc_post_norm_fold_launch, the rows read in pairs.
-    if (f->k < 1 || f->sh == nullptr || (f->w == nullptr && f->fma != 0) || (f->x == nullptr) == (f->x16 == nullptr) ||
-        (f->x16 != nullptr && f->w == nullptr) || (uintptr_t) f->sh % 8 != 0 ||
-        (f->x != nullptr && (uintptr_t) f->x % 8 != 0) || (f->x16 != nullptr && (uintptr_t) f->x16 % 4 != 0)) {
-        return -1;
-    }
-    if (in16 && cs) {
-        hc_post_norm_b16_fold<true, true>(p, f, st);
-    } else if (in16) {
-        hc_post_norm_b16_fold<true, false>(p, f, st);
-    } else if (cs) {
-        hc_post_norm_b16_fold<false, true>(p, f, st);
+    if (ps == 5) {
+        hc_post_norm_b16_go<5>(p, f, in16, cs, st);
     } else {
-        hc_post_norm_b16_fold<false, false>(p, f, st);
+        hc_post_norm_b16_go<4>(p, f, in16, cs, st);
     }
     return (int) cudaGetLastError();
 }
