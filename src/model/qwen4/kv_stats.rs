@@ -20,13 +20,13 @@
 //! verify, prompt), the selected cells in VRAM blocks and in host blocks, the host block
 //! fetches deduplicated per row, the rows, and the per-host-block fetch histogram.
 
-use std::sync::OnceLock;
 #[cfg(any(test, feature = "cuda"))]
 use std::collections::HashMap;
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
 #[cfg(feature = "cuda")]
 use std::sync::Mutex;
+use std::sync::OnceLock;
 
 /// The buckets' offsets in the 16 u64 control counters (src/cuda/kv_stats.cu): decode and
 /// verify at 0, prompt at 8; within each, [0] cells in VRAM blocks, [1] cells in host
@@ -105,8 +105,16 @@ pub(crate) unsafe fn after(
 ) {
     // SAFETY: the caller's; the kernel reads them as the attention kernel does.
     unsafe {
-        legion_kv_stats_after(sel, sel_row as i64, table, table_width as i64, rows as i32,
-                              n_tok as i32, off, stream);
+        legion_kv_stats_after(
+            sel,
+            sel_row as i64,
+            table,
+            table_width as i64,
+            rows as i32,
+            n_tok as i32,
+            off,
+            stream,
+        );
     }
 }
 
@@ -116,8 +124,16 @@ unsafe extern "C" {
     /// wide (a resize to a new width restarts them).
     fn legion_kv_stats_ensure(dev: i32, n_host: i64, hbm: i64) -> i32;
     /// Enqueues the counting kernel on `stream`.
-    fn legion_kv_stats_after(sel: *const i32, sel_nb1: i64, tab: *const i32, tab_nb1: i64,
-                             rows: i32, n_tok: i32, off: i32, stream: *mut c_void);
+    fn legion_kv_stats_after(
+        sel: *const i32,
+        sel_nb1: i64,
+        tab: *const i32,
+        tab_nb1: i64,
+        rows: i32,
+        n_tok: i32,
+        off: i32,
+        stream: *mut c_void,
+    );
     /// Copies the counters out: 16 ctl values, then the host histogram.
     fn legion_kv_stats_read(dev: i32, ctl: *mut u64, hist: *mut u64) -> i32;
 }
@@ -164,14 +180,20 @@ fn read_n_host(dev: i32) -> Option<usize> {
 pub(crate) fn report(dev: i32, s: &Snapshot) {
     let width = s.hist.len() / CTL_BUCKETS;
     for (b, name) in [(0usize, "decode"), (1usize, "prompt")] {
-        let (local, host, fetch, rows) =
-            (s.ctl[b * CTL_PER_BUCKET], s.ctl[b * CTL_PER_BUCKET + 1],
-             s.ctl[b * CTL_PER_BUCKET + 2], s.ctl[b * CTL_PER_BUCKET + 3]);
+        let (local, host, fetch, rows) = (
+            s.ctl[b * CTL_PER_BUCKET],
+            s.ctl[b * CTL_PER_BUCKET + 1],
+            s.ctl[b * CTL_PER_BUCKET + 2],
+            s.ctl[b * CTL_PER_BUCKET + 3],
+        );
         if rows == 0 {
             continue;
         }
-        let mut sorted: Vec<u64> =
-            s.hist[b * width..(b + 1) * width].iter().copied().filter(|c| *c > 0).collect();
+        let mut sorted: Vec<u64> = s.hist[b * width..(b + 1) * width]
+            .iter()
+            .copied()
+            .filter(|c| *c > 0)
+            .collect();
         sorted.sort_unstable_by(|a, b| b.cmp(a));
         let fetches: u64 = sorted.iter().sum();
         let cover = |slots: usize| -> u64 {
@@ -203,15 +225,19 @@ pub(crate) fn report(dev: i32, s: &Snapshot) {
 fn start_reporter() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("kv-stats".to_owned()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            let devs: Vec<i32> = regs().lock().unwrap().clone();
-            for dev in devs {
-                if let Some(s) = snapshot(dev) {
-                    report(dev, &s);
+        let _ = std::thread::Builder::new()
+            .name("kv-stats".to_owned())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    let devs: Vec<i32> = regs().lock().unwrap().clone();
+                    for dev in devs {
+                        if let Some(s) = snapshot(dev) {
+                            report(dev, &s);
+                        }
+                    }
                 }
-            }
-        });
+            });
     });
 }
 
@@ -308,7 +334,11 @@ mod tests {
         count(&sel, 4, &tab, 2, 4, 4, 2, 8, 8, 0, 1, &mut ctl, &mut hist);
         assert_eq!(ctl[8 + 3], 4);
         assert_eq!(ctl[8 + 1], 3, "one cell lands on the unmapped table entry");
-        assert_eq!(ctl[8 + 2], 3, "each row fetches its own sequence's block once");
+        assert_eq!(
+            ctl[8 + 2],
+            3,
+            "each row fetches its own sequence's block once"
+        );
         assert_eq!(hist.get(&9), Some(&2));
         assert_eq!(hist.get(&10), Some(&1));
         assert_eq!(hist.len(), 2);
@@ -330,7 +360,9 @@ mod tests {
         let mut ctl4 = [0u64; 16];
         let mut hist4: HashMap<i64, u64> = HashMap::new();
         for ith in 0..4 {
-            count(&sel, 5, &tab, 4, 2, 4, 2, 8, 0, ith, 4, &mut ctl4, &mut hist4);
+            count(
+                &sel, 5, &tab, 4, 2, 4, 2, 8, 0, ith, 4, &mut ctl4, &mut hist4,
+            );
         }
         assert_eq!(ctl1, ctl4);
         assert_eq!(hist1, hist4);

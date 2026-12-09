@@ -472,7 +472,8 @@ impl Metrics {
         self.kv_slot_protected.set(stats.kv_slot_protected as i64);
         self.kv_slot_overflow.set(stats.kv_slot_overflow as i64);
         self.kv_slot_drops.set(stats.kv_slot_drops as i64);
-        self.kv_slot_protected_local.set(stats.kv_slot_protected_local as i64);
+        self.kv_slot_protected_local
+            .set(stats.kv_slot_protected_local as i64);
         self.kv_slot_stale.set(stats.kv_slot_stale as i64);
         self.kv_blocks_total.set(stats.kv_blocks_total.into());
         self.prefix_cache_hit_tokens
