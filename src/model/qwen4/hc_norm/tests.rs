@@ -217,7 +217,16 @@ fn cuda_hc_post_norm_is_bit_identical_to_the_chain() {
     for (fma, generic) in [(false, false), (true, false), (true, true)] {
         super::force_norm_fma(fma);
         super::force_generic_post_norm(generic);
-        for (e, hc, n_inj, n) in [(2560, 4, 4, 300), (2560, 4, 4, 4096), (64, 2, 3, 1)] {
+        // Qwen4-35B-A3B's 2048-wide streams too (#1376: their own default kernel), at decode and
+        // verify sizes either side of a GB10's 48 SMs.
+        for (e, hc, n_inj, n) in [
+            (2560, 4, 4, 300),
+            (2560, 4, 4, 4096),
+            (2048, 4, 4, 16),
+            (2048, 4, 4, 64),
+            (2048, 4, 4, 300),
+            (64, 2, 3, 1),
+        ] {
             let (r, xn, ij, cr, cxn, cij) = post_norm_case(&mut gpu, e, hc, n_inj, n);
             for (name, a, b) in [
                 ("streams", &r, &cr),
@@ -968,16 +977,16 @@ fn cuda_hc_post_norm_q_writes_ggml_quantization() {
     );
     for mode in [0, 2, 1] {
         super::force_post_norm_kernel(mode);
-        for n in [9, 300, 4096] {
-            let ([r, xn, ij, xq], [r2, xn2, ij2], gq) = post_norm_q_case(&mut gpu, 2560, 4, 4, n);
+        for (e, n) in [(2560, 9), (2560, 300), (2560, 4096), (2048, 16), (2048, 64)] {
+            let ([r, xn, ij, xq], [r2, xn2, ij2], gq) = post_norm_q_case(&mut gpu, e, 4, 4, n);
             let diff = xq.iter().zip(&gq).filter(|(a, b)| a != b).count();
             assert_eq!(
                 diff, 0,
-                "kernel {mode}, {n} tokens: {diff} bytes differ from ggml's"
+                "kernel {mode}, {e}x4, {n} tokens: {diff} bytes differ from ggml's"
             );
             assert!(
                 r == r2 && xn == xn2 && ij == ij2,
-                "kernel {mode}, {n} tokens: F32 outputs moved"
+                "kernel {mode}, {e}x4, {n} tokens: F32 outputs moved"
             );
         }
     }
