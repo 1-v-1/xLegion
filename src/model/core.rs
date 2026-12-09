@@ -34,6 +34,7 @@ pub use fused::{set_delta_prep, set_gated_norm, set_moe_combine, set_router_join
 pub(crate) mod gdn_mma;
 pub(crate) mod gdn_scan;
 pub(crate) mod graph_size;
+pub(crate) mod grid_y;
 #[cfg(feature = "cuda")]
 pub use gdn::bench as gdn_bench;
 pub use gdn::set_gdn;

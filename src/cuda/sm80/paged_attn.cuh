@@ -490,71 +490,80 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
-// Merges the splits of paged_prefill_mma<.., SPLIT> for row (token, head) blockIdx (y, x): one
+// Merges the splits of paged_prefill_mma<.., SPLIT> for row (token, head) (rt, blockIdx.x): one
 // thread per output dim. The row's tile and its key blocks as the attention kernel takes them;
 // a tile with one split was written by that kernel. Max in log2 units, as the kernel keeps it.
+// The rows rt = seq * n_tok + t step by the grid's y (launch_combine: at most CUDA's 65,535),
+// once each for groups inside it.
 template <int D, int G>
 __global__ void __launch_bounds__(D) paged_split_combine(const legion_paged_attn p) {
     constexpr int QT = Shape<D>::COLS / G;
-    const int h = blockIdx.x, rt = blockIdx.y;  // rt = seq * n_tok + t
-    const int seq = rt / p.n_tok, t = rt % p.n_tok;
-    const int t0 = t / QT * QT, n_past = p.n_past[seq];
-    int b0 = first_key(n_past + t0, p.window) / BLK, b1 = (n_past + min(t0 + QT, p.n_tok) - 1) / BLK;
-    const int ns = split_blocks(p.max_split, 0, &b0, &b1);
-    if (ns == 1) {
-        return;
+    const int h = blockIdx.x, rows = p.n_tok * p.n_seqs;
+    for (int rt = blockIdx.y; rt < rows; rt += gridDim.y) {
+        const int seq = rt / p.n_tok, t = rt % p.n_tok;
+        const int t0 = t / QT * QT, n_past = p.n_past[seq];
+        int b0 = first_key(n_past + t0, p.window) / BLK, b1 = (n_past + min(t0 + QT, p.n_tok) - 1) / BLK;
+        const int ns = split_blocks(p.max_split, 0, &b0, &b1);
+        if (ns == 1) {
+            continue;
+        }
+        const int64_t row = (int64_t) rt * p.n_head + h;
+        const float * part = p.scratch + row * p.max_split * (D + 2);
+        float mx = -INFINITY;
+        for (int s = 0; s < ns; s++) {
+            mx = fmaxf(mx, part[s * (D + 2)]);
+        }
+        float l = 0.0f, o = 0.0f;
+        for (int s = 0; s < ns; s++) {
+            const float w = exp2f(part[s * (D + 2)] - mx);
+            l += w * part[s * (D + 2) + 1];
+            o += w * part[s * (D + 2) + 2 + threadIdx.x];
+        }
+        p.dst[row * D + threadIdx.x] = o / l;
     }
-    const int64_t row = (int64_t) rt * p.n_head + h;
-    const float * part = p.scratch + row * p.max_split * (D + 2);
-    float mx = -INFINITY;
-    for (int s = 0; s < ns; s++) {
-        mx = fmaxf(mx, part[s * (D + 2)]);
-    }
-    float l = 0.0f, o = 0.0f;
-    for (int s = 0; s < ns; s++) {
-        const float w = exp2f(part[s * (D + 2)] - mx);
-        l += w * part[s * (D + 2) + 1];
-        o += w * part[s * (D + 2) + 2 + threadIdx.x];
-    }
-    p.dst[row * D + threadIdx.x] = o / l;
 }
 
 // Merges the fixed split's partials (legion_paged_attn::split_fixed, #1133) of row (token, head)
-// blockIdx (y, x), one thread per output dim: the runs of the row's own visible keys, slots
+// (rt, blockIdx.x), one thread per output dim: the runs of the row's own visible keys, slots
 // first / f .. last / f in that order, with the same arithmetic as paged_split_combine. A row
 // with one run was written by the attention kernel. The rows' runs depend on their positions
-// only, so the bits do not depend on the kernel, the query tiles or the other sequences.
+// only, so the bits do not depend on the kernel, the query tiles or the other sequences. The
+// rows step by the grid's y as paged_split_combine's do.
 template <int D>
 __global__ void __launch_bounds__(D) paged_fixed_combine(const legion_paged_attn p) {
-    const int h = blockIdx.x, rt = blockIdx.y;  // rt = seq * n_tok + t
-    const int seq = rt / p.n_tok, t = rt % p.n_tok;
-    const int pos = p.n_past[seq] + t, f = p.split_fixed;
-    const int r0 = first_key(pos, p.window) / BLK / f, r1 = pos / BLK / f;
-    if (r0 == r1) {
-        return;
+    const int h = blockIdx.x, rows = p.n_tok * p.n_seqs, f = p.split_fixed;
+    for (int rt = blockIdx.y; rt < rows; rt += gridDim.y) {  // rt = seq * n_tok + t
+        const int seq = rt / p.n_tok, t = rt % p.n_tok;
+        const int pos = p.n_past[seq] + t;
+        const int r0 = first_key(pos, p.window) / BLK / f, r1 = pos / BLK / f;
+        if (r0 == r1) {
+            continue;
+        }
+        const int64_t row = (int64_t) rt * p.n_head + h;
+        const float * part = p.scratch + row * p.max_split * (D + 2);
+        float mx = -INFINITY;
+        for (int s = r0; s <= r1; s++) {
+            mx = fmaxf(mx, part[s * (D + 2)]);
+        }
+        float l = 0.0f, o = 0.0f;
+        for (int s = r0; s <= r1; s++) {
+            const float w = exp2f(part[s * (D + 2)] - mx);
+            l += w * part[s * (D + 2) + 1];
+            o += w * part[s * (D + 2) + 2 + threadIdx.x];
+        }
+        p.dst[row * D + threadIdx.x] = o / l;
     }
-    const int64_t row = (int64_t) rt * p.n_head + h;
-    const float * part = p.scratch + row * p.max_split * (D + 2);
-    float mx = -INFINITY;
-    for (int s = r0; s <= r1; s++) {
-        mx = fmaxf(mx, part[s * (D + 2)]);
-    }
-    float l = 0.0f, o = 0.0f;
-    for (int s = r0; s <= r1; s++) {
-        const float w = exp2f(part[s * (D + 2)] - mx);
-        l += w * part[s * (D + 2) + 1];
-        o += w * part[s * (D + 2) + 2 + threadIdx.x];
-    }
-    p.dst[row * D + threadIdx.x] = o / l;
 }
 
-// The combine after a split launch: by the fixed rule or by max_split even runs.
+// The combine after a split launch: by the fixed rule or by max_split even runs. A grid row per
+// (token, sequence) up to CUDA's y limit; past it the kernels' rows step by the grid.
 template <int D, int G>
 void launch_combine(const legion_paged_attn & p, cudaStream_t st) {
+    const dim3 grid(p.n_head, (unsigned) std::min(p.n_tok * p.n_seqs, 65535));
     if (p.split_fixed > 0) {
-        paged_fixed_combine<D><<<dim3(p.n_head, p.n_tok * p.n_seqs), D, 0, st>>>(p);
+        paged_fixed_combine<D><<<grid, D, 0, st>>>(p);
     } else {
-        paged_split_combine<D, G><<<dim3(p.n_head, p.n_tok * p.n_seqs), D, 0, st>>>(p);
+        paged_split_combine<D, G><<<grid, D, 0, st>>>(p);
     }
 }
 

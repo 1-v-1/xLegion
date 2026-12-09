@@ -60,6 +60,11 @@ struct legion_glm_args {
     int32_t src_type[10];
     int32_t n_src;
     int32_t params[8];  // the node's external params
+    // HC_POST, WEIGHTED_SUM, CACHE_ROWS, MLA_ATTN and GET_COLS (a grid y row per token): this
+    // launch's rows y0 .. y0 + ny - 1 of the node's, each kernel's token blockIdx.y + y0. The
+    // caller runs more rows than a grid's y takes (65,535) as several launches
+    // (src/model/glm5next/ops/cuda.rs); 0 for the other ops.
+    int64_t y0, ny;
 };
 
 // Enqueues op `op` (GlmOp in src/model/glm5next/ops/cuda.rs) on `stream`. 0 on success, 1 for
@@ -3557,7 +3562,7 @@ __global__ void hc_pre_kernel(const A a) {
 
 __global__ void hc_post_kernel(const A a) {
     pdl_wait();
-    const int64_t e = a.src_ne[1][0], hc = a.src_ne[1][1], t = blockIdx.y;
+    const int64_t e = a.src_ne[1][0], hc = a.src_ne[1][1], t = a.y0 + blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e) {
         return;
@@ -4252,7 +4257,7 @@ __global__ void router_w_kernel(const A a) {
 
 __global__ void weighted_sum_kernel(const A a) {
     pdl_wait();
-    const int64_t e = a.ne[0], t = blockIdx.y, k = a.src_ne[1][0];
+    const int64_t e = a.ne[0], t = a.y0 + blockIdx.y, k = a.src_ne[1][0];
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= e) {
         return;
@@ -4268,7 +4273,7 @@ __global__ void weighted_sum_kernel(const A a) {
 
 __global__ void cache_rows_kernel(const A a) {
     pdl_wait();
-    const int64_t d = a.src_ne[1][0], t = blockIdx.y, off = a.params[0];
+    const int64_t d = a.src_ne[1][0], t = a.y0 + blockIdx.y, off = a.params[0];
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= d) {
         return;
@@ -4340,7 +4345,7 @@ __global__ void __launch_bounds__(32 * H) mla_attn_kernel(const A a) {
     uint32_t * sk = (uint32_t *) (mla_sm + MC * 8);
     float * sq = (float *) (mla_sm + MC * 8 + MC * MW * 4);
     float * sp = sq + H * MD;
-    const int64_t h = a.ne[1], t = blockIdx.y, h0 = (int64_t) blockIdx.x * H;
+    const int64_t h = a.ne[1], t = a.y0 + blockIdx.y, h0 = (int64_t) blockIdx.x * H;
     const int64_t n_tok = a.params[0], block = a.params[2];
     const float scale = pf(a, 1);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -4474,7 +4479,7 @@ __global__ void __launch_bounds__(MT_T, 1) mla_tiled_kernel(const A a) {
     float * sq = (float *) (mla_sm + MC * MT_W * 4);
     float * sp = sq + MT_H * MD;  // [position][head]
     float * sa = sp + MC * MT_H;  // per head: this chunk's alpha; then 1 / lsum
-    const int64_t h = a.ne[1], t = blockIdx.y, h0 = (int64_t) blockIdx.x * MT_H;
+    const int64_t h = a.ne[1], t = a.y0 + blockIdx.y, h0 = (int64_t) blockIdx.x * MT_H;
     const int64_t n_tok = a.params[0], block = a.params[2];
     const float scale = pf(a, 1);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -4663,7 +4668,7 @@ __global__ void __launch_bounds__(MQ_T, 1) mla_tc_kernel(const A a) {
     float * ss = (float *) (sk + 2 * MC * MQ_L);            // [4][MQ_H][MQ_SL] partial scores
     __half * sp = (__half *) (ss + 4 * MQ_H * MQ_SL);       // [MQ_H][MQ_PL] weights
     float * sa = (float *) (sp + MQ_H * MQ_PL);             // [MQ_H] this chunk's alpha, then 1 / sum
-    const int64_t h = a.ne[1], t = blockIdx.y, h0 = (int64_t) blockIdx.x * MQ_H;
+    const int64_t h = a.ne[1], t = a.y0 + blockIdx.y, h0 = (int64_t) blockIdx.x * MQ_H;
     const int64_t n_tok = a.params[0], block = a.params[2];
     const float scale = pf(a, 1);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -5047,7 +5052,7 @@ __global__ void nextn_in_kernel(const A a) {
 
 __global__ void get_cols_kernel(const A a) {
     pdl_wait();
-    const int64_t d = a.ne[0], j = blockIdx.y;
+    const int64_t d = a.ne[0], j = a.y0 + blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= d) {
         return;
@@ -5177,7 +5182,7 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
             break;
         }
         case HC_POST:
-            launch_pdl(hc_post_kernel, dim3(blocks(a.ne[0], 256), (unsigned) a.ne[2]), 256, 0, st, a);
+            launch_pdl(hc_post_kernel, dim3(blocks(a.ne[0], 256), (unsigned) a.ny), 256, 0, st, a);
             break;
         case HC_HEAD: {
             const size_t smem = (size_t) a.ne[0] * 4;
@@ -5243,12 +5248,11 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
             launch_pdl(router_w_kernel, blocks(a.ne[1], 128), 128, 0, st, a);
             break;
         case WEIGHTED_SUM:
-            launch_pdl(weighted_sum_kernel, dim3(blocks(a.ne[0], 256), (unsigned) a.ne[1]), 256, 0, st, a);
+            launch_pdl(weighted_sum_kernel, dim3(blocks(a.ne[0], 256), (unsigned) a.ny), 256, 0, st, a);
             break;
         case CACHE_ROWS:
-            if (a.src_ne[1][1] > 0) {
-                launch_pdl(cache_rows_kernel, dim3(blocks(a.src_ne[1][0], 256), (unsigned) a.src_ne[1][1]), 256, 0, st,
-                           a);
+            if (a.ny > 0) {
+                launch_pdl(cache_rows_kernel, dim3(blocks(a.src_ne[1][0], 256), (unsigned) a.ny), 256, 0, st, a);
             }
             break;
         case POOL_KEYS:
@@ -5273,7 +5277,7 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
                 if (e != cudaSuccess) {
                     return (int) e;
                 }
-                launch_pdl(mla_tc_kernel, dim3((unsigned) (a.ne[1] / MQ_H), (unsigned) a.ne[2]), MQ_T, smem, st, a);
+                launch_pdl(mla_tc_kernel, dim3((unsigned) (a.ne[1] / MQ_H), (unsigned) a.ny), MQ_T, smem, st, a);
             } else if (a.params[3] && a.params[5] != 1 && a.ne[1] % MT_H == 0 && a.ne[2] >= 64 &&
                        ((uintptr_t) a.src[1] | (uintptr_t) a.src_nb[1][1] | (uintptr_t) a.dst) % 16 == 0 &&
                        a.nb[1] == MD * 4 && a.nb[2] == a.ne[1] * MD * 4 &&
@@ -5291,7 +5295,7 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
                 if (e != cudaSuccess) {
                     return (int) e;
                 }
-                launch_pdl(mla_gb_kernel, dim3((unsigned) (a.ne[1] / MT_H), (unsigned) a.ne[2]), MG_T, smem, st, a);
+                launch_pdl(mla_gb_kernel, dim3((unsigned) (a.ne[1] / MT_H), (unsigned) a.ny), MG_T, smem, st, a);
             } else if (a.params[3] && a.ne[1] % MT_H == 0 && a.ne[2] >= 64 &&
                 ((uintptr_t) a.src[1] | (uintptr_t) a.src_nb[1][1] | (uintptr_t) a.dst) % 16 == 0 &&
                 a.nb[1] == MD * 4 && a.nb[2] == a.ne[1] * MD * 4) {
@@ -5301,7 +5305,7 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
                 if (e != cudaSuccess) {
                     return (int) e;
                 }
-                launch_pdl(mla_tiled_kernel, dim3((unsigned) (a.ne[1] / MT_H), (unsigned) a.ne[2]), MT_T, smem, st, a);
+                launch_pdl(mla_tiled_kernel, dim3((unsigned) (a.ne[1] / MT_H), (unsigned) a.ny), MT_T, smem, st, a);
             } else if (a.params[3] && a.ne[1] % MH_WIDE == 0 && a.ne[2] >= 64) {
                 constexpr int smem = mla_smem<MH_WIDE>();
                 const cudaError_t e = cudaFuncSetAttribute(mla_attn_kernel<MH_WIDE>,
@@ -5309,10 +5313,10 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
                 if (e != cudaSuccess) {
                     return (int) e;
                 }
-                launch_pdl(mla_attn_kernel<MH_WIDE>, dim3((unsigned) (a.ne[1] / MH_WIDE), (unsigned) a.ne[2]),
+                launch_pdl(mla_attn_kernel<MH_WIDE>, dim3((unsigned) (a.ne[1] / MH_WIDE), (unsigned) a.ny),
                            32 * MH_WIDE, smem, st, a);
             } else {
-                launch_pdl(mla_attn_kernel<MH>, dim3((unsigned) (a.ne[1] / MH), (unsigned) a.ne[2]), 32 * MH,
+                launch_pdl(mla_attn_kernel<MH>, dim3((unsigned) (a.ne[1] / MH), (unsigned) a.ny), 32 * MH,
                            mla_smem<MH>(), st, a);
             }
             break;
@@ -5352,7 +5356,7 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
             launch_pdl(nextn_in_kernel, dim3((unsigned) a.ne[1], 2), 256, 0, st, a);
             break;
         case GET_COLS:
-            launch_pdl(get_cols_kernel, dim3(blocks(a.ne[0], 256), (unsigned) a.ne[1]), 256, 0, st, a);
+            launch_pdl(get_cols_kernel, dim3(blocks(a.ne[0], 256), (unsigned) a.ny), 256, 0, st, a);
             break;
         case ADD:
             launch_pdl(add_kernel, blocks(n_out, 256), 256, 0, st, (const float *) a.src[0], (const float *) a.src[1],
