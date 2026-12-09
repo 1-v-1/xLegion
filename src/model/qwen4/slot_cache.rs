@@ -163,7 +163,9 @@ impl SlotState {
         for s in 0..n_seqs {
             let p0 = *pos.get(s).unwrap_or(&0).max(&0) as usize;
             for p in p0..p0 + n_tok {
-                let Some(&e) = table.get(s * tab_nb1 + p / 64) else { continue };
+                let Some(&e) = table.get(s * tab_nb1 + p / 64) else {
+                    continue;
+                };
                 if e < 0 || e as usize >= self.n_blocks {
                     continue;
                 }
@@ -201,7 +203,9 @@ impl SlotState {
                 if p < 0 {
                     continue;
                 }
-                let Some(&e) = table.get(seq * tab_nb1 + (p as usize) / 64) else { continue };
+                let Some(&e) = table.get(seq * tab_nb1 + (p as usize) / 64) else {
+                    continue;
+                };
                 if e < 0 || e as usize >= self.n_blocks {
                     continue;
                 }
@@ -322,7 +326,10 @@ mod tests {
             // reserved window and never appear in a table (§ BlockPool::reserve) — that is
             // what makes an entry below `w` unambiguously a slot.
             let table = (w as i32..(w + 4) as i32).collect();
-            Self { st: SlotState::new(w, NB), table }
+            Self {
+                st: SlotState::new(w, NB),
+                table,
+            }
         }
 
         fn step(&mut self, positions: &[i32]) -> Vec<(u32, u32)> {
@@ -371,7 +378,11 @@ mod tests {
         let mut s = Sim::new(3);
         let copies = s.step(&[0, 128]);
         assert_eq!(copies.len(), 2, "two cold blocks, two copies");
-        assert_eq!(s.reads(&[0, 128]), vec![3, 5], "bytes name the right blocks");
+        assert_eq!(
+            s.reads(&[0, 128]),
+            vec![3, 5],
+            "bytes name the right blocks"
+        );
         assert_eq!(s.st.ctl.misses, 2);
         let copies = s.step(&[0, 64, 128]); // block 4 cold (a free slot), 3 and 5 hit
         assert_eq!(copies.len(), 1, "only the new block copies");
@@ -396,8 +407,15 @@ mod tests {
         // Positions 0 and 192 name table cells 0 and 3: block w and block w+3, the last of
         // which is the only one past `hbm`.
         let copies = s.step(&[0, 192]);
-        assert_eq!(copies, vec![(W as u32 + 3, 0)], "only the host-backed block is paged");
-        assert_eq!(s.st.residency[W], -1, "the device-backed block keeps its own rows");
+        assert_eq!(
+            copies,
+            vec![(W as u32 + 3, 0)],
+            "only the host-backed block is paged"
+        );
+        assert_eq!(
+            s.st.residency[W], -1,
+            "the device-backed block keeps its own rows"
+        );
     }
 
     #[test]
@@ -408,10 +426,20 @@ mod tests {
         // bytes this step just produced, and the read still names the block asked for.
         let mut s = Sim::new(W);
         let copies = s.step_at(0, &[0, 1, 128]); // writes block 2, selects blocks 2 and 4
-        assert!(copies.iter().any(|&(b, _)| b == 2), "a written block is claimed");
-        assert!(copies.iter().any(|&(b, _)| b == 4), "an ordinary miss still is");
+        assert!(
+            copies.iter().any(|&(b, _)| b == 2),
+            "a written block is claimed"
+        );
+        assert!(
+            copies.iter().any(|&(b, _)| b == 4),
+            "an ordinary miss still is"
+        );
         assert!(s.st.residency[2] >= 0, "and it stays resident");
-        assert_eq!(s.reads(&[0, 1]), vec![2, 2], "and answers as block 2, not its neighbour");
+        assert_eq!(
+            s.reads(&[0, 1]),
+            vec![2, 2],
+            "and answers as block 2, not its neighbour"
+        );
         assert_eq!(s.st.ctl.misses, 2);
         assert_eq!(s.st.ctl.protected_skips, 0, "nothing was refused: both fit");
     }
@@ -428,12 +456,21 @@ mod tests {
         // the new bytes and the read is served - a hit, where it used to be skipped entirely
         // and left out of the denominator.
         let copies = s.step_at(128, &[128]);
-        assert!(copies.iter().any(|&(b, _)| b == 4), "refreshed into its slot");
-        assert_eq!(s.st.ctl.hits, 1, "a refreshed write-set block is a served read");
+        assert!(
+            copies.iter().any(|&(b, _)| b == 4),
+            "refreshed into its slot"
+        );
+        assert_eq!(
+            s.st.ctl.hits, 1,
+            "a refreshed write-set block is a served read"
+        );
         assert_eq!(s.st.ctl.protected_skips, 0);
         // A written block in device memory with no slot is neither served nor a link read:
         // counting it with the misses is what made the old numbers unreadable.
-        assert!(s.step_at(0, &[0]).is_empty(), "device memory is never paged");
+        assert!(
+            s.step_at(0, &[0]).is_empty(),
+            "device memory is never paged"
+        );
         assert_eq!(s.st.ctl.protected_local, 1);
         assert_eq!(s.st.ctl.overflow, 0);
     }
@@ -448,14 +485,13 @@ mod tests {
         // single sequence: a prompt chunk rather than a decode.
         let mut sel = vec![0i32; 32 * 4];
         sel[..4].copy_from_slice(&[2, 0, 128, 0]);
-        let copies = s
-            .st
-            .resolve_step(&mut s.table, 4, &sel, 4, 32, 32, &[0]);
+        let copies = s.st.resolve_step(&mut s.table, 4, &sel, 4, 32, 32, &[0]);
         assert!(copies.is_empty(), "a prompt claims nothing");
         assert_eq!(s.st.ctl.misses, 0);
         assert_eq!(s.st.ctl.hits, 0, "and nothing is counted");
         // The same selection from a decode step does page.
-        let copies = s.st.resolve_step(&mut s.table, 4, &[2, 0, 128, 0], 4, 1, 1, &[0]);
+        let copies =
+            s.st.resolve_step(&mut s.table, 4, &[2, 0, 128, 0], 4, 1, 1, &[0]);
         assert_eq!(copies.len(), 2, "a decode claims what it selects");
     }
 
@@ -533,7 +569,10 @@ mod tests {
             1,
             "block 1 refreshed"
         );
-        assert!(copies.iter().all(|&(b, _)| b != 2), "block 2 claims nothing");
+        assert!(
+            copies.iter().all(|&(b, _)| b != 2),
+            "block 2 claims nothing"
+        );
         assert_eq!(s.st.residency[1], 0, "the refreshed slot survived");
         assert_eq!(s.st.residency[2], -1);
     }
@@ -566,7 +605,11 @@ mod tests {
             // A quarter of the steps write inside the table: the refreshed blocks are read
             // back through the same table, so a refresh that went to the wrong slot shows up
             // as a wrong read.
-            let wp = if rnd() % 4 == 0 { (rnd() % 256) as i32 } else { 1024 };
+            let wp = if rnd() % 4 == 0 {
+                (rnd() % 256) as i32
+            } else {
+                1024
+            };
             let copies = s.step_at(wp, &positions);
             let _ = copies;
             assert_eq!(
@@ -682,7 +725,9 @@ pub(crate) fn shadow() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var("LEGION_KV_SLOT_SHADOW").is_ok_and(|v| v != "0");
         if on {
-            tracing::warn!("kv slots: SHADOW mode - the window is kept and filled, nothing reads from it");
+            tracing::warn!(
+                "kv slots: SHADOW mode - the window is kept and filled, nothing reads from it"
+            );
         }
         on
     })
@@ -794,16 +839,23 @@ const NO_STATE: usize = usize::MAX;
 /// tensors). Graph-build time only: the answer is baked into the node's parameters.
 #[cfg(feature = "cuda")]
 pub(crate) fn serves(base: u64, dev: usize) -> bool {
-    pools().lock().unwrap().iter().any(|&(b, d)| b == base && d == dev)
-}
-
-/// Record a pool's cache tensors as deliberately unwindowed.
-#[cfg(feature = "cuda")]
-pub(crate) fn exclude(segments: &[Seg]) {
     pools()
         .lock()
         .unwrap()
-        .extend(segments.iter().map(|g| (g.base, NO_STATE)));
+        .iter()
+        .any(|&(b, d)| b == base && d == dev)
+}
+
+/// Record a pool's cache tensors as deliberately unwindowed.
+///
+/// By base, replacing whatever was recorded for it: an entry describes the pool whose tensor
+/// is at that address, so a second call about the same tensor restates it rather than adding
+/// a second claim on it.
+#[cfg(feature = "cuda")]
+pub(crate) fn exclude(segments: &[Seg]) {
+    let mut r = pools().lock().unwrap();
+    r.retain(|&(b, _)| !segments.iter().any(|g| g.base == b));
+    r.extend(segments.iter().map(|g| (g.base, NO_STATE)));
 }
 
 /// Warn once per cache tensor that reaches the hook with no state and no exemption.
@@ -847,13 +899,19 @@ pub(crate) fn register(
         )
     };
     if code != 0 {
-        tracing::warn!(device, "kv slots: cannot build the cache state (error {code})");
+        tracing::warn!(
+            device,
+            "kv slots: cannot build the cache state (error {code})"
+        );
         return;
     }
     // (Re)index this pool's tensors. The stale bases go first: a resize moves the pool, and
-    // a recycled address must not resolve to a state whose segments it is not part of.
+    // a recycled address must not resolve to a state whose segments it is not part of. An
+    // exemption is a claim on an address just the same - a drafter's cache freed at a rebuild
+    // can leave its base under this pool, and reading that as "deliberately unwindowed"
+    // would leave the new pool without a state and without the warning that says so.
     let mut r = pools().lock().unwrap();
-    r.retain(|&(_, d)| d != device);
+    r.retain(|&(b, d)| d != device && !segments.iter().any(|g| g.base == b));
     r.extend(segments.iter().map(|g| (g.base, device)));
     drop(r);
     // From here on a freed block id loses its slot before it can be handed out again
