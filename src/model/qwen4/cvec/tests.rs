@@ -148,7 +148,7 @@ fn the_bundled_vectors_are_what_their_packages_say() {
     assert_eq!(p.n_embd, 2048, "Qwen4-35B-A3B is 2048 wide");
     assert_eq!(
         p.dirs.keys().copied().collect::<Vec<_>>(),
-        (1..=39).collect::<Vec<_>>,
+        (1..=39).collect::<Vec<_>>(),
         "one direction per layer of 1..39"
     );
     let n = l.steered.iter().filter(|&&s| s).count();
