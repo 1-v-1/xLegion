@@ -627,6 +627,22 @@ pub(crate) fn default_mtp_window(arch: &str, mtp: bool, integrated: bool) -> usi
     }
 }
 
+/// Whether `--spec-max-batch` leaves the MTP head's depth to its cost model where
+/// `--spec-gate-cost-model` is not given (`gate_cost_model` false): qwen4exp's head (`mtp`,
+/// not `--spec-fixed`) on one integrated GPU (`single`: no tensor parallelism, no second
+/// stage or machine). There a step's rows cost little next to the weights it reads, so drafts
+/// still pay at large batches; the depth policy weighs each depth against the measured verify
+/// step and drafts nothing where it does not pay. Elsewhere the gate stays.
+pub(crate) fn default_mtp_ungated(
+    arch: &str,
+    mtp: bool,
+    fixed: bool,
+    integrated: bool,
+    single: bool,
+) -> bool {
+    mtp && !fixed && integrated && single && arch == "qwen4exp"
+}
+
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
 /// qwen35 and glm5-next and for DFlash drafters (`dflash`), and below the vocabulary's size.
 pub(crate) fn draft_vocab_unused(
@@ -4723,6 +4739,29 @@ impl LmEngine {
             if cfg.switches.verify_kept_graphs.is_none() {
                 crate::model::core::set_verify_kept_graphs(v);
             }
+        }
+        // `--spec-gate-cost-model` not given: the MTP head's cost model, not the gate, decides
+        // its drafts at large batches where that is the default (#1374), before anything
+        // below sizes for the drafting batch.
+        if !cfg.spec.gate_cost_model_given
+            && default_mtp_ungated(
+                model.hp.arch.name(),
+                mtp,
+                cfg.spec.fixed,
+                integrated,
+                cfg.tp <= 1
+                    && cfg.tp_pair.is_none()
+                    && tp_start.is_none()
+                    && layout.node.is_none()
+                    && layout.stages.len() == 1,
+            )
+        {
+            cfg.spec.gate_cost_model = false;
+            tracing::info!(
+                max_batch = cfg.spec.max_batch,
+                "MTP drafts past --spec-max-batch where the depth policy finds they pay, on \
+                 this integrated GPU (--spec-gate-cost-model on: gated as elsewhere)"
+            );
         }
         let dflash =
             cfg.spec.kind == crate::spec::SpecKind::Dflash && cfg.spec.model_drafter.is_none();

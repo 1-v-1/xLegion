@@ -17,8 +17,11 @@ pub(super) struct AdaptiveSettings {
     /// the gate stops MTP drafts only up to 8 sequences (steps of up to 8 rows run as
     /// matrix-vector products, which drafts would leave) and the cost model drafts past that:
     /// Qwen3.8-Flash-Next decoded 12 users 71 -> 83 tok/s, 16 users 80 -> 89, 8 users as gated
-    /// (ungated: 98 -> 93). Try `off` with MTP at 8 or more parallel users on an integrated GPU: one GB10
-    /// decoded Qwen3.8-Flash-Next +27% at 8 and +37% at 16 users (4x V100: no gain). Also with
+    /// (ungated: 98 -> 93), and `off` for qwen4exp's MTP head (without --spec-fixed) on one
+    /// integrated GPU: one GB10 decoded Qwen3.8-Flash-Next +27% at 8 and +37% at 16 users
+    /// (4x V100: no gain), and Qwen4-35B-A3B Q5_K_M 166 -> 188 tok/s at 8 and 222 -> 268 at
+    /// 16 users, 1 and 4 users and prefill unchanged. Try `off` with other MTP heads on an
+    /// integrated GPU too. Also with
     /// DFlash 2 at 8 or more users on an integrated GPU: one GB10 decoded 16 users of
     /// Qwen3.8-27B NVFP4 at 229 tok/s instead of 125. Greedy text where drafting changes
     /// moves, as with any depth change.
