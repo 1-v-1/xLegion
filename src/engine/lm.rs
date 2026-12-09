@@ -8960,8 +8960,12 @@ impl Worker {
         }
         // The gather attention path materializes `n_kv × chunk × n_head` scores, so its
         // chunks stay at --prefill-chunk; paged attention does not, and a bigger chunk reads
-        // the weights (every routed expert, in a MoE) once for more tokens.
-        let chunk = if alone && self.exec.paged() {
+        // the weights (every routed expert, in a MoE) once for more tokens. Sparse attention
+        // whose steps page (Qwen3.8-Flash-Next's paged sparse op, `Executor::steps_paged`)
+        // takes a prompt alone in the same pipelined steps (#1368): in steps of a chunk each
+        // stage waited for the one before it (a 1,024-token prompt over 2 V100s with the
+        // expert cache: 3.0 s, pipelined 2.3 s). The micro-chunks are the chunks' graphs.
+        let chunk = if alone && (self.exec.paged() || self.exec.steps_paged()) {
             // Micro-chunks of at most the ring step (see above).
             self.pipeline_prompt
         } else if self.exec.kv_ring().is_some() {
