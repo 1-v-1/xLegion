@@ -5635,13 +5635,23 @@ impl LmEngine {
             // <tokens>`, off at 0. The window is carved out of the VRAM `--kv-cache-tokens`
             // already opened - neither capacity flag changes meaning, no VRAM and no RAM is
             // asked for, and what the window costs is KV capacity: sequences share
-            // `n_blocks - w` blocks instead of `n_blocks`. Scope: no sequence slots, no lent
-            // tail, no tensor parallelism (Phase 1).
+            // `n_blocks - w` blocks instead of `n_blocks`. Scope: no sequence slots, no tail
+            // lend reaching under the window, no tensor parallelism (Phase 1).
             let want = cfg.switches.kv_slot_cache_tokens;
             if want > 0 {
                 let w = want.div_ceil(KV_BLOCK);
-                let conflicts =
-                    exec.kv_slot_blocks() > 0 || cfg.switches.kv_vmm_keep.is_some() || cfg.tp > 1;
+                // A tail lend is what the window cannot share - not the flag that could ask
+                // for one. `--kv-vmm-keep` is also set on its own by the bounded host tier
+                // (above), which is the configuration the window is for, so asking whether the
+                // flag was given would turn it off exactly where it pays. What breaks a slot is
+                // the pool giving the VRAM under it to the expert cache: a slot row would stop
+                // being device memory. Hence the lend's own boundary - the blocks past `keep` -
+                // against the window's `0..w`.
+                let lent_tail = kv_vmm_all
+                    && kv_keep.is_some_and(|tokens| {
+                        crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks) < w
+                    });
+                let conflicts = exec.kv_slot_blocks() > 0 || lent_tail || cfg.tp > 1;
                 let usable = hbm_blocks + host_blocks;
                 // One context, whatever else the pool has to hold: sequences can only be
                 // admitted inside what the window leaves over.
@@ -5653,13 +5663,17 @@ impl LmEngine {
                 } else if !(0..hp.n_layer).any(|il| hp.arch.indexed(il)) {
                     tracing::info!("kv slot cache: off (no indexed sparse layers)");
                 } else if host_tokens == 0 {
-                    tracing::info!("kv slot cache: off (no host tier: every block is already in device memory)");
+                    tracing::info!(
+                        "kv slot cache: off (no host tier: every block is already in device memory)"
+                    );
                 } else if conflicts {
                     tracing::info!(
                         slots = exec.kv_slot_blocks() > 0,
-                        vmm_keep = cfg.switches.kv_vmm_keep.is_some(),
+                        // The window would reach past the blocks a tail lend keeps.
+                        lent_tail,
                         tp = cfg.tp > 1,
-                        "kv slot cache: off (out of Phase 1 scope: --kv-slots / --kv-vmm-keep / --tp)"
+                        "kv slot cache: off (out of Phase 1 scope: --kv-slots / a KV tail lend \
+                         under the window / --tp)"
                     );
                 } else {
                     // The slots have to be device memory, so the window cannot exceed the

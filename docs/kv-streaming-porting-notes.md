@@ -143,7 +143,7 @@ Strata 的 +6%/+23% 数字包含"KV 出 VRAM → expert slots 变多"的收益�
    - `--kv-cache-tokens` / `--kv-host-tokens` 保持容量/划界语义不变（它们对稠密模型必须继续是纯容量；把放置行为塞进容量 knob 会让既有命令行在升级后漂移，且 Strata 式"host 全量权威"的 retrofit 会白吃全池 RAM 与每 token 一次 host 镜像写）。
    - **定稿（2026-11-28）：显式开关 + 默认关。** `--kv-slot-cache <tokens>`，0 = 关。不再 auto-on——收益尚未在目标机证实（首版实测更慢），默认打开等于让用户升级后莫名变慢；§4.7 原先引的"expert 侧热缓存没有 enable flag"不成立，那侧的收益是实测过的（§5.3 hit_rate 0.645→0.887）。
    - 尺寸就是 `--kv-slot-cache` 本身，不设第二个旋钮：`LEGION_DEBUG_KV_SLOTS` 与 `DEFAULT_WINDOW_BLOCKS` 已删（一个宽度藏在 debug env、一个藏在常数，是首版最难排查的地方）。要试别的窗宽就改这个 flag——它本来就是用户会读的数，测出来的结论对他才有意义。
-   - `--kv-vmm-keep` / `--kv-slots` / `--tp` 与窗互斥（v1 范围限制，启动时窗自动不开并说明）；无 host tier、非 QSA 架构、缓存类型不是 q8_0/q4_0 时同样不开并各自说明原因。
+   - `--kv-slots` / `--tp` 与窗互斥；`--kv-vmm-keep` 只在**借出的尾段会盖到窗下**（keep 块数 < 窗宽 w）时互斥。2026-12-09 收紧：判定读解析后的 keep（`lm.rs` 里与借出同源），不是读命令行里有没有这个 flag——bounded host tier 会自己置上它，而那正是窗的目标机型配置，按 flag 判等于在唯一该开的地方把窗关掉。互斥/条件不满足时窗自动不开并逐条说明。无 host tier、非 QSA 架构、缓存类型不是 q8_0/q4_0 时同样不开并各自说明原因。
    - 配套：memory plan 行（`src/engine/lm/plan.rs`，同时报 `kv_usable_tokens` 让容量的减少可见）、`/metrics` hit/miss/evictions、`docs/serving.md` 表格一行。
 
 ### 4.10 Phase 1 实现设计定稿（2026-11-27，读通池/写路径后）
@@ -361,7 +361,7 @@ kv stats: decode steps read <host> of <total> selected cells from host blocks
 QSA select 与 attention 之间（src/cuda/kv_slots.cu，镜像已测模型
 src/model/qwen4/slot_cache.rs）；释放失效挂在 `BlockPool::decref` 观察者；本步写过的驻留块由
 同一次 copy 刷新（§4.10.1）。**政策**：默认关，`--kv-slot-cache <tokens>` 显式开；条件不满
-（无 host tier / 非 QSA / 缓存类型不对 / 撞 `--kv-slots`·`--kv-vmm-keep`·`--tp` / 容量不够）
+（无 host tier / 非 QSA / 缓存类型不对 / 撞 `--kv-slots`·`--tp` / KV 尾段借出盖到窗下 / 容量不够）
 时启动日志逐条说明为什么没开。
 
 ```sh

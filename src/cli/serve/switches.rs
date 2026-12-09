@@ -881,8 +881,10 @@ pub(in crate::cli) struct SwitchArgs {
     /// share the rest of the pool. A wide window caches more selections and leaves less cache;
     /// it may take the whole device range, in which case every KV write crosses the link. 0
     /// (the default): off. The same output bits either way. Needs a host tier, the cache
-    /// types the sparse kernels read in place (q8_0/q4_0), and not `--kv-slots`,
-    /// `--kv-vmm-keep` or `--tp` (Phase 1 scope).
+    /// types the sparse kernels read in place (q8_0/q4_0), and not `--kv-slots` or `--tp`
+    /// (Phase 1 scope). `--kv-vmm-keep` is fine while what it lends stays past the window;
+    /// where the tail would come under it, a slot would stop being device memory and the
+    /// window stays off, saying so at startup.
     #[arg(long, value_name = "TOKENS", help_heading = HEADING)]
     kv_slot_cache: usize,
     /// --expert-peer-fetch without --expert-miss-overlap: the idle peer stages TAKE of every
