@@ -23,10 +23,11 @@ legion serve \
 The same command plus the checkpoint's own MTP head:
 
 ```sh
-  --deterministic \
-  --spec-k 3 \
   --spec mtp
 ```
+
+The draft depth follows the measured step times (up to 8 drafts on a GB10). Adding `--deterministic --spec-k 3`
+fixes it at 3, so the text repeats run to run; it is slower at 1 and 4 users (see below).
 
 ## Long context
 
@@ -65,16 +66,26 @@ requests: temperature 0, thinking off (`chat_template_kwargs {"enable_thinking":
 - **Long context:** text from four public-domain novels with a passphrase inserted at 40-60% depth and a question
   about it at the end, 256 tokens out; prefill as above, decode the 255 tokens after the first.
 
-No drafting (2026-12-06): Legion 37.2 / 37.5 / 37.1 tok/s on the three chats, 112.5 total at 4 users, 263.8 at 16;
-prefill 4,288 / 4,422 / 3,994. vLLM 39.5 / 40.8 / 40.8, 120.3, 283.1; prefill 4,606 / 4,859 / 5,324. Both answer the
-chats cleanly; the texts differ after 26-221 characters (the NVFP4 kernels round differently).
+No drafting: Legion (2026-12-09) 37.2 / 37.5 / 37.1 tok/s on the three chats, 113.3 total at 4 users, 264.0 at 16;
+prefill 4,272 / 4,455 / 4,067. vLLM (2026-12-06) 39.5 / 40.8 / 40.8, 120.3, 283.1; prefill 4,606 / 4,859 / 5,324. Both
+answer the chats cleanly; the texts differ after 26-221 characters (the NVFP4 kernels round differently).
 
-MTP (2026-12-06): Legion 54.7 / 62.6 / 61.3 tok/s on the same chats, the same text and draft counters in two runs;
-drafts accepted 76-81% (mean accepted length 2.2-2.5 at `--spec-k 3`), also on 1.5K-32K-token prompts, where prefill
-was 2,362 (1,403 tokens) to 3,758 tok/s (32,027 tokens) with the head loaded. A chat with thinking on and a tool
-splits the reasoning and returns the tool call. 4 and 16 users with drafting were not measured. vLLM with 2 draft
-tokens: 54.3 / 65.8 / 60.4 on the chats, 132.1 total at 4 users, 310.7 at 16; prefill 4,771 / 4,161 / 4,685 (mean
-accepted length about 2.0).
+MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the same run; the vLLM row is from
+2026-12-06 (above):
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--:|--:|--|
+| `--spec mtp` | 56.6-56.7 / 67.4-68.6 / 63.3-63.4 | 131.3 / 133.6 | 261.2 / 263.6 | 4,068 / 4,086 | 4,370 / 4,374 | 3,982 / 3,998 | 2.3 / 2.0 / no drafts |
+| `--spec mtp --deterministic --spec-k 3` | 54.9 / 62.7-62.9 / 60.8-61.3 | 130.7 / 130.8 | 269.4 / 269.6 | 3,751 / 3,753 | 4,274 / 4,275 | 3,969 / 3,973 | 2.3 / 2.0 / 2.0 |
+| vLLM, 2 draft tokens | 54.3 / 65.8 / 60.4 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 | about 2.0 |
+
+- With 8 or more sequences decoding, the adaptive depth stops drafting, so 16 users run at the speed without it.
+  A fixed `--spec-k 3` keeps drafting there and gains 2%.
+- The head's prompt take-in costs 1-4% of prefill. `--deterministic` adds its ~200 ms admission hold to every first
+  token, which is most of its lower 8K number.
+- Greedy text with drafting differs from the text without it. With the adaptive depth it also differs from run to
+  run; with `--deterministic` it repeats. A chat with thinking on and a tool splits the reasoning and returns the
+  tool call.
 
 Long context (2026-12-07, one request each, prefill / decode tok/s):
 
@@ -94,5 +105,8 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 - `--ctx-size` (`131072`, `1048576` for long context): Maximum tokens per sequence (prompt plus output). The KV cache is shared, so short requests do not reserve it.
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
 - `--spec` (`mtp`): Speculative decoding with the checkpoint's own multi-token-prediction head. The head's experts are BF16 in the file and are requantized to Q8_0 at load (54 MiB); drafts use a 4-bit copy of the output head. Every draft is verified by the full model.
-- `--spec-k` (`3`): Maximum draft tokens per sequence and step.
-- `--deterministic`: Fixes the speculative depth (instead of following measured step times) and admits requests in waves, so the same requests give the same text every run; it also turns prefix caching off. Used for the MTP measurement so its text and acceptance repeat run to run.
+
+## Optional
+
+- `--deterministic`: Fixes the speculative depth at `--spec-k` (instead of following measured step times) and admits requests in waves, so the same requests give the same text every run; it also turns prefix caching off. Set `--spec-k` with it: without it the depth is fixed at 8 on a GB10, which is much slower.
+- `--spec-k` (`3` in the table above): Maximum draft tokens per sequence and step; with `--deterministic`, the fixed depth.

@@ -37,6 +37,7 @@ binding removed; `--port 8090` added). All requests use temperature 0.
 - [Inkling-2-Mini UD-Q4_K_XL and NVFP4, 1x DGX Spark](spark/inkling-2-mini-1x.md)
 - [Muse Glimmer 30B UD-Q4_K_XL, 1x DGX Spark](spark/muse-glimmer-1x.md)
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x DGX Spark](spark/qwen4-35b-a3b-nvfp4-1x.md)
+- [Qwen4-35B-A3B Q5_K_M, 1x DGX Spark](spark/qwen4-35b-a3b-q5-k-m-1x.md)
 
 ## IBM AC922
 

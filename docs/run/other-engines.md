@@ -326,3 +326,16 @@ llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf --port 8090 --jinja \
 Legion and vLLM, NVFP4 (RadixArk), 1x DGX Spark: [qwen4-35b-a3b-nvfp4-1x.md](spark/qwen4-35b-a3b-nvfp4-1x.md), both
 commands on one page. vLLM 0.34.0 does not have this checkpoint's architecture, so its rows use the nightly
 0.35.0rc1.dev329+gca91696c6, measured by a smaller client than the other models' rows (described on that page).
+
+Legion and llama.cpp, Q5_K_M GGUF, 1x DGX Spark: [qwen4-35b-a3b-q5-k-m-1x.md](spark/qwen4-35b-a3b-q5-k-m-1x.md), both
+commands on one page. llama.cpp b12062 needs `--override-kv tokenizer.ggml.pre=str:qwen35` for this file:
+
+```sh
+llama-server -m Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf --port 8090 --jinja \
+  -ngl 99 -fa on -np 16 -kvu --no-cache-prompt -c 131072 \
+  --override-kv tokenizer.ggml.pre=str:qwen35 \
+  --spec-type draft-mtp --spec-draft-n-max 3
+```
+
+Without drafting: the same without the last line, and without the `\` that ends the line before it. The MTP layer
+is in the same file, so there is no `-md`.
