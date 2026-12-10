@@ -1,5 +1,6 @@
 //! qwen4exp's MTP head input as one external op (#1183): `[enorm(tok) per stream ; hnorm(h)]`,
-//! the `eh_proj` matmul's input, for the head's prompt take-ins under `--dense-fp8-prompt`.
+//! the `eh_proj` matmul's input, for the head's prompt take-ins under `--dense-fp8-prompt` and
+//! by default on a compute capability 12.x GPU ([`by_default`], #1375).
 //!
 //! ggml's chain in [`super::Model::build_mtp_qwen4`] is six nodes: the embedding's `rms_norm`
 //! and `mul` by `enorm`, its `repeat` to the hc streams, the streams' `rms_norm` and `mul` by
@@ -23,6 +24,25 @@
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 use crate::model::core::mmq_preq;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// `legion serve --mtp-in-ggml`: the head's prompt take-ins keep ggml's chain unless
+/// `--dense-fp8-prompt` asks for the op ([`by_default`]).
+static GGML_CHAIN: AtomicBool = AtomicBool::new(false);
+
+/// Sets [`GGML_CHAIN`] for the graphs built from now on.
+pub fn set_ggml_chain(on: bool) {
+    GGML_CHAIN.store(on, Ordering::Relaxed);
+}
+
+/// Whether the head's prompt take-ins ask for the op without `--dense-fp8-prompt` (#1375): on a
+/// compute capability 12.x GPU ([`mmq_preq::gb10`]), unless `--mtp-in-ggml`. Its pass writes
+/// only the head's K/V and has no MoE layer whose ggml-cuda fusion a smaller graph could move,
+/// so the head's cache and drafts keep their bits; on a GB10 the chain and ggml's quantize
+/// pass were ~16 of the ~39 ms the head's take-in of an 8K prompt adds.
+pub(super) fn by_default() -> bool {
+    !GGML_CHAIN.load(Ordering::Relaxed) && mmq_preq::gb10()
+}
 
 static MTP_IN: ExternalOp = ExternalOp {
     name: "mtp_in",

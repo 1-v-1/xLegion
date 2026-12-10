@@ -100,6 +100,7 @@ pub use pipe::DEFAULT_MIN_GROUP as DEFAULT_PIPELINE_MIN_GROUP;
 pub use preempt::KvAdmission;
 use preempt::Waiting;
 pub use slo::SloTargets;
+pub use spec::set_take_in_now as set_mtp_take_in_now;
 pub use spec::set_take_in_sorted as set_mtp_take_in_sorted;
 use spec::{Drafting, SeqTarget, draft_cap};
 
@@ -4304,6 +4305,9 @@ impl LmEngine {
         crate::model::qwen4::set_moe_fold(
             matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu(),
         );
+        // A prompt's short last chunk no longer defers the MTP take-in before it on an
+        // integrated GPU, where reading the chunk's rows back costs more (#1375).
+        spec::set_take_in_now(matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu());
         cfg.switches.apply();
         node::check_config(&cfg)?;
         tp_node::check_config(&cfg)?;
@@ -8827,7 +8831,13 @@ impl Worker {
         let mtp_device = match (&self.drafting, &plan.chunks[..]) {
             (Drafting::Mtp(_), &[(i, len)]) if decoding.is_empty() => {
                 let s = &prefilling[i];
-                let room = spec::device_take_in_room(s.prompt.len(), s.n_past, len, self.spec_k);
+                let room = spec::device_take_in_room(
+                    s.prompt.len(),
+                    s.n_past,
+                    len,
+                    self.spec_k,
+                    spec::take_in_now(),
+                );
                 room.zip(self.exec.mtp_rows_device())
                     .map(|(n, d)| (i, len, n, d))
             }

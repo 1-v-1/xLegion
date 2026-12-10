@@ -596,6 +596,12 @@ pub struct Switches {
     /// MTP take-in passes order their sequences by rows
     /// ([`crate::engine::lm::set_mtp_take_in_sorted`]; on by default).
     pub mtp_take_in_sort: Option<bool>,
+    /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
+    /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default on an integrated GPU).
+    pub mtp_take_in_now: Option<bool>,
+    /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
+    /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).
+    pub mtp_in_ggml: Option<bool>,
     /// qwen4exp's decode and verify pool padding in steps
     /// ([`crate::model::qwen4::set_step_pool_steps`]; 0, the default: off).
     pub qsa_pool_pad_steps: Option<usize>,
@@ -985,6 +991,12 @@ impl Switches {
         }
         if let Some(on) = self.mtp_take_in_sort {
             crate::engine::lm::set_mtp_take_in_sorted(on);
+        }
+        if let Some(on) = self.mtp_take_in_now {
+            crate::engine::lm::set_mtp_take_in_now(on);
+        }
+        if let Some(on) = self.mtp_in_ggml {
+            crate::model::qwen4::mtp_in::set_ggml_chain(on);
         }
         if let Some(n) = self.qsa_pool_pad_steps {
             qwen4::set_step_pool_steps(n);

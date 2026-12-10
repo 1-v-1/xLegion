@@ -1592,6 +1592,26 @@ pub(in crate::cli) struct SwitchArgs {
     /// 1 and 4 requests match). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mtp_take_in_sort: bool,
+    /// When a prompt's last chunk is at most a KV block (256 tokens), take the chunk before it
+    /// into the MTP head right after its step, from the rows the step left on the GPU, instead
+    /// of reading those rows back and taking them in after the prompt's first token. The default
+    /// on an integrated GPU such as the GB10, where the read back costs more than the take-in
+    /// (an 8K-token prompt's first token ~50 ms sooner); this turns it on elsewhere. The same
+    /// head passes in the same order, so the same drafts and output.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_mtp_take_in_now")]
+    mtp_take_in_now: bool,
+    /// Leave that take-in for the step after the prompt's short last chunk (see
+    /// --mtp-take-in-now; the default except on an integrated GPU). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_mtp_take_in_now: bool,
+    /// qwen4exp MTP head, CUDA: its prompt take-ins build the head's input (the normed embedding
+    /// per stream beside the normed streams) with ggml's six nodes and quantize it for the
+    /// input matmul in a pass of their own, instead of one Legion op that writes the matmul's
+    /// quantized input (the default on a compute capability 12.x GPU such as the GB10; the same
+    /// bits, ~13 ms less per 8K-token prompt there). With --dense-fp8-prompt the op runs on any
+    /// GPU. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    mtp_in_ggml: bool,
     /// Qwen3.8-Flash-Next (qsa attention): pad the pools a decode or verify step of several
     /// sequences lists so its graph shape lasts at least STEPS steps (e.g. 64: 1,024 pools at
     /// 16 sequences of 3 tokens) instead of changing every few steps and rebuilding and
@@ -1921,6 +1941,12 @@ impl SwitchArgs {
             verify_kept_graphs: self.verify_kept_graphs.map(usize::from),
             verify_kept_mib: self.verify_kept_mib.map(|m| m as usize),
             mtp_take_in_sort: self.no_mtp_take_in_sort.then_some(false),
+            mtp_take_in_now: if self.mtp_take_in_now {
+                Some(true)
+            } else {
+                self.no_mtp_take_in_now.then_some(false)
+            },
+            mtp_in_ggml: self.mtp_in_ggml.then_some(true),
             qsa_pool_pad_steps: self.qsa_pool_pad_steps.map(usize::from),
             kv_vmm: if self.no_kv_vmm {
                 Some(false)

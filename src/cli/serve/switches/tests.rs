@@ -560,6 +560,29 @@ fn hc_moe_fold_forced_either_way() {
 }
 
 #[test]
+fn mtp_take_in_now_forced_either_way() {
+    assert_eq!(switches(&[]).mtp_take_in_now, None);
+    assert_eq!(switches(&["--mtp-take-in-now"]).mtp_take_in_now, Some(true));
+    assert_eq!(
+        switches(&["--no-mtp-take-in-now"]).mtp_take_in_now,
+        Some(false)
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--mtp-take-in-now",
+        "--no-mtp-take-in-now",
+    ];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn mtp_in_ggml_keeps_the_chain() {
+    assert_eq!(switches(&[]).mtp_in_ggml, None);
+    assert_eq!(switches(&["--mtp-in-ggml"]).mtp_in_ggml, Some(true));
+}
+
+#[test]
 fn expert_mv_ptx_side_needs_the_ptx_kernels() {
     assert_eq!(switches(&[]).expert_mv_ptx_side, None);
     let s = switches(&["--expert-mv-ptx", "--expert-mv-ptx-side"]);
@@ -771,6 +794,9 @@ fn help_lists_the_switches_under_their_heading() {
         "--verify-kept-graphs",
         "--verify-kept-mib",
         "--no-mtp-take-in-sort",
+        "--mtp-take-in-now",
+        "--no-mtp-take-in-now",
+        "--mtp-in-ggml",
         "--gated-norm",
         "--moe-combine",
         // --stable-fusions is hidden since it became the default.
