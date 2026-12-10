@@ -390,17 +390,19 @@ impl MtpDrafter {
     /// (qwen4exp's table on the SSD: `--ngram-io direct`): the bonus token before any draft,
     /// else the last draft. The verify step feeds all of them; read here, their reads overlap
     /// the head's passes instead of delaying the verify step's input fill (~1.5 ms on the GB10).
-    /// A hint: models without the table ignore it.
-    fn prefetch_rows(exec: &Executor, r: &DraftRequest<'_>) {
+    /// A hint: models without the table ignore it. Issued once the next head pass (or step) is
+    /// launched, while the GPU computes ([`Executor::prefetch_ngram_after_launch`], #1375).
+    fn prefetch_rows(exec: &mut Executor, r: &DraftRequest<'_>) {
+        if exec.model().ngram_table().is_none() {
+            return;
+        }
         let fed = &r.tokens[..r.start + r.ran + 1];
         let all: Vec<u32> = fed[fed.len().saturating_sub(8)..]
             .iter()
             .chain(&r.out.tokens)
             .copied()
             .collect();
-        let (tok, before) = all.split_last().expect("the bonus token at least");
-        exec.model()
-            .prefetch_ngram(before, std::slice::from_ref(tok));
+        exec.prefetch_ngram_after_launch(all);
     }
 
     /// Returns the head passes it ran after any long take-in's pieces: the take-in (with the
@@ -701,6 +703,8 @@ impl MtpDrafter {
             }
             live = next;
         }
+        // The last pass's picks: no pass to launch first, the verify step's fill wants them.
+        exec.issue_ngram_ahead();
         Ok(passes)
     }
 

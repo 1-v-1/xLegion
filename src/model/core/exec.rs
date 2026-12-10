@@ -335,6 +335,16 @@ fn read_rows(
     }
 }
 
+/// Issues the n-gram read-ahead `ahead` holds ([`Executor::prefetch_ngram_after_launch`]),
+/// emptying it.
+fn prefetch_ngram_ahead(model: &Model, ahead: &mut Vec<Vec<u32>>) {
+    for all in ahead.drain(..) {
+        if let Some((tok, before)) = all.split_last() {
+            model.prefetch_ngram(before, std::slice::from_ref(tok));
+        }
+    }
+}
+
 /// [`read_rows`] of captured rows `t` (`[rows][width]`) from row `from` on only (#1133): the
 /// output keeps every row, those before `from` holding anything ([`rows_out::copy_out_tail`]).
 /// A DFlash drafter takes in only a prompt chunk's last rows (its ring): a 16,384-token step of
@@ -795,6 +805,10 @@ pub struct Executor {
     step_laps: Option<crate::tp_net::StepLaps>,
     /// The host time the last stage launch spent writing its late n-gram rows (`launch_stage`).
     late_rows_took: std::time::Duration,
+    /// N-gram rows to read ahead once the next MTP pass is launched or a step starts
+    /// ([`Self::prefetch_ngram_after_launch`]): per entry a sequence's tokens, the last one's
+    /// rows asked for.
+    ngram_ahead: Vec<Vec<u32>>,
     /// See [`Self::set_mtp_ahead`].
     mtp_ahead: bool,
     /// The inputs the last MTP pass queued for the next one ([`mtp_ahead`]), until the next
@@ -1081,6 +1095,7 @@ impl Executor {
             front_clock: Default::default(),
             step_laps: None,
             late_rows_took: std::time::Duration::ZERO,
+            ngram_ahead: Vec::new(),
             mtp_ahead: false,
             mtp_staged: None,
             mtp_pipe_rows: 0,
@@ -2666,6 +2681,13 @@ impl Executor {
             }
         }
         let t_launched = t_pass.elapsed();
+        // While the head computes: the n-gram read-ahead out since the last pass is taken in
+        // (its reads were issued a pass ago), then the one the last pass's picks asked for is
+        // issued (#1375). Host work only, the same rows.
+        if !self.ngram_ahead.is_empty() {
+            self.model.settle_ngram();
+            prefetch_ngram_ahead(&self.model, &mut self.ngram_ahead);
+        }
         // The other GPUs' commit launches, held for this (`commit_par`): beside the head.
         self.par.start_held();
         let reads = (n_out > 0).then(|| {
@@ -3204,6 +3226,8 @@ impl Executor {
     /// micro-chunk.
     pub fn step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         self.applied.clear();
+        // The last draft pass's read-ahead, before this step's fill asks for its rows.
+        self.issue_ngram_ahead();
         if self.tp.is_some() {
             self.prompt_next = None;
             // A DFlash prompt step's first row read back goes to every rank (`tp_step`): each
@@ -3325,6 +3349,31 @@ impl Executor {
     /// Only the next step reads it.
     pub fn set_hidden_from(&mut self, row: usize) {
         self.hidden_from = row;
+    }
+
+    /// Reads the n-gram rows of `tokens`' last token ahead (its predecessors before it), as
+    /// [`Model::prefetch_ngram`] does, once the next MTP pass is launched rather than now: an
+    /// MTP draft round asks for each pick's rows, and issuing them right after a pass (page
+    /// reads submitted per sequence, ~0.3-0.7 ms of host time at 16 sequences on a GB10) kept
+    /// the GPU idle before the next pass (#1375). The round's last asks go out at its end
+    /// ([`Self::issue_ngram_ahead`]). The reads only fill the n-gram store's cache: the same
+    /// rows either way.
+    pub fn prefetch_ngram_after_launch(&mut self, tokens: Vec<u32>) {
+        if !tokens.is_empty() {
+            self.ngram_ahead.push(tokens);
+        }
+    }
+
+    /// Issues the read-ahead [`Self::prefetch_ngram_after_launch`] holds now, after taking in
+    /// the read-ahead still out (its AIO slots come free, so the new batches go out as AIO
+    /// rather than to the I/O threads): the end of a draft round, whose last picks the next
+    /// verify step's fill reads (#1375). Nothing when none is held.
+    pub fn issue_ngram_ahead(&mut self) {
+        if self.ngram_ahead.is_empty() {
+            return;
+        }
+        self.model.settle_ngram();
+        prefetch_ngram_ahead(&self.model, &mut self.ngram_ahead);
     }
 
     /// The last step's host laps (`--tp-profile`), if it ran as one round of one stage (a

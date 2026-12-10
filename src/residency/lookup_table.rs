@@ -808,6 +808,23 @@ impl LookupTable {
         into.lock().unwrap_or_else(|e| e.into_inner()).push(t);
     }
 
+    /// Waits for the [`Self::prefetch`]es still out and puts their rows in the cache, as the
+    /// next [`Self::issue`] would (the [`Self::prefetch_next`]es stay out): for a caller whose
+    /// thread would only wait otherwise, such as an MTP draft pass's on its GPU (#1375). Their
+    /// AIO slots come free for the next prefetches, and the next fetch, which a step's input
+    /// fill waits for with the GPU idle, finds them done. The same rows either way.
+    pub fn settle_prefetched(&self) {
+        let Tier::Direct(d) = &self.tier else {
+            return;
+        };
+        let tickets =
+            std::mem::take(&mut *self.prefetched.lock().unwrap_or_else(|e| e.into_inner()));
+        for t in tickets {
+            // A failed prefetch only leaves rows uncached: their own read reports the error.
+            let _ = d.collect(t, self.row_bytes);
+        }
+    }
+
     /// Waits for the prefetches still out and puts their rows in the cache; the
     /// [`Self::prefetch_next`]es become prefetches the next call waits for.
     fn take_prefetched(&self, d: &Direct) {
@@ -1334,6 +1351,34 @@ struct Queue {
     ready: Condvar,
 }
 
+/// Up to this many new reads wake one I/O thread each, more wake them all (#1375).
+const WAKE_ONE_MAX: usize = 16;
+
+impl Queue {
+    /// Queues `jobs` and wakes threads for them, after the lock is let go: one thread a read
+    /// for a few reads ([`WAKE_ONE_MAX`]), every thread for more. Waking all of the
+    /// [`DEFAULT_INFLIGHT`] threads for a draft's 16 pages held the asking thread ~0.2-0.3 ms
+    /// in the futex call on a GB10 (and the woken threads then queued on `jobs`), with the GPU
+    /// idle between two MTP passes (#1375). The same reads either way.
+    fn push_and_wake(&self, jobs: Vec<Job>, urgent: bool, fifo: bool) {
+        let n = jobs.len();
+        if n == 0 {
+            return;
+        }
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(jobs, urgent, fifo);
+        if n > WAKE_ONE_MAX {
+            self.ready.notify_all();
+        } else {
+            for _ in 0..n {
+                self.ready.notify_one();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Jobs {
     /// Fetches' reads, in the order asked.
@@ -1460,11 +1505,7 @@ impl PeerAsk {
                     self.pending.done.notify_all();
                 }
                 drop(st);
-                if !self.jobs.is_empty() {
-                    let mut q = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    q.push(self.jobs, self.urgent, self.fifo);
-                    self.queue.ready.notify_all();
-                }
+                self.queue.push_and_wake(self.jobs, self.urgent, self.fifo);
             }
         }
     }
@@ -1719,11 +1760,7 @@ impl Direct {
             Some(aio) => aio.submit(jobs),
             None => jobs,
         };
-        if !jobs.is_empty() {
-            let mut q = self.queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            q.push(jobs, ask.urgent(), self.fifo);
-            self.queue.ready.notify_all();
-        }
+        self.queue.push_and_wake(jobs, ask.urgent(), self.fifo);
         Ticket {
             rows: rows.to_vec(),
             pending: Some(pending),
