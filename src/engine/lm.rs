@@ -1120,16 +1120,28 @@ pub(crate) fn tower_kv_reserve(
     }
 }
 
+/// A local tensor-parallel KV fit's error: no room is [`LoadError::NoRoom`], so a GPU vision
+/// tower on the first GPU can move to the CPU and the load retry ([`vision_cpu_retry`]).
+pub(crate) fn tp_fit_error(e: fit::FitError<LoadError>) -> LoadError {
+    match e {
+        fit::FitError::Measure(e) => e,
+        fit::FitError::NoRoom { ctx, compute } => LoadError::NoRoom(format!(
+            "no room for a KV cache of {ctx} tokens next to {} MiB of compute buffers per GPU",
+            compute >> 20
+        )),
+    }
+}
+
 /// Whether [`LmEngine::load`] may load `cfg` a second time with the vision tower on the CPU
 /// after the KV fit's [`LoadError::NoRoom`]: a tower that would run on the GPU (`--mmproj`, or
 /// an HF checkpoint's own), one CUDA process (no tensor-parallel ranks over GPUs or machines,
-/// no node split).
+/// no node split). Local tensor parallelism (`--tp N` on the meta device) is one process: its
+/// tower takes the first GPU (#1217), and the retry puts it back on the CPU.
 pub(crate) fn vision_cpu_retry(cfg: &LmConfig) -> bool {
     matches!(cfg.device, DeviceChoice::Cuda)
         && !cfg.vision_cpu
         && (cfg.mmproj.is_some() || (!cfg.no_mmproj && cfg.model_path.is_dir()))
         && cfg.node.is_none()
-        && cfg.tp <= 1
         && !cfg.tp_per_gpu
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
@@ -2048,6 +2060,7 @@ fn fit_tp_cache(
     native: bool,
     tier: TpTier,
     head_pool: usize,
+    vision_scratch: usize,
 ) -> Result<(usize, usize), LoadError> {
     if head_pool > 0 {
         tracing::info!(
@@ -2056,7 +2069,9 @@ fn fit_tp_cache(
              buffers on each GPU"
         );
     }
-    let margin = tp_margin(sched.max_batch) + head_pool;
+    // The GPU tower's largest image (#1217) runs on the first GPU beside the steps: its scratch
+    // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower).
+    let margin = tp_margin(sched.max_batch) + head_pool + vision_scratch;
     let spec_k = sched.spec_k;
     let err = |what: String| {
         move |e: crate::model::core::ModelError| {
@@ -2243,7 +2258,7 @@ fn fit_tp_cache(
         };
         if host > 0 {
             if device == 0 || device + host < ctx_blocks {
-                return Err(LoadError::Device(format!(
+                return Err(LoadError::NoRoom(format!(
                     "--kv-host-tokens {}: with the {} tokens the GPUs hold next to {} MiB of \
                      compute buffers per GPU, that is short of the {asked}-token context",
                     host * KV_BLOCK,
@@ -2269,15 +2284,10 @@ fn fit_tp_cache(
             measure,
         ),
     }
-    .map_err(|e| match e {
-        fit::FitError::Measure(e) => e,
-        fit::FitError::NoRoom { ctx, compute } => LoadError::Device(format!(
-            "no room for a KV cache of {ctx} tokens next to {} MiB of compute buffers per GPU",
-            compute >> 20
-        )),
-    })?;
+    .map_err(tp_fit_error)?;
     if fitted.ctx < asked {
-        // Never lowered silently: say what the asked context needs and what fits.
+        // Never lowered silently: say what the asked context needs and what fits. No room, so
+        // a GPU vision tower on the first GPU can move to the CPU and retry (#1217).
         let n_dev = layout.tp_devices.len().max(1);
         let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
         let kv = per * (asked + spec_k).div_ceil(KV_BLOCK) / n_dev;
@@ -2286,7 +2296,7 @@ fn fit_tp_cache(
         } else {
             format!("a {asked}-token context")
         };
-        return Err(LoadError::Device(format!(
+        return Err(LoadError::NoRoom(format!(
             "{what} does not fit on {n_dev} GPUs: per GPU it needs {:.1} GiB of KV cache and \
              {:.1} GiB of compute buffers (and a {:.1} GiB margin), next to {:.1} GiB free. \
              The largest context that fits is {}. Options: --ctx-size {} (or less); {}more \
@@ -2411,7 +2421,7 @@ fn fit_tp_slots(
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
     let n_dev = layout.tp_devices.len().max(1);
     if hbm_slot == 0 && lend == 0 && !(spilled && matches!(tier, TpTier::Auto(_))) {
-        return Err(LoadError::Device(format!(
+        return Err(LoadError::NoRoom(format!(
             "--kv-slots: no room for {ROUND} blocks of KV cache per sequence on the GPUs next to \
              {:.1} GiB of compute buffers per GPU; lower --max-seqs",
             gib(compute)
@@ -2420,7 +2430,7 @@ fn fit_tp_slots(
     if host > 0 {
         match &tier {
             TpTier::Off => {
-                return Err(LoadError::Device(format!(
+                return Err(LoadError::NoRoom(format!(
                     "--kv-slots: {n_seqs} slots of {} tokens need {:.1} GiB of KV cache per GPU, \
                      the GPUs have room for {:.1} GiB, and there is no host tier \
                      (--kv-host-tokens 0 or --kv-cache-tokens without it); lower --ctx-size or \
@@ -4255,8 +4265,9 @@ impl LmEngine {
     /// 12K q8_0 context fit then, #1214).
     pub fn load(cfg: LmConfig) -> Result<Self, LoadError> {
         let retry = vision_cpu_retry(&cfg).then(|| cfg.clone());
+        vision::clear_placed_on_gpu();
         match Self::load_once(cfg) {
-            Err(LoadError::NoRoom(e)) if retry.is_some() => {
+            Err(LoadError::NoRoom(e)) if retry.is_some() && vision::placed_on_gpu() => {
                 tracing::warn!(
                     error = %e,
                     "vision: the context does not fit beside the GPU vision tower; loading \
@@ -4889,8 +4900,10 @@ impl LmEngine {
         // free of the pool (every expert in VRAM, `tower_kv_reserve`), of the cache or of the
         // kept step graphs (host experts). Elsewhere after the pool (`tower_before_kv`).
         let vision_arch = gguf.architecture().unwrap_or_default();
-        // The tower runs on the first stage's GPU (#1195), the CPU without one.
-        let vision_dev = layout.stages.first().and_then(|(d, _)| *d);
+        // The tower runs on the first stage's GPU (#1195), the CPU without one. Local tensor
+        // parallelism's one stage is the meta device: the tower takes its first GPU (#1217).
+        let vision_dev = (layout.tp_devices.first().copied())
+            .or_else(|| layout.stages.first().and_then(|(d, _)| *d));
         let vision_gpu = vision_dev.and_then(cuda_index).filter(|_| !cfg.vision_cpu);
         let vision_early = tower_before_kv(vision_dev.map(|d| d.kind()));
         // Under tensor parallelism only rank 0 loads it (#1195 stage D).
@@ -5466,12 +5479,19 @@ impl LmEngine {
                 }
                 Ok(exec)
             })
+            // A capacity failure: NoRoom, so a GPU vision tower can move to the CPU and the
+            // load retry (#1217). A layout error is not one: the retry would fail the same way.
             .map_err(|e| {
-                LoadError::Device(format!(
+                let msg = format!(
                     "cannot allocate the decode state ({n_blocks} KV blocks, {max_seqs} sequences) \
                  on {}: {e}",
                     buft.name()
-                ))
+                );
+                if matches!(e, crate::model::core::ModelError::Layout(_)) {
+                    LoadError::Device(msg)
+                } else {
+                    LoadError::NoRoom(msg)
+                }
             })?;
         // The stop tokens a pick below `min_tokens` may not take (#1176). Set before the node
         // and TP followers branch off: a layer split's rank 1 makes the step's picks.
@@ -5666,7 +5686,15 @@ impl LmEngine {
                         tp_tier_nodes = nodes.clone();
                     }
                     let (device, host) = fit_tp_cache(
-                        &mut exec, &layout, &mut cfg, sched, mtp, native_ctx, tier, head_pool,
+                        &mut exec,
+                        &layout,
+                        &mut cfg,
+                        sched,
+                        mtp,
+                        native_ctx,
+                        tier,
+                        head_pool,
+                        early_scratch,
                     )?;
                     host_tokens = host * KV_BLOCK;
                     device

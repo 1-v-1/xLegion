@@ -1439,9 +1439,10 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
     let mut tp = cfg.clone();
     tp.tp_per_gpu = true;
     assert!(!vision_cpu_retry(&tp));
+    // Local tensor parallelism is one process: the tower on its first GPU may move (#1217).
     let mut tp2 = cfg.clone();
     tp2.tp = 2;
-    assert!(!vision_cpu_retry(&tp2));
+    assert!(vision_cpu_retry(&tp2));
     // Nor over machines: a second load would connect to the peers again.
     let mut net = cfg.clone();
     net.tp_net = Some(crate::tp_net::TpNetConfig {
@@ -1450,4 +1451,18 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
         ..Default::default()
     });
     assert!(!vision_cpu_retry(&net));
+}
+
+#[test]
+fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
+    let e = tp_fit_error(fit::FitError::NoRoom {
+        ctx: 512,
+        compute: 3 << 20,
+    });
+    match e {
+        LoadError::NoRoom(m) => assert!(m.contains("512 tokens") && m.contains("3 MiB")),
+        other => panic!("expected NoRoom, got {other}"),
+    }
+    let e = tp_fit_error(fit::FitError::Measure(LoadError::Device("x".into())));
+    assert!(matches!(e, LoadError::Device(m) if m == "x"));
 }
