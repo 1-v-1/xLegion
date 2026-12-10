@@ -18,6 +18,15 @@ legion serve \
   --prefix-cache-states 0
 ```
 
+### Images
+
+The checkpoint ships its vision tower (`model.visual.*`, BF16), and the command above loads it: requests may carry
+images, and `/v1/models` lists `vision`. `--no-mmproj` leaves it out. The tower runs on the GPU (2026-12-09): a
+1024 × 768 image (768 image tokens, an 816-token request) encodes in 0.36 s and its first token comes 0.64 s after
+the request; sent again, its rows come from a cache (TTFT 0.26 s). Smaller images encode in 0.05-0.16 s (TTFT
+0.18-0.35 s). With thinking on, the reasoning and the answer come back split. Text-only requests give the same
+output as with `--no-mmproj` (the same 8K-prompt reply).
+
 ## Legion, MTP
 
 The same command plus the checkpoint's own MTP head:
