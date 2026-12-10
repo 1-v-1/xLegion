@@ -3,6 +3,7 @@
 //! computations, and quantization helpers.
 
 mod backend;
+pub mod co_init;
 mod context;
 mod external;
 mod graph_uid;

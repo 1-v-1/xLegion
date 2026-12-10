@@ -498,6 +498,10 @@ pub struct Switches {
     /// ([`crate::model::core::stage_ops::set_commit_capture`]; off by default,
     /// `--commit-capture`).
     pub commit_capture: Option<bool>,
+    /// On a meta device, kept graphs initialized again only when their per-device tensors
+    /// are gone, together with the graphs run last ([`crate::ggml::co_init::set_meta_co_init`];
+    /// off by default, `--meta-co-init`).
+    pub meta_co_init: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -692,6 +696,7 @@ impl Switches {
             self.cluster_select,
             crate::model::cluster_select::set_cluster_select,
         );
+        set(self.meta_co_init, crate::ggml::co_init::set_meta_co_init);
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
         set(self.dense_mv_split, crate::model::dense_mv::set_split);

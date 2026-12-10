@@ -1319,6 +1319,15 @@ pub(in crate::cli) struct SwitchArgs {
     /// already run beside the first draft pass.
     #[arg(long, help_heading = HEADING)]
     commit_capture: bool,
+    /// Tensor parallelism on one machine (--tp over a meta device): re-initialize a kept
+    /// graph's per-device tensors only when the meta buffers really dropped them, and then
+    /// together with the graphs run last, instead of whenever another graph ran over a buffer
+    /// it uses (#1361). With MTP the verify step and the head's passes share the cache and the
+    /// weights, so by default each is initialized again every step, with the GPUs idle; with
+    /// this they alternate without it once all are initialized together. The same graphs and
+    /// memory, so the same output. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    meta_co_init: bool,
     /// --spec mtp: each draft pass queues the next pass's inputs while it computes (its picks
     /// and output residual copied on the GPU, the rest from pinned memory, #827), wherever
     /// nothing else runs between a round's passes (no --experts cache, one machine, one pass
@@ -1870,6 +1879,7 @@ impl SwitchArgs {
             commit_beside_draft: self.no_commit_beside_draft.then_some(false),
             commit_last_late: self.commit_last_late.then_some(true),
             commit_capture: self.commit_capture.then_some(true),
+            meta_co_init: self.meta_co_init.then_some(true),
             mtp_ahead: self.mtp_ahead.then_some(true),
             mtp_pipe_rows: self.mtp_pipe_rows,
             mtp_moe_fused_rows: self.mtp_moe_fused_rows,

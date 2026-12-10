@@ -1352,6 +1352,8 @@ impl<'a> Graph<'a> {
 /// Every run then sees the same tensors at the same addresses, which is what lets the CUDA
 /// backend replay the graph as a captured CUDA graph.
 pub struct KeptGraph {
+    /// Its `--meta-co-init` registry entry: first, so it is dropped before the context.
+    _co_init: super::co_init::Registration,
     graph: NonNull<ffi::ggml_cgraph>,
     tensors: Vec<NonNull<ffi::ggml_tensor>>,
     /// Unique among kept graphs (a dropped graph's address may be reused, its serial not).
@@ -1468,7 +1470,10 @@ impl KeptGraph {
             }
         }
         super::stage_graph::stats::count_build();
+        let co_init =
+            super::co_init::Registration::new(serial, parts.graph, &parts.tensors, &resident);
         Self {
+            _co_init: co_init,
             graph: parts.graph,
             tensors: parts.tensors,
             serial,
@@ -1569,8 +1574,35 @@ impl KeptGraph {
     /// re-initializes only its tensors in the others (its cache writes, say).
     /// Returns how many tensors it initialized again.
     pub fn reinit_where(&self, stale: impl Fn(usize) -> bool) -> Result<usize, GgmlError> {
-        let g = self.graph.as_ptr();
-        // SAFETY: the graph and its tensors live as long as `self` (its context); every node
+        // SAFETY: the graph and its tensors live as long as `self` (its context).
+        unsafe { Self::reinit_raw(self.graph, &self.tensors, &self.resident, stale) }
+            .map(|(n, _)| n)
+    }
+
+    /// [`Self::reinit_where`], also returning the buffers it initialized again whole.
+    pub(crate) fn reinit_where_buffers(
+        &self,
+        stale: impl Fn(usize) -> bool,
+    ) -> Result<(usize, Vec<usize>), GgmlError> {
+        // SAFETY: as in `reinit_where`.
+        unsafe { Self::reinit_raw(self.graph, &self.tensors, &self.resident, stale) }
+    }
+
+    /// [`Self::reinit_where`] of a kept graph by its parts (`--meta-co-init`'s registry,
+    /// [`super::co_init`]). Returns how many tensors it initialized and the buffers it
+    /// initialized again whole.
+    ///
+    /// # Safety
+    /// `graph` is a live kept graph whose kept tensors are `tensors` and resident buffers
+    /// `resident`, not running on another thread.
+    pub(crate) unsafe fn reinit_raw(
+        graph: NonNull<ffi::ggml_cgraph>,
+        tensors: &[NonNull<ffi::ggml_tensor>],
+        resident: &[usize],
+        stale: impl Fn(usize) -> bool,
+    ) -> Result<(usize, Vec<usize>), GgmlError> {
+        let g = graph.as_ptr();
+        // SAFETY: the graph and its tensors are live (the caller's); every node
         // and src pointer ggml returns is a tensor of that graph, null-checked where it may be
         // null (a missing src, an unallocated tensor's buffer). Re-initializing a tensor in its
         // own meta buffer only rebuilds the per-device views of the same memory.
@@ -1592,12 +1624,8 @@ impl KeptGraph {
             };
             // The buffers to redo whole: the stale ones, and those holding a node that reads a
             // tensor redone, until nothing changes.
-            let mut redo: std::collections::HashSet<usize> = self
-                .resident
-                .iter()
-                .copied()
-                .filter(|&b| stale(b))
-                .collect();
+            let mut redo: std::collections::HashSet<usize> =
+                resident.iter().copied().filter(|&b| stale(b)).collect();
             loop {
                 let before = redo.len();
                 let mut marked = std::collections::HashSet::new();
@@ -1630,7 +1658,7 @@ impl KeptGraph {
             // Initialized again: read by a node, it is initialized again too.
             let mut redone = std::collections::HashSet::new();
             // The kept tensors first: inputs no node reads still get filled.
-            for t in &self.tensors {
+            for t in tensors {
                 let t = t.as_ptr();
                 if input(t) && in_stale(t) && redone.insert(t as usize) {
                     init(t)?;
@@ -1653,7 +1681,7 @@ impl KeptGraph {
                     init(node)?;
                 }
             }
-            Ok(count.get())
+            Ok((count.get(), redo.into_iter().collect()))
         }
     }
 
