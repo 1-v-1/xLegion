@@ -936,9 +936,10 @@ impl Linear {
     /// [`Nvfp4A4`] gives 4-bit activations take the grouped W4A4 SwiGLU
     /// ([`crate::model::nvfp4_a4::swiglu_id`], F32 out, the same bits as its unfused ops) and the
     /// W4A4 down matmul instead, at any batch size. `rows` (W4A16 only): a verify step's row map
-    /// ([`crate::model::core::pad_rows`]), which the plan of the pairs routes by. `bf16_rows`
-    /// (W4A16 only): the down matmul stores its per-pair rows as BF16, read back as F32
-    /// ([`crate::model::nvfp4_mm::expert_rows_bf16`]; prompt steps only, the caller decides).
+    /// ([`crate::model::core::pad_rows`]), which the plan of the pairs routes by. `bf16_rows`:
+    /// the down matmul (W4A16 or W4A4) stores its per-pair rows as BF16, read back as F32
+    /// ([`crate::model::nvfp4_mm::expert_rows_bf16`]; prompt steps only, the caller decides);
+    /// on the W4A4 path the SwiGLU's outputs are BF16 too.
     #[allow(clippy::too_many_arguments)]
     pub fn swiglu_ffn_id<'a>(
         &self,
@@ -960,7 +961,13 @@ impl Linear {
         };
         if shapes && a4(gate) && a4(up) && a4(down) {
             use crate::model::nvfp4_a4;
-            let act = nvfp4_a4::swiglu_id(ctx, gate.1, up.1, x, ids, gate.2, up.2);
+            // BF16 per-pair rows here too (#1375): the SwiGLU's outputs (the down GEMM's
+            // quantization reads them) and the down GEMM's, most of the bytes either writes.
+            let act = nvfp4_a4::swiglu_id_out(ctx, gate.1, up.1, x, ids, gate.2, up.2, bf16_rows);
+            if bf16_rows {
+                let rows = nvfp4_a4::mul_mat_id_act(ctx, down.1, act, ids, down.2, Act::Bf16);
+                return Some(ctx.cast(rows, types::F32));
+            }
             return Some(nvfp4_a4::mul_mat_id(ctx, down.1, act, ids, down.2));
         }
         let fits = |(name, w, s): (&str, Tensor<'_>, Option<Tensor<'_>>)| {
