@@ -963,3 +963,35 @@ fn even_cuts_take_a_slot_a_layer_from_the_last_one_down() {
     let freed: u64 = cuts.iter().map(|&c| cut_bytes(&b, &p, c, G)).sum();
     assert!(freed >= 960 << 20 && freed < (960 << 20) + 3 * G as u64);
 }
+
+#[test]
+fn refill_placed_takes_the_same_experts_where_their_bytes_are() {
+    let mut a = LayerSlots::new(8, 5);
+    a.fill(&[5, 2, 7, 1, 6]);
+    let prev = a.ready();
+    a.clear_from(2);
+    let mut b = a.clone();
+    // Ranked 3, 1, 4, 7: the refill takes 3, 1 and 4 (three empty slots), in order.
+    let ranked = [3, 1, 4, 7];
+    assert_eq!(a.refill(&ranked), vec![(2, 3), (3, 1), (4, 4)]);
+    // Placed: 1 goes back to slot 3, where its bytes are; 3 and 4 take the others.
+    assert_eq!(
+        b.refill_placed(&ranked, &prev),
+        vec![(2, 3), (3, 1), (4, 4)]
+    );
+    let mut c = LayerSlots::new(8, 5);
+    c.fill(&[5, 2, 7, 1, 6]);
+    c.clear_from(2);
+    // 7 and 6 are kept at slots 2 and 4; 0 takes slot 3.
+    assert_eq!(
+        c.refill_placed(&[6, 0, 7, 3], &prev),
+        vec![(2, 7), (3, 0), (4, 6)]
+    );
+    // The same experts as the plain refill.
+    let mut d = LayerSlots::new(8, 5);
+    d.fill(&[5, 2, 7, 1, 6]);
+    d.clear_from(2);
+    let mut got: Vec<u32> = d.refill(&[6, 0, 7, 3]).iter().map(|p| p.1).collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![0, 6, 7]);
+}

@@ -374,6 +374,22 @@ impl Staging {
         pool: Vec<DeviceMem>,
         cover: bool,
     ) -> Result<Self, String> {
+        let sizes: Vec<usize> = pool.iter().map(DeviceMem::size).collect();
+        let plan = super::experts::plan_staging_sized(&sizes, need, cover);
+        Self::with_plan(device, need, rows, ring, pool, plan)
+    }
+
+    /// [`Self::new`] after its plan ([`super::experts::plan_staging_sized`] over `pool`'s
+    /// sizes): per buffer, its index and its parts' indices into `pool`. What no buffer takes
+    /// is freed; a buffer its parts fall short of gets new VRAM for the rest.
+    pub fn with_plan(
+        device: usize,
+        need: &[usize],
+        rows: usize,
+        ring: usize,
+        pool: Vec<DeviceMem>,
+        plan: Vec<(usize, Vec<usize>)>,
+    ) -> Result<Self, String> {
         let ring = ring.max(super::PREFILL_RING);
         if need.len() != 3 * ring {
             return Err(format!(
@@ -381,8 +397,6 @@ impl Staging {
                 need.len()
             ));
         }
-        let sizes: Vec<usize> = pool.iter().map(DeviceMem::size).collect();
-        let plan = super::experts::plan_staging_sized(&sizes, need, cover);
         let mut pool: Vec<Option<DeviceMem>> = pool.into_iter().map(Some).collect();
         let picked: Vec<(usize, Vec<DeviceMem>)> = plan
             .into_iter()

@@ -4753,6 +4753,44 @@ impl Executor {
         Ok(true)
     }
 
+    /// Makes the next [`Self::lend_experts`] lean ([`ExpertResidency::set_lean_lend`], #1369):
+    /// slot tails its staging does not take stay mapped. Nothing without an expert cache.
+    ///
+    /// [`ExpertResidency::set_lean_lend`]: crate::residency::experts::ExpertResidency::set_lean_lend
+    pub fn set_lean_lend(&mut self, on: bool) {
+        if let Some(r) = self.model.experts_mut() {
+            r.set_lean_lend(on);
+        }
+    }
+
+    /// Per CUDA device, the bytes of the slot tails a lean lend left mapped
+    /// ([`ExpertResidency::lean_left_bytes`]).
+    ///
+    /// [`ExpertResidency::lean_left_bytes`]: crate::residency::experts::ExpertResidency::lean_left_bytes
+    pub fn lean_left_bytes(&self) -> Vec<(usize, u64)> {
+        self.model
+            .experts()
+            .map_or_else(Vec::new, |r| r.lean_left_bytes())
+    }
+
+    /// After a lean lend: lends the slot tails it left mapped ([`ExpertResidency::lend_rest`]),
+    /// for what needs the VRAM a full lend frees (a long prompt's steps, the KV pools' tail).
+    /// The bytes freed.
+    ///
+    /// [`ExpertResidency::lend_rest`]: crate::residency::experts::ExpertResidency::lend_rest
+    pub fn lend_rest(&mut self) -> Result<u64, ModelError> {
+        if !self.model.experts().is_some_and(|r| r.lean_left()) {
+            return Ok(0);
+        }
+        self.wait_commit();
+        self.flush_deferred()?;
+        self.model
+            .experts_mut()
+            .expect("checked above")
+            .lend_rest()
+            .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))
+    }
+
     /// Marks the lend as a short prompt's, or not ([`ExpertResidency::set_short_lend`], #37):
     /// its steps build an unlent step's ops over the staged copies. A change drops the kept
     /// prompt graphs first (built for the other kind of lend), and the kept decode graphs big

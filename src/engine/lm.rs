@@ -1751,6 +1751,15 @@ fn short_gate_on(own_graph: bool) -> bool {
     !own_graph && std::env::var_os("LEGION_DEBUG_SHORT_GATE").is_none_or(|v| v != "0")
 }
 
+/// Whether short prompts' lends are lean (#1369, [`Executor::set_lean_lend`]): of the slot
+/// tails such a lend takes, only those its staging buffers are made of are unmapped; the rest
+/// stay mapped, so the restore after it maps no VRAM for them (on an AC922 with 2 GPUs, ~0.25 s
+/// a V100 the reply's first steps ran beside). The same slots lent, the same staging: the same
+/// outputs. Unless `LEGION_DEBUG_LEAN_LEND=0` (every lent tail unmapped, as before).
+fn lean_short_lend() -> bool {
+    std::env::var_os("LEGION_DEBUG_LEAN_LEND").is_none_or(|v| v != "0")
+}
+
 impl LongPrompts {
     /// [`Self::short_min_tokens`] when it is set and below [`Self::min_tokens`].
     pub fn short_from(&self) -> Option<usize> {
@@ -6755,6 +6764,7 @@ impl LmEngine {
             short_gate,
             short_gated: false,
             short_restore: false,
+            lean_due: false,
             can_lend: cfg.long_prompts.min_tokens > 0,
             long_step,
             long_past,
@@ -7281,6 +7291,9 @@ struct Worker {
     /// stages ([`Self::short_gated`], #1369): the steps after it do not wait for its refill
     /// ([`Self::wait_refill_at_admit`]).
     short_restore: bool,
+    /// The current lend is lean (#1369, [`Self::lend_cache`]) and [`Self::lend_rest`] has not
+    /// run: slot tails may still be mapped.
+    lean_due: bool,
     /// Whether lending is possible (cleared after a failure).
     can_lend: bool,
     /// #1216: per stage, its long prompt step's compute buffers as measured at load (empty:
@@ -8446,13 +8459,15 @@ impl Worker {
             // Lent for the mapping alone (most of a second): all of the tail at once, as the
             // next sequence would lend it again for more. Only a long prompt's lend maps parts.
             blocks = usize::MAX;
-            self.lend_cache(0, 0, usize::MAX);
+            self.lend_cache(0, 0, usize::MAX, false);
             if self.lent {
                 self.lent_short = true;
                 self.exec.set_pipeline_micro(self.micro);
                 self.exec.set_micro_taper(0);
             }
         }
+        // A short prompt's lean lend: the tail's VRAM is what a full lend frees.
+        self.lend_rest();
         self.kv_tail_used = Instant::now();
         let lend = self.kv_lend.as_mut().expect("a lent KV tail");
         let host_held = lend.host_held;
@@ -8672,7 +8687,7 @@ impl Worker {
                 // its full size again by a lend and the restore the loop runs next.
                 let cut = (self.exec.model().experts()).is_some_and(|x| x.cut_slots() > 0);
                 if cut && !self.lent && self.can_lend {
-                    self.lend_cache(0, 0, usize::MAX);
+                    self.lend_cache(0, 0, usize::MAX, false);
                     self.lent_short = self.lent;
                 }
             }
@@ -8688,12 +8703,25 @@ impl Worker {
     /// still to read (they share the big steps the lend sizes for); `longest`: the longest
     /// prompt's (its re-pack threshold, [`crate::residency::ResidencyConfig::lend_repack`],
     /// is per prompt).
-    fn lend_cache(&mut self, tokens: usize, longest: usize, end: usize) {
+    ///
+    /// `lean` (#1369, a short prompt's lend): slot tails the staging does not take stay mapped
+    /// ([`Executor::set_lean_lend`]) until [`Self::lend_rest`]; the micro-chunk cap counts them
+    /// free, as a full lend leaves them.
+    fn lend_cache(&mut self, tokens: usize, longest: usize, end: usize, lean: bool) {
         let t = Instant::now();
-        match self.exec.lend_experts(tokens, longest) {
+        self.exec.set_lean_lend(lean);
+        let lent = self.exec.lend_experts(tokens, longest);
+        self.exec.set_lean_lend(false);
+        self.lean_due = lean && matches!(lent, Ok(true));
+        match lent {
             Ok(true) => {
                 self.lent = true;
-                (self.long_cap, self.long_reserve) = self.long_micro_cap(end);
+                let extra = if lean {
+                    self.exec.lean_left_bytes()
+                } else {
+                    Vec::new()
+                };
+                (self.long_cap, self.long_reserve) = self.long_micro_cap(end, &extra);
                 self.exec.set_pipeline_micro(self.capped(self.long.micro));
                 self.exec.set_micro_taper(self.long.taper);
                 self.tier_fresh = true;
@@ -8711,6 +8739,25 @@ impl Worker {
                     tracing::warn!(error = %e, "could not restore the expert cache");
                 }
             }
+        }
+    }
+
+    /// After a lean lend ([`Self::lend_cache`]), before something needs the VRAM a full lend
+    /// frees (a long prompt's big steps, the KV pools' tail): lends the slot tails it left
+    /// mapped ([`Executor::lend_rest`]). The micro-chunk cap already counted them free.
+    fn lend_rest(&mut self) {
+        if !std::mem::take(&mut self.lean_due) || !self.lent {
+            return;
+        }
+        let t = Instant::now();
+        match self.exec.lend_rest() {
+            Ok(bytes) if bytes > 0 => tracing::info!(
+                ms = t.elapsed().as_secs_f64() * 1e3,
+                mib = bytes >> 20,
+                "expert cache: the short prompt's lend lent its other slot tails too"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "could not lend the rest of the expert cache"),
         }
     }
 
@@ -8823,16 +8870,23 @@ impl Worker {
     /// Smaller micro-chunks stage every expert more often, but a long step's buffer in host
     /// memory ran prompts ~10x slower (an AC922 with 3 GPUs: GLM's staging ring takes nearly
     /// all of a GPU's lent cache).
-    fn long_micro_cap(&self, end: usize) -> (usize, usize) {
+    /// `extra` (#1369, a lean lend): per CUDA device, the bytes of the slot tails the lend left
+    /// mapped, counted free as a full lend would have left them.
+    fn long_micro_cap(&self, end: usize, extra: &[(usize, u64)]) -> (usize, usize) {
         let micro = self.long.micro;
         let mut cap = micro;
+        let extra = |d: crate::ggml::Device| {
+            let c = d.discrete_cuda();
+            let mine = extra.iter().filter(|e| Some(e.0) == c);
+            mine.map(|e| e.1 as usize).sum::<usize>()
+        };
         for s in &self.long_step {
             let bytes = s.at(end, self.long_past);
             let Some(d) = s.device.filter(|_| bytes > 0) else {
                 continue;
             };
             let keep = crate::model::core::LENT_SCRATCH + LENT_MICRO_MARGIN;
-            let free = d.memory().0.saturating_sub(keep);
+            let free = (d.memory().0 + extra(d)).saturating_sub(keep);
             let fits = (free as u128 * micro as u128 / bytes as u128) as usize;
             cap = cap.min(fits / KV_BLOCK * KV_BLOCK);
         }
@@ -9122,7 +9176,9 @@ impl Worker {
             let end = prefilling.iter().map(|s| s.prompt.len()).max().unwrap_or(0);
             // Every prompt's tokens: they share the big steps a lend sizes for (#37).
             let longest = prefilling.iter().map(left).max().unwrap_or(0);
-            self.lend_cache(prefilling.iter().map(left).sum(), longest, end);
+            // #1369: a short prompt's lend unmaps only the slot tails its staging takes.
+            let lean = !long && !self.kv_tier && lean_short_lend();
+            self.lend_cache(prefilling.iter().map(left).sum(), longest, end, lean);
             self.lent_short = !long;
             self.short_gated = self.lent && !long && self.short_gate;
             // `--kv-vmm-keep` with `--glm-parallel-decode` (#1174): a long prompt that will
@@ -9181,8 +9237,9 @@ impl Worker {
             }
         }
         // A long prompt turns a short lend into a long one until the cache is restored (the
-        // rest of a long prompt keeps big steps).
+        // rest of a long prompt keeps big steps), with all of the VRAM a long lend frees.
         if long {
+            self.lend_rest();
             self.lent_short = false;
             self.short_gated = false;
         }

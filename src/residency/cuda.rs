@@ -2816,6 +2816,32 @@ pub fn unback_tail(t: Tensor<'_>) -> Result<Option<DeviceMem>, String> {
     }
 }
 
+/// The slot tail [`unback_tail`] would unmap from the tiered tensor `t`: its bytes, and whether
+/// it is a kept staging buffer's allocation (then the unback hands nothing out). `None` without
+/// a mapped tail.
+pub fn mapped_tail(t: Tensor<'_>) -> Option<(usize, bool)> {
+    let b = tiered_of(t)?;
+    // SAFETY: reading the fields of the tensor's live tiered buffer.
+    let b = unsafe { &*b };
+    if b.hole || b.tail_hole || b.tail == 0 {
+        return None;
+    }
+    Some((b.tail_bytes(), b.shared_tail))
+}
+
+/// The bytes [`unback_keep`] would hand out for the tiered tensor `t` (its slot part's own
+/// allocations, a kept staging buffer's left out); `None` when it would hand nothing.
+pub fn mapped_slots(t: Tensor<'_>) -> Option<usize> {
+    let b = tiered_of(t)?;
+    // SAFETY: reading the fields of the tensor's live tiered buffer.
+    let b = unsafe { &*b };
+    let parts: Vec<usize> = (b.slot_parts().into_iter())
+        .filter(|p| !b.is_shared(p.0))
+        .map(|p| p.1)
+        .collect();
+    (!parts.is_empty()).then(|| parts.iter().sum())
+}
+
 /// The granule the parts of the tiered tensor `t`'s range are whole multiples of.
 pub fn tiered_gran(t: Tensor<'_>) -> Option<usize> {
     let b = tiered_of(t)?;

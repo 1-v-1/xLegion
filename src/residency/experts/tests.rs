@@ -634,3 +634,42 @@ fn a_lend_fills_from_ram_only_the_slots_it_keeps() {
     assert_eq!(fill_below(false, Lend::Whole, 40, false), usize::MAX);
     assert_eq!(fill_below(false, Lend::Tail, 40, false), usize::MAX);
 }
+
+#[test]
+fn lean_split_leaves_the_tails_no_buffer_takes() {
+    use super::{lean_split, plan_staging_sized};
+    // Six lent parts: a whole lent layer's (index 2, must go) and five tails that may stay.
+    let parts = [
+        (300 * MIB, true),
+        (200 * MIB, true),
+        (500 * MIB, false),
+        (200 * MIB, true),
+        (100 * MIB, true),
+        (400 * MIB, true),
+    ];
+    let need = [400 * MIB, 300 * MIB, 200 * MIB, 100 * MIB];
+    let sizes: Vec<usize> = parts.iter().map(|p| p.0).collect();
+    let full = plan_staging_sized(&sizes, &need, true);
+    let (stay, left, plan) = lean_split(&parts, &need, true);
+    let taken: Vec<usize> = full.iter().flat_map(|(_, p)| p.clone()).collect();
+    // Every tail the full plan leaves stays; the whole layer's part unmaps all the same.
+    for (p, &(_, may)) in parts.iter().enumerate() {
+        assert_eq!(stay.contains(&p), may && !taken.contains(&p), "part {p}");
+    }
+    assert!(!stay.contains(&2));
+    // The parts left are the others in order, and each buffer takes the same bytes as before.
+    let kept: Vec<usize> = (0..parts.len()).filter(|p| !stay.contains(p)).collect();
+    assert_eq!(left, kept.iter().map(|&p| sizes[p]).collect::<Vec<_>>());
+    assert_eq!(plan.len(), full.len());
+    for ((i, picked), (j, before)) in plan.iter().zip(&full) {
+        assert_eq!(i, j);
+        let now: Vec<usize> = picked.iter().map(|&p| kept[p]).collect();
+        assert_eq!(&now, before);
+    }
+    // Nothing may stay: the plan as before, over every part.
+    let all: Vec<(usize, bool)> = parts.iter().map(|p| (p.0, false)).collect();
+    let (stay, left, plan) = lean_split(&all, &need, true);
+    assert!(stay.is_empty());
+    assert_eq!(left, sizes);
+    assert_eq!(plan, full);
+}
