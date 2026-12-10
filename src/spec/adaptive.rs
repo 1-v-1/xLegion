@@ -44,11 +44,15 @@ pub fn rows_depth_cap(batch: usize, k: usize, max_rows: usize) -> usize {
     k.min((max_rows / batch.max(1)).saturating_sub(1))
 }
 
-/// Per verify step, the weight the chain estimates ([`AdaptiveState::rate`],
-/// [`AdaptiveState::gain`]) keep of what they knew before.
+/// Per verify step, the weight the chain estimates ([`AdaptiveState::rate_at`],
+/// [`AdaptiveState::gain`]) keep of what they knew before (a position's rate: per step that
+/// reached it).
 const CHAIN_DECAY: f32 = 0.95;
 /// Prior per-position acceptance of a new sequence.
 const PRIOR_RATE: f32 = 0.7;
+/// Weight of a position's prior (the position before it, [`AdaptiveState::rate_at`]), in
+/// steps that reached it.
+const PRIOR_TRIES: f32 = 2.0;
 /// Deepest cap [`AdaptiveState::gain`] estimates.
 pub const MAX_GAIN_DEPTH: usize = 16;
 
@@ -57,10 +61,12 @@ pub const MAX_GAIN_DEPTH: usize = 16;
 pub struct AdaptiveState {
     alpha: f32,
     idle: usize,
-    /// Per-position acceptance ([`Self::rate`]): accepted drafts, and draft positions tried
-    /// (the accepted ones plus the one that ended the chain before its cap), both decayed.
-    hits: f32,
-    tries: f32,
+    /// Per draft position `j` (index `j - 1`, [`Self::rate_at`]): steps whose chain reached it
+    /// (every draft before it accepted, and the cap at least `j`), the ones where it was
+    /// accepted, and what is left of its prior's weight, all decayed per step that reached it.
+    hits: [f32; MAX_GAIN_DEPTH],
+    tries: [f32; MAX_GAIN_DEPTH],
+    prior: [f32; MAX_GAIN_DEPTH],
     /// `gains[k]`: tokens a step with a cap of `k` drafts would have gained, averaged (decayed)
     /// over the steps so far ([`Self::gain`]).
     gains: [f32; MAX_GAIN_DEPTH + 1],
@@ -71,9 +77,9 @@ impl Default for AdaptiveState {
         Self {
             alpha: 0.7,
             idle: 0,
-            // The prior rate, worth two positions.
-            hits: 2.0 * PRIOR_RATE,
-            tries: 2.0,
+            hits: [0.0; MAX_GAIN_DEPTH],
+            tries: [0.0; MAX_GAIN_DEPTH],
+            prior: [PRIOR_TRIES; MAX_GAIN_DEPTH],
             gains: std::array::from_fn(|k| geometric_gain(PRIOR_RATE, k)),
         }
     }
@@ -105,22 +111,36 @@ impl AdaptiveState {
     /// The step also tells what every other cap would have gained: drafts do not depend on the
     /// cap, so a cap `k <= cap` keeps `min(accepted, k)` of them, and a chain that ended before
     /// its cap would have ended there under any larger one. Only a chain that reached its cap
-    /// leaves the larger caps unknown: they get the cap's tokens plus a geometric tail at
-    /// [`Self::rate`]. So [`Self::gain`] follows how acceptance falls along a chain, and drafts
-    /// the head declines to make, from the steps themselves.
+    /// leaves the larger caps unknown: they get the cap's tokens plus a tail at the rates of
+    /// the positions past the cap ([`Self::rate_at`], as last seen when a chain reached them),
+    /// not at the whole chain's rate, which the first positions dominate (#1366: that priced
+    /// deeper caps too high, and the policy climbed into shapes whose drafts the head's
+    /// confidence floor cut). So [`Self::gain`] follows how acceptance falls along a chain, and
+    /// drafts the head declines to make, from the steps themselves.
     pub fn record_chain(&mut self, cap: usize, drafted: usize, accepted: usize) {
         if cap == 0 {
             return;
         }
         let accepted = accepted.min(drafted);
-        self.hits = CHAIN_DECAY * self.hits + accepted as f32;
-        self.tries = CHAIN_DECAY * self.tries + (accepted + usize::from(accepted < cap)) as f32;
-        let rate = self.rate();
+        // Positions 1..=accepted were accepted; the next one, under the cap, ended the chain.
+        let reached = (accepted + usize::from(accepted < cap)).min(MAX_GAIN_DEPTH);
+        for j in 0..reached {
+            self.hits[j] = CHAIN_DECAY * self.hits[j] + f32::from(u8::from(j < accepted));
+            self.tries[j] = CHAIN_DECAY * self.tries[j] + 1.0;
+            self.prior[j] *= CHAIN_DECAY;
+        }
+        let rates = self.rates();
         for (k, g) in self.gains.iter_mut().enumerate() {
             let now = if k <= cap || accepted < cap {
                 (accepted.min(k) + 1) as f32
             } else {
-                cap as f32 + geometric_gain(rate, k - cap)
+                // Each further position is reached with the product of the rates before it.
+                let (mut sum, mut p) = (cap as f32 + 1.0, 1.0);
+                for &r in &rates[cap..k] {
+                    p *= r;
+                    sum += p;
+                }
+                sum
             };
             *g = CHAIN_DECAY * *g + (1.0 - CHAIN_DECAY) * now;
         }
@@ -132,10 +152,21 @@ impl AdaptiveState {
         self.gains[k.min(MAX_GAIN_DEPTH)]
     }
 
-    /// The probability that a draft is accepted given the drafts before it were: what a
-    /// chain of `k` drafts gains is `rate + rate^2 + ... + rate^k` ([`crate::spec::depth`]).
-    pub fn rate(&self) -> f32 {
-        self.hits / self.tries
+    /// The probability that the `j`th draft (from 1) is accepted given the drafts before it
+    /// were: the steps that reached position `j`, with a prior worth [`PRIOR_TRIES`] steps
+    /// (decayed like them) at the rate of the position before (at [`PRIOR_RATE`] for the
+    /// first). A position no chain has reached yet takes the rate of the one before it.
+    pub fn rate_at(&self, j: usize) -> f32 {
+        self.rates()[j.clamp(1, MAX_GAIN_DEPTH) - 1]
+    }
+
+    fn rates(&self) -> [f32; MAX_GAIN_DEPTH] {
+        let mut before = PRIOR_RATE;
+        std::array::from_fn(|j| {
+            let w = self.prior[j];
+            before = (self.hits[j] + w * before) / (self.tries[j] + w);
+            before
+        })
     }
 
     /// Select once per drafting opportunity. Grammar-constrained sequences must not call
