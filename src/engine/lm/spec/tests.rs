@@ -32,15 +32,15 @@ fn kinds_pick_their_drafters() {
         ..Default::default()
     };
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::None), &info, 0, None),
+        Drafting::new(&cfg(SpecKind::None), &info, 0, None, false),
         Ok(Drafting::Off)
     ));
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::Ngram), &info, 0, None),
+        Drafting::new(&cfg(SpecKind::Ngram), &info, 0, None, false),
         Ok(Drafting::Tokens(_))
     ));
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::Mtp), &info, 0, None),
+        Drafting::new(&cfg(SpecKind::Mtp), &info, 0, None, false),
         Ok(Drafting::Mtp(_))
     ));
 }
@@ -141,30 +141,65 @@ fn device_take_in_room_covers_the_bonus_token_and_drafts() {
     // A block-aligned prompt read in one chunk: the bonus token and the drafts sit in a block
     // past the prompt's, taken before the step.
     let prompt = 4 * KV_BLOCK;
-    let room = device_take_in_room(prompt, 0, prompt, k).unwrap();
+    let room = device_take_in_room(prompt, 0, prompt, k, false).unwrap();
     assert_eq!(room, prompt + k);
     assert_eq!(room.div_ceil(KV_BLOCK), 5);
     // The last chunk of a longer one, and of one ending a token before its last block's end.
     assert_eq!(
-        device_take_in_room(prompt, KV_BLOCK, prompt - KV_BLOCK, k),
+        device_take_in_room(prompt, KV_BLOCK, prompt - KV_BLOCK, k, false),
         Some(prompt + k)
     );
     assert_eq!(
-        device_take_in_room(prompt - 1, KV_BLOCK, prompt - 1 - KV_BLOCK, k),
+        device_take_in_room(prompt - 1, KV_BLOCK, prompt - 1 - KV_BLOCK, k, false),
         Some(prompt - 1 + k)
     );
     // A chunk with more than a block after it: its own tokens, which the plan already holds.
     assert_eq!(
-        device_take_in_room(prompt, 0, 2 * KV_BLOCK, k),
+        device_take_in_room(prompt, 0, 2 * KV_BLOCK, k, false),
         Some(2 * KV_BLOCK)
     );
     // At most a block after it: left for the next step; a short chunk: on the host.
-    assert_eq!(device_take_in_room(prompt, 0, 3 * KV_BLOCK, k), None);
+    assert_eq!(device_take_in_room(prompt, 0, 3 * KV_BLOCK, k, false), None);
     assert_eq!(
-        device_take_in_room(prompt, prompt - TAKE_IN_TAIL - 1, TAKE_IN_TAIL + 1, k),
+        device_take_in_room(
+            prompt,
+            prompt - TAKE_IN_TAIL - 1,
+            TAKE_IN_TAIL + 1,
+            k,
+            false
+        ),
         None
     );
-    assert!(device_take_in_room(prompt, prompt - TAKE_IN_TAIL - 2, TAKE_IN_TAIL + 2, k).is_some());
+    assert!(
+        device_take_in_room(
+            prompt,
+            prompt - TAKE_IN_TAIL - 2,
+            TAKE_IN_TAIL + 2,
+            k,
+            false
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn device_take_in_room_now_keeps_the_chunk_before_a_short_rest() {
+    use crate::model::core::KV_BLOCK;
+    let (prompt, k) = (4 * KV_BLOCK + 61, 3);
+    // The chunk that leaves 61 tokens: on the device and taken in at once, its own tokens.
+    let len = 4 * KV_BLOCK;
+    assert_eq!(device_take_in_room(prompt, 0, len, k, false), None);
+    assert_eq!(device_take_in_room(prompt, 0, len, k, true), Some(len));
+    // A short chunk stays on the host, and a chunk that ends the prompt is unchanged.
+    let tail = TAKE_IN_TAIL + 1;
+    assert_eq!(
+        device_take_in_room(prompt, prompt - tail, tail, k, true),
+        None
+    );
+    assert_eq!(
+        device_take_in_room(prompt, len, prompt - len, k, true),
+        device_take_in_room(prompt, len, prompt - len, k, false)
+    );
 }
 
 #[test]

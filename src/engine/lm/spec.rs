@@ -37,12 +37,14 @@ pub(super) enum Drafting {
 impl Drafting {
     /// The drafter `cfg` asks for, or why there is none yet. A DFlash drafter scores its drafts
     /// with the first `dflash_vocab` rows of the target's head (`--spec-draft-vocab`; 0: all).
-    /// `tp`: this rank's share of a DFlash drafter's FFN (`--tp-draft-split`).
+    /// `tp`: this rank's share of a DFlash drafter's FFN (`--tp-draft-split`). `auto_q4_head`:
+    /// `--spec-draft-lm-head auto` is `q4` for a DFlash drafter's borrowed 16-bit head.
     pub(super) fn new(
         cfg: &SpecConfig,
         target: &TargetInfo,
         dflash_vocab: usize,
         tp: Option<TpShare>,
+        auto_q4_head: bool,
     ) -> Result<Self, String> {
         if !cfg.enabled() {
             return Ok(Drafting::Off);
@@ -66,7 +68,9 @@ impl Drafting {
                 weights: cfg.draft_weights,
                 draft_vocab: dflash_vocab,
                 lm_head: cfg.draft_lm_head,
+                auto_q4_head,
                 batched_attn: cfg.draft_batched_attn,
+                hold_take_ins: cfg.draft_hold_take_ins.unwrap_or(false),
                 tp,
                 ..Default::default()
             };
@@ -202,18 +206,40 @@ pub(super) fn take_in_host_from(ran: usize) -> usize {
 /// tokens the prompt's block table must hold before the step: a chunk that ends the prompt
 /// is followed by the head's bonus-token pass and up to `k` drafts, whose blocks are taken
 /// before the step because growing the table after it can drop the buffer those rows are in.
-/// `None`: the chunk's take-in is short, or left for the next step (`DeferredTakeIn`).
+/// `None`: the chunk's take-in is short, or left for the next step (`DeferredTakeIn`). `now`
+/// ([`take_in_now`]): a chunk that leaves at most a KV block of its prompt is taken in from the
+/// device right after its step too, not left for the next one.
 pub(super) fn device_take_in_room(
     prompt: usize,
     n_past: usize,
     len: usize,
     k: usize,
+    now: bool,
 ) -> Option<usize> {
     let rest = prompt - (n_past + len);
-    if len <= TAKE_IN_TAIL + 1 || (rest > 0 && rest <= crate::model::core::KV_BLOCK) {
+    if len <= TAKE_IN_TAIL + 1 || (rest > 0 && rest <= crate::model::core::KV_BLOCK && !now) {
         return None;
     }
     Some(if rest == 0 { prompt + k } else { n_past + len })
+}
+
+/// Whether a prompt chunk that leaves at most a KV block of its prompt has the MTP head take it
+/// in from the device right after its step (#1375) instead of in the next step's
+/// (`DeferredTakeIn`, #477), whose rows the step reads back whole for it. On a GB10 that read
+/// back of a 4,096-token chunk took ~70 ms and the take-in ~20 ms, so an 8K prompt's first token
+/// came ~50 ms later deferred; on a PCIe GPU the read is short and deferring keeps the take-in
+/// out of the time to the first token. The same passes in the same order either way. Set at
+/// load: on for an integrated GPU (`legion serve --mtp-take-in-now` / `--no-mtp-take-in-now`).
+static TAKE_IN_NOW: AtomicBool = AtomicBool::new(false);
+
+/// Sets [`TAKE_IN_NOW`] for the steps run from now on.
+pub fn set_take_in_now(on: bool) {
+    TAKE_IN_NOW.store(on, Ordering::Relaxed);
+}
+
+/// See [`TAKE_IN_NOW`].
+pub(super) fn take_in_now() -> bool {
+    TAKE_IN_NOW.load(Ordering::Relaxed)
 }
 
 /// The tokens of `fed` (a sequence's tokens up to its bonus token) an n-gram row after it
@@ -364,17 +390,19 @@ impl MtpDrafter {
     /// (qwen4exp's table on the SSD: `--ngram-io direct`): the bonus token before any draft,
     /// else the last draft. The verify step feeds all of them; read here, their reads overlap
     /// the head's passes instead of delaying the verify step's input fill (~1.5 ms on the GB10).
-    /// A hint: models without the table ignore it.
-    fn prefetch_rows(exec: &Executor, r: &DraftRequest<'_>) {
+    /// A hint: models without the table ignore it. Issued once the next head pass (or step) is
+    /// launched, while the GPU computes ([`Executor::prefetch_ngram_after_launch`], #1375).
+    fn prefetch_rows(exec: &mut Executor, r: &DraftRequest<'_>) {
+        if exec.model().ngram_table().is_none() {
+            return;
+        }
         let fed = &r.tokens[..r.start + r.ran + 1];
         let all: Vec<u32> = fed[fed.len().saturating_sub(8)..]
             .iter()
             .chain(&r.out.tokens)
             .copied()
             .collect();
-        let (tok, before) = all.split_last().expect("the bonus token at least");
-        exec.model()
-            .prefetch_ngram(before, std::slice::from_ref(tok));
+        exec.prefetch_ngram_after_launch(all);
     }
 
     /// Returns the head passes it ran after any long take-in's pieces: the take-in (with the
@@ -675,6 +703,8 @@ impl MtpDrafter {
             }
             live = next;
         }
+        // The last pass's picks: no pass to launch first, the verify step's fill wants them.
+        exec.issue_ngram_ahead();
         Ok(passes)
     }
 

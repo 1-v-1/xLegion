@@ -115,33 +115,95 @@ fn max_rows_lowers_the_depth_of_large_batches() {
 }
 
 #[test]
-fn chain_rate_counts_the_position_that_ended_a_chain() {
+fn chain_rates_are_kept_per_position() {
     let mut s = AdaptiveState::default();
-    assert!((s.rate() - 0.7).abs() < 1e-6);
+    for j in 1..=MAX_GAIN_DEPTH {
+        assert!((s.rate_at(j) - 0.7).abs() < 1e-6, "position {j}");
+    }
     // No cap: nothing drafted on purpose, no evidence.
     s.record_chain(0, 0, 0);
-    assert!((s.rate() - 0.7).abs() < 1e-6);
-    // A chain that reached its cap says nothing about the next position: 4 of 4.
+    assert!((s.rate_at(1) - 0.7).abs() < 1e-6);
+    // A chain that reached its cap: positions 1 to 4 accepted, nothing about the fifth, which
+    // keeps the fourth's rate. Each prior (2 steps, decayed once) is the position before.
     s.record_chain(4, 4, 4);
-    let (h, t) = (0.95 * 1.4 + 4.0, 0.95 * 2.0 + 4.0);
-    assert!((s.rate() - h / t).abs() < 1e-6);
-    // Two accepted, the third rejected: 2 of 3. The head stopping early counts the same.
+    let mut before = 0.7;
+    for j in 1..=4 {
+        let want = (1.0 + 1.9 * before) / 2.9;
+        assert!((s.rate_at(j) - want).abs() < 1e-6, "position {j}");
+        before = want;
+    }
+    assert_eq!(s.rate_at(5), s.rate_at(4));
+    assert_eq!(s.rate_at(MAX_GAIN_DEPTH), s.rate_at(4));
+    // Two accepted, the third rejected. The head stopping early counts the same.
     for (drafted, accepted) in [(4, 2), (2, 2)] {
         let mut s = AdaptiveState::default();
         s.record_chain(4, drafted, accepted);
-        let (h, t) = (0.95 * 1.4 + 2.0, 0.95 * 2.0 + 3.0);
-        assert!((s.rate() - h / t).abs() < 1e-6, "{drafted} drafted");
+        let r1 = (1.0 + 1.9 * 0.7) / 2.9;
+        let r2 = (1.0 + 1.9 * r1) / 2.9;
+        let r3 = 1.9 * r2 / 2.9;
+        for (j, want) in [(1, r1), (2, r2), (3, r3), (4, r3)] {
+            assert!(
+                (s.rate_at(j) - want).abs() < 1e-6,
+                "{drafted} drafted, position {j}"
+            );
+        }
     }
-    // Every draft rejected for a while: the rate falls towards 0, and recovers.
+    // Every first draft rejected for a while: its rate falls towards 0 (and the positions
+    // never reached follow it), and recovers.
     let mut s = AdaptiveState::default();
     for _ in 0..100 {
         s.record_chain(3, 3, 0);
     }
-    assert!(s.rate() < 0.01);
+    assert!(s.rate_at(1) < 0.01);
+    assert!(s.rate_at(2) < 0.01);
     for _ in 0..100 {
         s.record_chain(3, 3, 3);
     }
-    assert!(s.rate() > 0.95);
+    for j in 1..=4 {
+        assert!(s.rate_at(j) > 0.95, "position {j}");
+    }
+}
+
+/// Acceptance that falls along the chain: positions 1 to 4 accepted at 0.9, 0.6, 0.3, 0.1
+/// (given the ones before), every step at cap `cap`, deterministically (a step accepts
+/// position `j` while its index's share stays under the product of the rates).
+fn falling_chains(s: &mut AdaptiveState, cap: usize, steps: usize) {
+    let rates = [0.9f32, 0.6, 0.3, 0.1];
+    for i in 0..steps {
+        let u = (i as f32 * 0.618_034).fract();
+        let (mut p, mut accepted) = (1.0, 0);
+        while accepted < cap && u < p * rates[accepted] {
+            p *= rates[accepted];
+            accepted += 1;
+        }
+        s.record_chain(cap, cap, accepted);
+    }
+}
+
+#[test]
+fn deeper_caps_are_priced_at_the_deeper_positions_rates() {
+    // A sequence that has drafted at cap 4 learns how acceptance falls; back at cap 1, the
+    // caps above it are extrapolated at positions 2 to 4's rates, not at the whole chain's
+    // (which the first position dominates).
+    let mut s = AdaptiveState::default();
+    falling_chains(&mut s, 4, 400);
+    falling_chains(&mut s, 1, 400);
+    let (r2, r3, r4) = (s.rate_at(2), s.rate_at(3), s.rate_at(4));
+    assert!(
+        (r2 - 0.6).abs() < 0.15 && (r3 - 0.3).abs() < 0.15,
+        "{r2} {r3}"
+    );
+    assert!(r4 < r3 && r3 < r2, "{r2} {r3} {r4}");
+    // 1 + 0.9 (1 + 0.6 + 0.18 + 0.018): the true gain of cap 4.
+    let truth = 1.0 + 0.9 * (1.0 + 0.6 + 0.18 + 0.018);
+    assert!(
+        (s.gain(4) - truth).abs() < 0.25,
+        "{} against {truth}",
+        s.gain(4)
+    );
+    // The climb one step up is worth what the second position gives (0.9 x 0.6), not the
+    // whole chain's rate (about 0.8 here).
+    assert!(s.gain(2) - s.gain(1) < 0.6, "{}", s.gain(2) - s.gain(1));
 }
 
 #[test]
@@ -167,11 +229,12 @@ fn one_step_tells_every_cap_its_gain() {
     let mut s = AdaptiveState::default();
     s.record_chain(3, 1, 1);
     assert!((s.gain(5) - (0.95 * geometric_gain(0.7, 5) + 0.05 * 2.0)).abs() < 1e-6);
-    // A chain that reached its cap: caps above it get the cap's tokens plus a geometric tail
-    // at the per-position rate.
+    // A chain that reached its cap: caps above it get the cap's tokens plus a tail at the
+    // rates of the positions past it (here the second's: no chain reached them yet).
     let mut s = AdaptiveState::default();
     s.record_chain(2, 2, 2);
-    let r = s.rate();
+    let r = s.rate_at(3);
+    assert_eq!(r, s.rate_at(2));
     for k in 0..=5 {
         let now = if k <= 2 {
             (k + 1) as f32

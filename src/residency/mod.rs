@@ -314,6 +314,11 @@ pub struct ResidencyConfig {
     /// The most routing heat an expert gains per logged pass (`--expert-heat-pass-cap`, #814;
     /// 0: no limit, every routed (token, expert) pair adds one).
     pub heat_pass_cap: f32,
+    /// Routed tokens after which the cache, once, takes in the experts routed to most at once
+    /// (`--expert-warm-refill`, #1194; 0: never): every slot whose expert is colder than one
+    /// outside the cache swaps, as a long prompt's restore refills, instead of
+    /// [`Self::swaps`]' budget per pass. Placement only: the same outputs.
+    pub warm_refill: usize,
     pub fetch: Fetch,
     /// Load host-resident experts into the pinned host-NUMA arena (default). Off, they stay
     /// mapped from the file (page cache), which the GPU also reads in place, but which cannot
@@ -450,6 +455,7 @@ impl Default for ResidencyConfig {
             device_swaps: Vec::new(),
             decay: 0.95,
             heat_pass_cap: 0.0,
+            warm_refill: 0,
             fetch: Fetch::InPlace,
             arena: true,
             staging: false,

@@ -378,6 +378,16 @@ pub(super) struct ModelArgs {
     /// the same outputs. At several sequences it also folds different users' routings.
     #[arg(long, value_name = "ROUTINGS", value_parser = non_negative, default_value_t = 0.0)]
     pub expert_heat_pass_cap: f32,
+    /// Once the traffic after the startup warmup has routed this many tokens, the expert
+    /// cache takes in the experts routed to most at once: every slot whose expert is colder
+    /// than one outside the cache swaps (as the refill after a long prompt's lend does),
+    /// instead of `--expert-swaps` copies per pass, so a fresh server does not spend its first
+    /// requests reading most experts from host memory (an AC922 with 2 GPUs, Qwen3.8-Flash-Next
+    /// UD-Q4_K_XL + MTP, 16 users right after load: hit rate 0.70-0.74 -> 0.90-0.91 and their
+    /// 128 tokens 17.0-18.7 -> 15.8-16.1 s; later traffic unchanged). The startup warmup does
+    /// not count. 0: never. Placement only: the same outputs.
+    #[arg(long, value_name = "TOKENS", default_value_t = 2048)]
+    pub expert_warm_refill: usize,
     /// Hybrid decode (CUDA; decode and verify steps of up to 8 tokens): the host computes this
     /// share of each MoE layer's missed experts (those read from host memory) on a pinned
     /// worker pool per NUMA node while the GPU computes the rest, cutting the bytes the GPU
@@ -1164,6 +1174,7 @@ impl ModelArgs {
             device_swaps: self.expert_swaps_device.clone(),
             decay: self.expert_heat_decay,
             heat_pass_cap: self.expert_heat_pass_cap,
+            warm_refill: self.expert_warm_refill,
             fetch: self.expert_fetch,
             arena: !self.no_expert_arena,
             staging: self.prefill_staging,
@@ -1737,6 +1748,13 @@ struct EngineArgs {
         value_parser = clap::value_parser!(u32).range(0..=i32::MAX as i64)
     )]
     mtp_window: Option<u32>,
+    /// Model engine, `--spec mtp` on a Qwen4-35B-A3B / Flash-Next safetensors checkpoint: the
+    /// MTP head attends sparsely through the indexer the checkpoint ships for it (the trunk's
+    /// compress ratio and budget), as its head GGUF does, instead of densely over every
+    /// position. Only the drafts can change: every token is verified by the full model.
+    /// No effect with --spec-draft (the head GGUF's own ratio decides).
+    #[arg(long)]
+    mtp_sparse_head: bool,
     /// Model engine, `--spec mtp`: which weights the MTP head drafts with. `q8_0` makes a Q8_0
     /// copy of the head's BF16/F16/F32 matrices at load (~1 s) and drafts with it, which halves
     /// what a draft pass reads of a 16-bit head (Qwen3.8-27B-NVFP4: 810 -> 430 MiB; GB10, k=4:
@@ -1879,6 +1897,8 @@ impl EngineArgs {
             draft_weights: self.draft_settings.spec_draft_weights,
             draft_lm_head: self.draft_settings.spec_draft_lm_head,
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
+            draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
+            draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
             p_min: self.spec_p_min,
             mtp_ngram: self.spec_mtp_ngram,
             mtp_ngram_k: self.spec_mtp_ngram_k.map_or(0, usize::from),
@@ -2355,6 +2375,7 @@ pub async fn run(
                 spec,
                 draft_vocab: e.spec_draft_vocab,
                 mtp_window: e.mtp_window.map(|n| n as usize),
+                mtp_sparse_head: e.mtp_sparse_head,
                 draft_head_type: e.spec_draft_head_type,
                 use_ref: false,
                 host_experts: e.model.host_experts,

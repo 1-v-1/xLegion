@@ -374,6 +374,22 @@ impl Staging {
         pool: Vec<DeviceMem>,
         cover: bool,
     ) -> Result<Self, String> {
+        let sizes: Vec<usize> = pool.iter().map(DeviceMem::size).collect();
+        let plan = super::experts::plan_staging_sized(&sizes, need, cover);
+        Self::with_plan(device, need, rows, ring, pool, plan)
+    }
+
+    /// [`Self::new`] after its plan ([`super::experts::plan_staging_sized`] over `pool`'s
+    /// sizes): per buffer, its index and its parts' indices into `pool`. What no buffer takes
+    /// is freed; a buffer its parts fall short of gets new VRAM for the rest.
+    pub fn with_plan(
+        device: usize,
+        need: &[usize],
+        rows: usize,
+        ring: usize,
+        pool: Vec<DeviceMem>,
+        plan: Vec<(usize, Vec<usize>)>,
+    ) -> Result<Self, String> {
         let ring = ring.max(super::PREFILL_RING);
         if need.len() != 3 * ring {
             return Err(format!(
@@ -381,18 +397,24 @@ impl Staging {
                 need.len()
             ));
         }
-        let sizes: Vec<usize> = pool.iter().map(DeviceMem::size).collect();
-        let plan = super::experts::plan_staging_sized(&sizes, need, cover);
         let mut pool: Vec<Option<DeviceMem>> = pool.into_iter().map(Some).collect();
+        let picked: Vec<(usize, Vec<DeviceMem>)> = plan
+            .into_iter()
+            .map(|(i, picked)| {
+                let parts = picked
+                    .into_iter()
+                    .map(|p| pool[p].take().expect("each part once"))
+                    .collect();
+                (i, parts)
+            })
+            .collect();
+        // The parts no buffer takes go before any new allocation: with VRAM short (a GPU the
+        // cache and the KV pools fill), the rest a buffer needs may only fit in what they free.
+        drop(pool);
         let mut made: Vec<Option<DeviceMem>> = (0..3 * ring).map(|_| None).collect();
-        for (i, picked) in plan {
-            let parts = picked
-                .into_iter()
-                .map(|p| pool[p].take().expect("each part once"))
-                .collect();
+        for (i, parts) in picked {
             made[i] = Some(DeviceMem::from_parts(device, need[i], parts)?);
         }
-        drop(pool);
         let mut made = made.into_iter().map(|m| m.expect("every buffer made"));
         let bufs = (0..3).map(|_| made.by_ref().take(ring).collect()).collect();
         let peer = super::cuda::stage_peer(device)

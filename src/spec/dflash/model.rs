@@ -257,8 +257,15 @@ pub(super) fn floats(ty: ffi::ggml_type, bytes: &[u8], n: usize) -> Vec<f32> {
 /// than the one before (every sequence's cache grows by its accepted tokens per step), and a
 /// plain allocator freed and allocated its buffer again nearly every step: a `cudaFree` and a
 /// `cudaMalloc` of ~5 ms in a step of ~177 ms (Gemma 4 31B, DFlash 2, 16 users, a DGX Spark).
+///
+/// Every graph is planned afresh (#1373): the take-ins alternate on these allocators with
+/// graphs of other shapes, and those whose features are the target's rows on the device
+/// (#1181) are tensors of another buffer; ggml reusing the plan of the graph before for such
+/// a graph crashed in `ggml_gallocr_alloc_graph` (Qwen4-35B-A3B with its DFlash 2 drafter, a
+/// DGX Spark; fine with `--deterministic`, whose allocators all plan afresh). A plan of these
+/// small graphs is a few microseconds of host time; the buffer is kept unless it must grow.
 fn drafter_allocator(backend: &Backend) -> ComputeAllocator {
-    ComputeAllocator::headroom(backend.buffer_type())
+    ComputeAllocator::headroom(backend.buffer_type()).with_fresh_plans(true)
 }
 
 /// One side of DFlash 2's convolution around layer weight `w` (the kernel projection): one op

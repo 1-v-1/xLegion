@@ -30,6 +30,7 @@ pub mod hc_down;
 pub(crate) use hc_chain::lo_act_scale;
 pub use hc_chain::set_hc_chain;
 mod hc_mix16;
+pub mod hc_mv1;
 pub use hc_mix16::{set_hc_pre, set_mix16, set_rebuild_bf16 as set_mix_rebuild_bf16};
 mod hc_norm;
 pub use hc_norm::lazy_bench as hc_lazy_bench;
@@ -66,11 +67,13 @@ pub(crate) use ple_late::LateRows;
 pub use ple_late::set_ple_early_reads;
 pub(crate) mod kv_stats;
 pub(crate) mod qsa_attn;
-pub(crate) mod slot_cache;
+pub use qsa_attn::DEFAULT_PASS_POSITIONS as QSA_PASS_POSITIONS;
 pub use qsa_attn::PromptKernel;
 #[cfg(feature = "cuda")]
 pub use qsa_attn::bench as qsa_bench;
 pub use qsa_attn::sel_dump as qsa_sel;
+pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
+pub(crate) mod slot_cache;
 #[cfg(test)]
 mod tests;
 pub mod tiny;
@@ -623,6 +626,30 @@ pub(crate) fn step_pools_new(g: &Group<'_>, kpool: usize) -> usize {
     }
 }
 
+/// The layer whose block input a draft model's capture of layer `il` (of `n_layer`) is: the
+/// next one (vLLM's `block_input` tap at aux layer `il + 1`, #1373), `None` for the last
+/// layer (the final mixer's output). `LEGION_DEBUG_QWEN4_TAP_OWN=1`: layer `il`'s own block
+/// input (a probe of the tap's offset).
+fn tap_block(il: usize, n_layer: usize) -> Option<usize> {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OWN.get_or_init(|| std::env::var("LEGION_DEBUG_QWEN4_TAP_OWN").is_ok_and(|v| v == "1")) {
+        return Some(il);
+    }
+    (il + 1 < n_layer).then_some(il + 1)
+}
+
+/// Whether `--tp-overlap` may run a step's split layers in two micro-batches with this
+/// rank's draft-model `taps` requested, `draft_taps` telling whether any rank's steps capture
+/// them ([`crate::tp_net::micro::draft_taps`]): only when neither does, as the micro-batched
+/// layers do not hand their block inputs out (#1373). Without `--tp-draft-split` only rank 0
+/// holds the draft model and requests taps, so its own `taps` alone would split the
+/// followers' steps but not rank 0's and the ranks' exchanges would differ; `draft_taps`
+/// comes from the config every rank shares, so every rank makes the same choice. Steps of
+/// servers without a block drafter (MTP's capture, plain steps) keep the micro-batches.
+fn micro_with_taps(taps: &[usize], draft_taps: bool) -> bool {
+    taps.is_empty() && !draft_taps
+}
+
 /// The per-layer embedding's conv history at a prompt group's captures
 /// ([`crate::model::core::capture`]): the `hist` inputs of `x` (`[width, n_tok, ..]`) before
 /// each, into its saved slot.
@@ -1046,6 +1073,22 @@ impl Model {
                 )
             };
             let xn = ctx.reshape_2d(xn, e * hc.n, n);
+            // One token on a GB10, Q8_0 mixer weights: Legion's matvecs, ggml's bits (#1228).
+            if let Some(r) = self.hc_mix_mv1(ctx, xn, prefix, inject, fused)? {
+                return Ok(r);
+            }
+            // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
+            // matmul of the weight they were split from, each part's rows with its own bits.
+            // (Not where ggml's chain would read the parts' strided rows, `--hc-chain-ggml`.)
+            if inject
+                && hc_chain::takes_merged(hc_chain::on_gpu(w("up")?), n)
+                && let Some(&[lo, inj]) = self
+                    .mm_merged(ctx, &[w("down")?, w("inject")?], xn, None)
+                    .as_deref()
+            {
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, Some(inj)));
+            }
             let inject = if inject {
                 Some(ctx.mul_mat(w("inject")?, xn))
             } else {
@@ -1054,6 +1097,51 @@ impl Model {
             (xn, inject)
         };
         Ok((self.hc_mix_tail(ctx, xn, None, prefix, fused, n)?, inject))
+    }
+
+    /// The mixer after its norm at a one-token step on a GB10 with Q8_0 weights, on
+    /// [`hc_mv1`]'s ops (#1228): the down projection with the gate's activation (and a GGUF's
+    /// merged inject rows) as one matvec, then the up projection and the gated mix as one where
+    /// they fit. `(mixed, inject)` as [`Self::hc_mix`]; `None`: the step or weights do not fit.
+    fn hc_mix_mv1<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        prefix: &str,
+        inject: bool,
+        fused: bool,
+    ) -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, ModelError> {
+        // Not with `--hc-chain-ggml`: the down op applies the gate's scale and SiLU itself, and
+        // that switch asks for ggml's.
+        if !hc_mv1::enabled() || !hc_chain::on() || xn.ne()[1] != 1 {
+            return Ok(None);
+        }
+        let hc = self.qwen4().hc.n;
+        let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
+        let (down, up) = (w("down")?, w("up")?);
+        let rank = down.ne()[1];
+        let wd = if inject {
+            match self.merged_weight(&[down, w("inject")?]) {
+                Some(j) => j,
+                None => return Ok(None),
+            }
+        } else {
+            down
+        };
+        if !hc_mv1::down_fits(wd, rank, xn) {
+            return Ok(None);
+        }
+        let scale = 1.0 / hc as f32;
+        let r = hc_mv1::down(ctx, wd, xn, rank, scale);
+        let (rows, nb1) = (wd.ne()[1], r.nb()[1]);
+        let lo = ctx.view_2d(r, [rank, 1], nb1, 0);
+        let inj = inject.then(|| ctx.view_2d(r, [rows - rank, 1], nb1, rank as usize * 4));
+        let mixed = if fused && hc_mv1::up_mix_fits(up, lo, xn, hc) {
+            hc_mv1::up_mix(ctx, up, lo, xn, hc, scale)
+        } else {
+            self.hc_mix_up(ctx, xn, lo, prefix, fused, 1)?
+        };
+        Ok(Some((mixed, inj)))
     }
 
     /// The mixer after its norm: from the normed streams `xn` (`[n_embd · hc, n]`), the
@@ -1070,9 +1158,7 @@ impl Model {
         fused: bool,
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
-        let hp = &self.hp;
         let hc = &self.qwen4().hc;
-        let e = hp.n_embd;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let lo = match lo {
             Some(lo) => lo,
@@ -1085,6 +1171,23 @@ impl Model {
             None => ctx.mul_mat(w("down")?, xn),
         };
         let lo = hc_chain::lo_act(ctx, lo, 1.0 / hc.n as f32, hc_chain::on_gpu(w("up")?));
+        self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
+    }
+
+    /// The mixer after its low-rank gate's activation `lo` (`silu(down · xn / hc)`): the up
+    /// projection and the gated mix of the streams `xn` into `[n_embd, n]`.
+    fn hc_mix_up<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        lo: Tensor<'a>,
+        prefix: &str,
+        fused: bool,
+        n: i64,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let hc = &self.qwen4().hc;
+        let e = self.hp.n_embd;
+        let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         // On a GB10, the up matmul and the gated mix as one op: ggml's bits (#526).
         if fused && hc_up_mix::fits(w("up")?, lo, xn, hc.n) {
             let mixed = hc_up_mix::up_mix(ctx, w("up")?, lo, xn, hc.n, 1.0 / hc.n as f32);
@@ -1205,8 +1308,9 @@ impl Model {
                 && hc_up_mix::rebuild()
                 && hc_up_mix::fits_up_bf16(up, n, hc_n)
                 && hc_norm::rebuild_xnb_fits(res.ne()[0], hc_n, inj.ne()[1], n);
-            // (The BF16-stream kernels, `hc_post_norm_b16_kernel`, take 2560-wide streams only.)
-            let streams16 = bf16 && xnb_rebuilt && res.ne()[0] == 2560;
+            // (The BF16-stream kernels, `hc_post_norm_b16_kernel`, take 2560- and, #1375,
+            // 2048-wide streams.)
+            let streams16 = bf16 && xnb_rebuilt && hc_norm::REG_WIDTHS.contains(&res.ne()[0]);
             let res = if streams16 { res } else { f32_streams(res) };
             // On a V100, the gated mix as one op that also writes the block input as F16, the
             // operand ggml-cuda's cuBLAS GEMMs convert it to in each of its Q8_0 projections, so
@@ -1429,6 +1533,12 @@ impl Model {
         if hc_chain::combine_fits(out, res, inject, gpu) {
             return hc_chain::combine(ctx, out, res, inject);
         }
+        // (ggml-cuda's scale reads a flat array: a strided inject made contiguous first.)
+        let inject = if inject.is_contiguous() {
+            inject
+        } else {
+            ctx.cont(inject)
+        };
         let w = ctx.scale(ctx.sigmoid(ctx.scale(inject, 1.0 / hc as f32)), 2.0);
         ctx.hc_post(out, res, w)
     }
@@ -1438,14 +1548,19 @@ impl Model {
     /// only and the result is the final mixer's output for those rows (`[n_embd, n_out]`);
     /// without, the residual streams. With `capture`, the last layer runs on every row and the
     /// second result is the residual streams of all of them, `[n_embd × hc, n]` (what an MTP
-    /// head reads), before the output rows are cropped.
+    /// head reads), before the output rows are cropped. The third is a draft model's `taps`
+    /// (layers `il`, see [`Qwen4Params`]'s `layers`): layer `il + 1`'s block input for every row, or
+    /// for the last layer the final mixer's output for every row, `[n_embd, n]` F32 each, in
+    /// the order of `taps`. With the last layer among them, that layer runs on every row too.
+    #[allow(clippy::type_complexity)]
     fn hc_layers<'a>(
         &'a self,
         pass: &Pass<'a>,
         x: Tensor<'a>,
         capture: bool,
+        taps: &[usize],
         layers: std::ops::Range<usize>,
-    ) -> Result<(Tensor<'a>, Option<Tensor<'a>>), ModelError> {
+    ) -> Result<(Tensor<'a>, Option<Tensor<'a>>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
         let hp = &self.hp;
         let q4 = self.qwen4();
@@ -1459,6 +1574,17 @@ impl Model {
             ctx.reshape_3d(x, e, hc.n, n)
         };
         let last = layers.end == hp.n_layer;
+        // A draft model's taps: the block inputs this stage computes, then the final mixer's.
+        let final_tap = last && taps.iter().any(|&t| tap_block(t, hp.n_layer).is_none());
+        let mut tapped: Vec<(usize, Tensor<'a>)> = Vec::with_capacity(taps.len());
+        let as_tap = |t: Tensor<'a>| {
+            let t = if t.ty() == types::F32 {
+                t
+            } else {
+                ctx.cast(t, types::F32)
+            };
+            if t.is_contiguous() { t } else { ctx.cont(t) }
+        };
         // A block's output waits to be combined into the streams until the next mixer, which
         // does both in one op on a GPU (see `hc_mix_after`).
         let mut pending: Option<(Tensor<'a>, Tensor<'a>)> = None;
@@ -1552,7 +1678,10 @@ impl Model {
                 res = ctx.reshape_3d(flat, e, hc.n, m);
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
-                micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
+                let draft_taps = sp.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
+                if micro_with_taps(taps, draft_taps) {
+                    micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
+                }
             }
             if let Some(st) = micro.as_mut() {
                 self.micro_layer(pass, il, st)?;
@@ -1568,6 +1697,11 @@ impl Model {
             } else {
                 gather_in(h, il, "attn_q.weight")
             };
+            for &t in taps {
+                if tap_block(t, hp.n_layer) == Some(il) {
+                    tapped.push((t, as_tap(h)));
+                }
+            }
             let mut attn = if hp.is_recurrent(il) {
                 self.delta_net(pass, il, h)?
             } else {
@@ -1575,6 +1709,7 @@ impl Model {
             };
             if il + 1 == hp.n_layer
                 && !capture
+                && !final_tap
                 && let Some(rows) = pass.out_rows
             {
                 // Everything below is per token: keep only the rows that produce logits.
@@ -1631,18 +1766,37 @@ impl Model {
             res = gather(res, &mut pending);
         }
         res = flush(res, &mut pending);
+        if final_tap {
+            // The final mixer over every row for the drafter; the logits keep their own mixer
+            // over the output rows below, so their bits do not depend on the tap.
+            let mixed = self.hc_mix(ctx, res, "output_hc", false, false)?.0;
+            tapped.push((hp.n_layer - 1, as_tap(mixed)));
+        }
+        if let Some(il) = taps.iter().find(|il| !tapped.iter().any(|(t, _)| t == *il)) {
+            // (A tap of a layer this stage does not run, or one the loop above skipped.)
+            return Err(ModelError::Unsupported(format!(
+                "a draft model's tap of layer {il} (the next layer's block input) in this step"
+            )));
+        }
+        tapped.sort_by_key(|(il, _)| taps.iter().position(|t| t == il));
         if !last {
-            return Ok((ctx.reshape_2d(res, e * hc.n, n), None));
+            return Ok((ctx.reshape_2d(res, e * hc.n, n), None, tapped));
         }
         let all = capture.then(|| ctx.reshape_2d(res, e * hc.n, n));
         if n_out == 0 {
-            return Ok((res, all));
+            return Ok((res, all, tapped));
         }
-        if capture && let Some(rows) = pass.out_rows {
+        if (capture || final_tap)
+            && let Some(rows) = pass.out_rows
+        {
             let flat = ctx.get_rows(ctx.reshape_2d(res, e * hc.n, n), rows);
             res = ctx.reshape_3d(flat, e, hc.n, n_out);
         }
-        Ok((self.hc_mix(ctx, res, "output_hc", false, false)?.0, all))
+        Ok((
+            self.hc_mix(ctx, res, "output_hc", false, false)?.0,
+            all,
+            tapped,
+        ))
     }
 
     /// Adds the per-layer n-gram embedding to the residual streams `res` in layer `il`.
@@ -1906,6 +2060,15 @@ impl Model {
         store.prefetch(&rows);
     }
 
+    /// Waits for the n-gram store's read-ahead still out and caches its rows
+    /// ([`crate::residency::lookup_table::LookupTable::settle_prefetched`]); nothing without
+    /// a store.
+    pub fn settle_ngram(&self) {
+        if let Some(store) = &self.ngram {
+            store.settle_prefetched();
+        }
+    }
+
     fn prefetch_ngram_for(&self, before: &[u32], tokens: &[u32], next: bool) {
         let ple = params(&self.hp).and_then(|p| p.ple.as_ref());
         let (Some(ple), Some(store)) = (ple, &self.ngram) else {
@@ -1951,12 +2114,15 @@ impl Model {
                 rec.push_tokens(slot, tokens)
             }
         });
-        // Rows read through a store (the SSD, on a GPU sharing the host's memory) wait for the
-        // step's compute when it asked for them late (`Self::set_ple_late`); their reads are
-        // issued now (`ple_late`).
+        // Rows read through a store from the SSD (its direct tier) wait for the step's compute
+        // when it asked for them late (`Self::set_ple_late`); their reads are issued now
+        // (`ple_late`). Rows the store holds in RAM are written now: splitting the step's launch
+        // at the n-gram input cost more than the copy (an RTX 4090, Qwen4-35B-A3B: ~1.4 ms of
+        // idle GPU per decode step at the split).
         let mut late = self.ple_late.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(store) = &self.ngram
             && late.0
+            && store.reads_disk()
         {
             late.1 = Some(LateRows::new(rows, store));
             return;
@@ -2958,8 +3124,13 @@ impl Arch for Qwen4Params {
         m.qsa_mask(pass, il, gi, iq, mask)
     }
 
-    /// The hyper-connection stack ([`Model::hc_layers`]); a capture is the residual streams
-    /// of the last layer, which is what the MTP head reads.
+    /// The hyper-connection stack ([`Model::hc_layers`]). For an MTP head (`pass.mtp`) a
+    /// capture is the residual streams of the last layer, which is what that head reads. For
+    /// a draft model (DFlash, #1373) a capture of layer `il` is the next layer's block input
+    /// (its attention mixer's output, after the per-layer embedding), and of the last layer
+    /// the final mixer's output, `[n_embd, n]` each: the `block_input` tap of vLLM's Qwen4Exp
+    /// (vllm#72364, its aux layer `il + 1`), which RadixArk's Qwen4-35B-A3B DFlash 2 drafter
+    /// reads.
     fn layers<'a>(
         &self,
         m: &'a Model,
@@ -2969,13 +3140,23 @@ impl Arch for Qwen4Params {
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let n_layer = m.hp.n_layer;
-        assert!(
-            capture.iter().all(|&il| il + 1 == n_layer),
-            "hyper-connection models capture the last layer only"
-        );
         let last = layers.end == n_layer;
-        let (out, all) = m.hc_layers(pass, x, last && !capture.is_empty(), layers)?;
-        Ok((out, all.map(|r| (n_layer - 1, r)).into_iter().collect()))
+        if pass.mtp {
+            assert!(
+                capture.iter().all(|&il| il + 1 == n_layer),
+                "an MTP head reads the last layer only"
+            );
+            let (out, all, _) = m.hc_layers(pass, x, last && !capture.is_empty(), &[], layers)?;
+            return Ok((out, all.map(|r| (n_layer - 1, r)).into_iter().collect()));
+        }
+        let (out, _, taps) = m.hc_layers(pass, x, false, capture, layers)?;
+        Ok((out, taps))
+    }
+
+    /// A draft model's capture of layer `il` is the next layer's block input
+    /// ([`Self::layers`]), of the last layer the final mixer's output.
+    fn capture_runs_in(&self, il: usize, n_layer: usize) -> usize {
+        tap_block(il, n_layer).unwrap_or(n_layer.saturating_sub(1))
     }
 
     /// The last layer ends in the final mixer over the output rows.
@@ -3006,9 +3187,5 @@ impl Arch for Qwen4Params {
         shape: &'a [GroupShape],
     ) -> Result<(Graph<'a>, MtpGraph<'a>), ModelError> {
         m.build_mtp_qwen4(ctx, kv, rec, shape)
-    }
-
-    fn external_drafters(&self) -> bool {
-        false
     }
 }

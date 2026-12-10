@@ -90,8 +90,8 @@ const MAX_RANK_BF16: i64 = 368;
 static KERNEL: AtomicI32 = AtomicI32::new(0);
 
 /// Forces the BF16 up-mix's kernel for the launches from now on (`legion hc-up-mix-bench`): 0
-/// the default (`up_mix_bf16_reg` at rank 320 and 512 tokens or more, else `up_mix_bf16`), 1
-/// `up_mix_bf16`, 2 `up_mix_bf16_reg` at any token count, 2 + 100 R its runs of R tiles a CTA
+/// the default (`up_mix_bf16_reg` at rank 320 or 256 and 512 tokens or more, else
+/// `up_mix_bf16`), 1 `up_mix_bf16`, 2 `up_mix_bf16_reg` at any token count, 2 + 100 R its runs of R tiles a CTA
 /// (`src/cuda/hc_up_mix.cu`). Every kernel adds the same products in the same order, so the
 /// same bits.
 #[doc(hidden)]

@@ -17,9 +17,9 @@
 //   mix.
 // BF16 up weights (the NVFP4 checkpoints, #836) take `lo_bf16` and `up_mix_bf16` instead
 // (sm80/hc_up_mix_bf16.cuh, on by default): the BF16 GEMM's m16n8k16 products in K order, then
-// the same mix, cuBLAS's sums at the mixer's shape. At rank 320 and 512 tokens or more
-// `up_mix_bf16_reg` (#1183) runs in its place: the same instructions per output, the up rows
-// held in registers and lo shared by the CTA's warps, so the mix streams its bytes near the
+// the same mix, cuBLAS's sums at the mixer's shape. At rank 320 (or 256, #1375) and 512 tokens
+// or more `up_mix_bf16_reg` (#1183) runs in its place: the same instructions per output, the up
+// rows held in registers and lo shared by the CTA's warps, so the mix streams its bytes near the
 // memory's rate.
 //
 // The same bits as ggml's two ops wherever ggml's MMQ computes each output tile in one CTA
@@ -178,6 +178,7 @@ bool mma_code() {
 // (each CTA's up rows loaded once) and single tiles were both slower. Below REG_MIN_N tokens
 // up_mix_bf16 is faster (the up rows are most of the bytes) and the default keeps it.
 constexpr int REG_KS     = 20;
+constexpr int REG_KS2    = 16;  // rank 256 (Qwen4-35B-A3B, #1375), the same form
 constexpr int REG_CG     = 2;
 constexpr int REG_TT     = 16;
 constexpr int REG_MINB   = 2;
@@ -226,12 +227,12 @@ template <typename Kernel> bool xs_pair(std::atomic<int8_t> * state, Kernel kern
 
 // One up_mix_bf16_reg launch of the form L1 / XS / LD: e / 32 column blocks times runs of `run`
 // tiles. False (nothing launched) when the kernel cannot have its shared memory.
-template <bool RB, bool S16, bool PRE, bool L1, bool XS, bool LD>
+template <int KS, bool RB, bool S16, bool PRE, bool L1, bool XS, bool LD>
 bool launch_reg_form(const legion_hc_up_mix & p, cudaStream_t s, int run, int opts) {
     constexpr int THREADS = REG_CG * HC * 32;
     constexpr int COLS    = REG_CG * ROWS;
-    constexpr int SMEM    = up_mix_bf16_reg_smem<REG_KS, REG_CG, REG_TT, RB, S16, PRE, XS>();
-    const auto    kernel  = up_mix_bf16_reg<REG_KS, REG_CG, REG_TT, REG_MINB, RB, S16, PRE, L1, XS, LD>;
+    constexpr int SMEM    = up_mix_bf16_reg_smem<KS, REG_CG, REG_TT, RB, S16, PRE, XS>();
+    const auto    kernel  = up_mix_bf16_reg<KS, REG_CG, REG_TT, REG_MINB, RB, S16, PRE, L1, XS, LD>;
     static std::atomic<int8_t> opt[GGML_CUDA_MAX_DEVICES];
     if (!legion_device::smem_opt_in(opt, kernel, SMEM)) {
         return false;
@@ -249,20 +250,20 @@ bool launch_reg_form(const legion_hc_up_mix & p, cudaStream_t s, int run, int op
     return true;
 }
 
-template <bool RB, bool S16, bool PRE, bool L1>
+template <int KS, bool RB, bool S16, bool PRE, bool L1>
 bool launch_reg_l1(const legion_hc_up_mix & p, cudaStream_t s, int run, int opts) {
     switch (opts & (REG_XS | REG_LD)) {
         // XS where two CTAs an SM fit with it (xs_pair), else the same form without it.
         case REG_XS | REG_LD:
-            return launch_reg_form<RB, S16, PRE, L1, true, true>(p, s, run, opts) ||
-                   launch_reg_form<RB, S16, PRE, L1, false, true>(p, s, run, opts & ~REG_XS);
+            return launch_reg_form<KS, RB, S16, PRE, L1, true, true>(p, s, run, opts) ||
+                   launch_reg_form<KS, RB, S16, PRE, L1, false, true>(p, s, run, opts & ~REG_XS);
         case REG_XS:
-            return launch_reg_form<RB, S16, PRE, L1, true, false>(p, s, run, opts) ||
-                   launch_reg_form<RB, S16, PRE, L1, false, false>(p, s, run, opts & ~REG_XS);
+            return launch_reg_form<KS, RB, S16, PRE, L1, true, false>(p, s, run, opts) ||
+                   launch_reg_form<KS, RB, S16, PRE, L1, false, false>(p, s, run, opts & ~REG_XS);
         case REG_LD:
-            return launch_reg_form<RB, S16, PRE, L1, false, true>(p, s, run, opts);
+            return launch_reg_form<KS, RB, S16, PRE, L1, false, true>(p, s, run, opts);
         default:
-            return launch_reg_form<RB, S16, PRE, L1, false, false>(p, s, run, opts);
+            return launch_reg_form<KS, RB, S16, PRE, L1, false, false>(p, s, run, opts);
     }
 }
 
@@ -275,33 +276,42 @@ bool xs_aligned(const legion_hc_up_mix & p) {
 
 // One up_mix_bf16_reg launch with p.reg_opts. False (nothing launched) when the kernel cannot
 // have its shared memory.
-template <bool RB, bool S16, bool PRE = false> bool launch_reg(const legion_hc_up_mix & p, cudaStream_t s, int run) {
+template <int KS, bool RB, bool S16, bool PRE = false>
+bool launch_reg(const legion_hc_up_mix & p, cudaStream_t s, int run) {
     // lo's copies through L1 on compute capability 12.x (#1176 r43: measured on the GB10 only)
     // unless p.kernel says L2 only (1000 to 1999), or on any GPU where it says L1 (2000 and up).
     const bool ca =
         p.kernel >= 2000 ||
-        (p.kernel < 1000 && legion_device::sm12x_device(up_mix_bf16_reg<REG_KS, REG_CG, REG_TT, REG_MINB, RB, S16, PRE>));
+        (p.kernel < 1000 && legion_device::sm12x_device(up_mix_bf16_reg<KS, REG_CG, REG_TT, REG_MINB, RB, S16, PRE>));
     int opts = p.reg_opts & REG_ALL;
     if ((opts & REG_XS) != 0 && !xs_aligned(p)) {
         opts &= ~REG_XS;
     }
-    return ca ? launch_reg_l1<RB, S16, PRE, true>(p, s, run, opts) : launch_reg_l1<RB, S16, PRE, false>(p, s, run, opts);
+    return ca ? launch_reg_l1<KS, RB, S16, PRE, true>(p, s, run, opts) :
+                launch_reg_l1<KS, RB, S16, PRE, false>(p, s, run, opts);
 }
 
 // The BF16 up-mix by p.kernel (see legion_hc_up_mix): up_mix_bf16_reg where the default or
 // kernel 2 takes it; false when up_mix_bf16 should run. Kernel 2 + 100 R: runs of R tiles
-// (`legion hc-up-mix-bench`).
+// (`legion hc-up-mix-bench`). Ranks REG_KS * 16 (320, Qwen3.8-Flash-Next) and REG_KS2 * 16
+// (256, Qwen4-35B-A3B, #1375).
+template <int KS> bool launch_bf16_reg_ks(const legion_hc_up_mix & p, cudaStream_t s, int r) {
+    const bool rb = p.res != nullptr, s16 = rb && p.res_bf16 != 0;
+    return s16                  ? launch_reg<KS, true, true>(p, s, r) :
+           p.pre_out != nullptr ? launch_reg<KS, true, false, true>(p, s, r) :
+           rb                   ? launch_reg<KS, true, false>(p, s, r) :
+                                  launch_reg<KS, false, false>(p, s, r);
+}
+
 bool launch_bf16_reg(const legion_hc_up_mix & p, cudaStream_t s) {
     const int k = p.kernel % 1000;  // 1000 / 2000 and up: the same kernel, lo through L2 / L1
-    if (k == 1 || p.rank != REG_KS * 16 || p.e % (REG_CG * ROWS) != 0 || (k == 0 && p.n < REG_MIN_N)) {
+    const bool ranked = p.rank == REG_KS * 16 || p.rank == REG_KS2 * 16;
+    if (k == 1 || !ranked || p.e % (REG_CG * ROWS) != 0 || (k == 0 && p.n < REG_MIN_N)) {
         return false;
     }
-    const bool rb = p.res != nullptr, s16 = rb && p.res_bf16 != 0;
-    const int  r  = k / 100 > 0 ? k / 100 : s16 ? REG_RUN_16 : REG_RUN;
-    const bool ok = s16                    ? launch_reg<true, true>(p, s, r) :
-                    p.pre_out != nullptr   ? launch_reg<true, false, true>(p, s, r) :
-                    rb                     ? launch_reg<true, false>(p, s, r) :
-                                             launch_reg<false, false>(p, s, r);
+    const bool s16 = p.res != nullptr && p.res_bf16 != 0;
+    const int  r   = k / 100 > 0 ? k / 100 : s16 ? REG_RUN_16 : REG_RUN;
+    const bool ok  = p.rank == REG_KS * 16 ? launch_bf16_reg_ks<REG_KS>(p, s, r) : launch_bf16_reg_ks<REG_KS2>(p, s, r);
     if (ok) {
         last_kernel.store((k % 100 == 2 ? k : 2) + p.kernel / 1000 * 1000, std::memory_order_relaxed);
     }

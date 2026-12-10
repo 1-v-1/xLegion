@@ -142,9 +142,19 @@ pub struct DflashOptions {
     /// DFlash with the target's output head: those rows as stored or as a 4-bit copy
     /// (`--spec-draft-lm-head`).
     pub lm_head: crate::spec::DraftLmHead,
+    /// `lm_head` `auto` means `q4` where the borrowed head is 16- or 32-bit ([`head::is_wide`]):
+    /// set by the engine on one integrated GPU (#1373), where the head is the biggest read of a
+    /// draft pass; else `auto` means `model`.
+    pub auto_q4_head: bool,
     /// DFlash 2: the batched draft pass attends every sequence in one flash attention per
     /// layer, over caches that share one pool (`--spec-draft-batched-attn`).
     pub batched_attn: bool,
+    /// DFlash 2: a round in which no sequence drafts holds its decoding sequences' take-ins
+    /// back, and the round that drafts next (or the [`HOLD_ROWS`]th held row) takes them in
+    /// first ([`DflashDrafter::hold`], #1373). The engine sets it for a qwen4exp target unless
+    /// `--spec-draft-hold-take-ins off`, and for other targets with `--spec-draft-hold-take-ins
+    /// on`.
+    pub hold_take_ins: bool,
     /// Tensor parallelism over machines: this rank's share of the drafter's FFN
     /// (`--tp-draft-split`); `None`: all of it.
     pub tp: Option<TpShare>,
@@ -195,7 +205,9 @@ impl Default for DflashOptions {
             weights: Default::default(),
             draft_vocab: 0,
             lm_head: Default::default(),
+            auto_q4_head: false,
             batched_attn: false,
+            hold_take_ins: false,
             tp: None,
         }
     }
@@ -246,6 +258,25 @@ pub struct DflashDrafter {
     /// Recorded after a queued take-in piece on `alloc` (0) or `draft_alloc` (1), made on first
     /// use; none on the CPU.
     piece_done: Vec<Event>,
+    /// Per sequence, the take-ins held back ([`Self::hold`]).
+    held: HashMap<SeqId, Held>,
+}
+
+/// A held sequence's rows reaching this many takes in every held row of the round
+/// ([`DflashDrafter::hold`]): one take-in graph per this many plain decode steps.
+pub const HOLD_ROWS: usize = 64;
+
+/// A sequence's take-ins held back ([`DflashDrafter::hold`]): its rows from position `start`
+/// on, per fused layer (in [`ModelDrafter::hidden_layers`]' order) `n_embd` floats a row.
+struct Held {
+    start: usize,
+    layers: Vec<Vec<f32>>,
+}
+
+impl Held {
+    fn rows(&self, n_embd: usize) -> usize {
+        self.layers.first().map_or(0, |l| l.len() / n_embd.max(1))
+    }
 }
 
 /// Most idle caches kept for the next sequences.
@@ -410,8 +441,20 @@ impl DflashDrafter {
         // `--spec-draft-vocab` / `--spec-draft-lm-head` cut down the target's head a DFlash
         // borrows; a drafter's own head (often a reduced vocabulary with `d2t`) and DSpark's
         // Markov head, which is as wide as the head, stay as they are.
-        let cut_head = opts.draft_vocab > 0 || opts.lm_head == crate::spec::DraftLmHead::Q4;
         let borrowed_head = flavor == Flavor::Dflash && !own("output.weight");
+        let lm_head = match opts.lm_head {
+            crate::spec::DraftLmHead::Auto
+                if opts.auto_q4_head && borrowed_head && head::is_wide(&target.model)? =>
+            {
+                tracing::info!(
+                    "the drafter scores its drafts with a 4-bit copy of the target's 16-bit \
+                     output head on this integrated GPU (--spec-draft-lm-head model: as stored)"
+                );
+                crate::spec::DraftLmHead::Q4
+            }
+            h => h,
+        };
+        let cut_head = opts.draft_vocab > 0 || lm_head == crate::spec::DraftLmHead::Q4;
         if cut_head && !borrowed_head {
             tracing::warn!(
                 "--spec-draft-vocab and --spec-draft-lm-head apply to a DFlash drafter that \
@@ -426,12 +469,7 @@ impl DflashDrafter {
                     buft,
                 )?);
             }
-            store.extend(head::load(
-                &target.model,
-                opts.draft_vocab,
-                opts.lm_head,
-                buft,
-            )?);
+            store.extend(head::load(&target.model, opts.draft_vocab, lm_head, buft)?);
         } else if !own("token_embd.weight") || !own("output.weight") {
             store.extend(load_from_gguf(
                 &target.model,
@@ -530,6 +568,7 @@ impl DflashDrafter {
             pipe: ingest_pipe(),
             direct: ingest_rows(),
             piece_done: Vec::new(),
+            held: HashMap::new(),
         })
     }
 
@@ -905,6 +944,24 @@ impl DflashDrafter {
             .iter()
             .filter(|r| r.max > 0 && !r.tokens.is_empty())
             .count();
+        if asking == 0 && self.holds(src) {
+            for r in batch.iter() {
+                self.cache_for(r.seq)?;
+            }
+            return self.hold_round(batch);
+        }
+        // Rows held before go in first, ahead of the round's own.
+        if !self.held.is_empty() {
+            for r in batch.iter() {
+                self.cache_for(r.seq)?;
+            }
+            let all: Vec<usize> = (0..batch.len()).collect();
+            let result = self.take_in_held(batch, &all);
+            if result.is_err() {
+                self.backend.synchronize();
+            }
+            result?;
+        }
         if self.model.selector().is_some() && asking > 0 {
             for r in batch.iter() {
                 self.cache_for(r.seq)?;
@@ -930,6 +987,121 @@ impl DflashDrafter {
             self.backend.synchronize();
         }
         Ok(())
+    }
+
+    /// Whether a round in which no sequence drafts holds its take-ins back ([`Self::hold`]):
+    /// with the step's rows on the host.
+    fn holds(&self, src: Src<'_>) -> bool {
+        self.holds_take_ins() && matches!(src, Src::Host)
+    }
+
+    /// A round in which no sequence drafts ([`Self::holds`]): a request of a decode step's few
+    /// rows (at most a block) is held back ([`Self::hold`]), any other (a prompt chunk) taken
+    /// in now, after its held rows. Once a sequence holds [`HOLD_ROWS`] rows, the held rows of
+    /// every sequence of the round go in, in one graph where they fit one.
+    fn hold_round(&mut self, batch: &[DraftRequest<'_>]) -> Result<(), String> {
+        let few = self.model.cfg.block_size;
+        let mut full = false;
+        let mut now = Vec::new();
+        for (i, r) in batch.iter().enumerate() {
+            if r.ran == 0 {
+                continue;
+            }
+            if r.ran <= few {
+                full |= self.hold(r)? >= HOLD_ROWS;
+            } else {
+                now.push(i);
+            }
+        }
+        let flush: Vec<usize> = if full {
+            (0..batch.len()).collect()
+        } else {
+            now.clone()
+        };
+        self.take_in_held(batch, &flush)?;
+        now.into_iter()
+            .try_for_each(|i| self.ingest(&batch[i], i, Src::Host))
+    }
+
+    /// Holds request `r`'s rows (host) back instead of taking them in (#1373): plain decode
+    /// steps' take-ins wait for the next round that drafts, which takes them in first
+    /// ([`Self::take_in_held`]), or for [`HOLD_ROWS`] of them. Every position's take-in depends
+    /// only on its own row (the fused layers' features and their keys and values), so the
+    /// cache gets the same positions as taking each step in at once. A drafter that sits idle
+    /// while the depth policy drafts nothing (many users) costs nothing per step. Returns the
+    /// rows the sequence holds now.
+    fn hold(&mut self, r: &DraftRequest<'_>) -> Result<usize, String> {
+        self.check_hidden(r, 0, Src::Host)?;
+        let n_embd = self.n_embd;
+        // Rows held before: kept up to `r.start` (rows past it were rolled back), or taken in
+        // first if positions are missing between them and `r`'s.
+        let gap = match self.held.get_mut(&r.seq) {
+            Some(h) if r.start > h.start + h.rows(n_embd) => true,
+            Some(h) if r.start >= h.start => {
+                let keep = (r.start - h.start) * n_embd;
+                h.layers.iter_mut().for_each(|l| l.truncate(keep));
+                false
+            }
+            Some(_) => {
+                self.held.remove(&r.seq);
+                false
+            }
+            None => false,
+        };
+        if gap {
+            self.take_in_held(std::slice::from_ref(r), &[0])?;
+        }
+        let h = self.held.entry(r.seq).or_insert_with(|| Held {
+            start: r.start,
+            layers: vec![Vec::new(); r.hidden.len()],
+        });
+        if h.rows(n_embd) == 0 {
+            h.start = r.start;
+        }
+        for (l, rows) in h.layers.iter_mut().zip(&r.hidden) {
+            l.extend_from_slice(rows);
+        }
+        Ok(h.rows(n_embd))
+    }
+
+    /// Takes in the rows held for the requests `pick` of `batch` ([`Self::hold`]), before any
+    /// of theirs: in one graph where they fit one ([`Self::ingest_all`]). Waits for it, so that
+    /// the next take-in may reuse its allocator.
+    fn take_in_held(&mut self, batch: &[DraftRequest<'_>], pick: &[usize]) -> Result<(), String> {
+        let n_embd = self.n_embd;
+        let mut held: Vec<(usize, Held)> = Vec::new();
+        for &i in pick {
+            if let Some(h) = self.held.remove(&batch[i].seq)
+                && h.rows(n_embd) > 0
+            {
+                held.push((i, h));
+            }
+        }
+        if held.is_empty() {
+            return Ok(());
+        }
+        let mut outs: Vec<Draft> = held.iter().map(|_| Draft::default()).collect();
+        let reqs: Vec<DraftRequest<'_>> = (held.iter().zip(outs.iter_mut()))
+            .map(|((i, h), out)| DraftRequest {
+                seq: batch[*i].seq,
+                tokens: batch[*i].tokens,
+                start: h.start,
+                ran: h.rows(n_embd),
+                hidden: h.layers.iter().map(Vec::as_slice).collect(),
+                max: 0,
+                out,
+            })
+            .collect();
+        let t0 = Instant::now();
+        let result = self.ingest_all(&reqs, Src::Host);
+        self.backend.synchronize();
+        tracing::debug!(
+            seqs = reqs.len(),
+            rows = reqs.iter().map(|r| r.ran).sum::<usize>(),
+            ms = t0.elapsed().as_secs_f64() * 1e3,
+            "dflash held take-ins"
+        );
+        result
     }
 
     /// DFlash 2: the drafts of every sequence of `batch` that asks for some, from one pass over
@@ -1367,6 +1539,7 @@ impl ModelDrafter for DflashDrafter {
     }
 
     fn release(&mut self, seq: SeqId) {
+        self.held.remove(&seq);
         let Some(c) = self.caches.remove(&seq) else {
             return;
         };
@@ -1385,6 +1558,11 @@ impl ModelDrafter for DflashDrafter {
     /// DFlash 2 runs the whole block whatever the depth.
     fn block_drafts(&self) -> Option<usize> {
         self.model.cfg.v2.is_some().then(|| self.max_drafts())
+    }
+
+    /// DFlash 2 on one machine with [`DflashOptions::hold_take_ins`] ([`Self::hold`]).
+    fn holds_take_ins(&self) -> bool {
+        self.opts.hold_take_ins && self.opts.tp.is_none() && self.model.selector().is_some()
     }
 
     /// A lone request takes in its rows from [`ingest_from`] on (`step` runs [`Self::ingest`]

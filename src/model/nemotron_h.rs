@@ -714,6 +714,7 @@ impl Model {
             n,
             exclusive: false,
             split: None,
+            mtp: false,
         };
         // No RoPE reads the positions; keep them in the graph so the input gets memory.
         pass.graph.borrow_mut().expand(inputs.pos);

@@ -22,6 +22,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ggml::Backend;
@@ -153,6 +154,21 @@ enum Tower {
     Gpu(crate::vision::GpuEncoder),
 }
 
+/// Set when a load puts a vision tower on a GPU; [`super::LmEngine::load`] clears it before a
+/// load and retries with the CPU tower only if the failed load had a GPU tower (a text-only
+/// checkpoint or a tower the GPU kernels don't take gains nothing from a second load).
+static ON_GPU: AtomicBool = AtomicBool::new(false);
+
+/// Clears the GPU-tower note before a load.
+pub(super) fn clear_placed_on_gpu() {
+    ON_GPU.store(false, Ordering::Relaxed);
+}
+
+/// Whether a vision tower went on a GPU since [`clear_placed_on_gpu`].
+pub(super) fn placed_on_gpu() -> bool {
+    ON_GPU.load(Ordering::Relaxed)
+}
+
 impl Tower {
     fn config(&self) -> &EncoderConfig {
         match self {
@@ -174,6 +190,7 @@ impl Tower {
     }
 
     /// The CPU tower `enc`, or its weights on CUDA device `gpu` when the kernels take it.
+    /// Notes a GPU tower for [`placed_on_gpu`].
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
     fn place(enc: Encoder, gpu: Option<usize>) -> Self {
         #[cfg(feature = "cuda")]
@@ -181,7 +198,10 @@ impl Tower {
             let cpu_only = std::env::var_os("LEGION_DEBUG_VISION_CPU").is_some_and(|v| v == "1");
             if let Some(dev) = gpu.filter(|_| !cpu_only) {
                 match crate::vision::GpuEncoder::new(&enc, dev) {
-                    Ok(Some(g)) => return Tower::Gpu(g),
+                    Ok(Some(g)) => {
+                        ON_GPU.store(true, Ordering::Relaxed);
+                        return Tower::Gpu(g);
+                    }
                     Ok(None) => tracing::info!(
                         device = dev,
                         "vision: the GPU tower does not take this device or tower; it runs on \

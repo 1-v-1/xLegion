@@ -1,7 +1,7 @@
 // hc_down.cu, sm_80 and newer: the mixer's down GEMM with its B operand rebuilt from the BF16
 // streams (cp.async staging, ldmatrix, m16n8k16 BF16 products with F32 sums).
-// - one CTA of 16 warps per 32 * NT tokens and all HD_M rows: warp w takes rows
-//   (w % 4) * HD_M / 4 and tokens (w / 4) * 8 * NT;
+// - one CTA of 16 warps per 32 * NT tokens and all HM rows (HD_M or HD_M2): warp w takes rows
+//   (w % 4) * HM / 4 and tokens (w / 4) * 8 * NT;
 // - the weights' rows, the streams' token rows (rows past n repeat the last token's, never
 //   stored) and gamma go through HD_STAGES shared-memory stages of HD_BK k values (64-byte
 //   rows, 16-byte chunks swizzled by hd_swz);
@@ -59,19 +59,19 @@ __device__ __forceinline__ uint32_t hd_rebuild(uint32_t v, float s, float2 g) {
 }
 #endif
 
-// Grid ceil(n / (32 * NT)), HD_THREADS threads, hd_smem(NT) bytes of dynamic shared memory.
-// m == HD_M, k a multiple of HD_BK, e a multiple of HD_BK dividing k.
-template <int NT>
+// Grid ceil(n / (32 * NT)), HD_THREADS threads, hd_smem(NT, HM) bytes of dynamic shared memory.
+// m == HM, k a multiple of HD_BK, e a multiple of HD_BK dividing k.
+template <int NT, int HM = HD_M>
 __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_down p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int CPR = HD_BK / 8;               // 16-byte chunks a row (4: hd_swz's rows)
-    constexpr int MI = HD_M / 64;                // 16-row tiles of a warp (HD_M / 4 rows)
+    constexpr int MI = HM / 64;                  // 16-row tiles of a warp (HM / 4 rows)
     constexpr int NC = 32 * NT;                  // tokens of the CTA
-    constexpr int A_CH = HD_M * CPR;             // the weights' chunks a stage
+    constexpr int A_CH = HM * CPR;               // the weights' chunks a stage
     constexpr int B_CH = NC * CPR;               // the streams' chunks a stage
     constexpr int G_CH = HD_BK / 4;              // gamma's chunks a stage
     constexpr int STAGE = A_CH + B_CH + G_CH;    // 16-byte chunks a stage
-    static_assert(HD_M % 64 == 0 && CPR == 4, "tile");
+    static_assert(HM % 64 == 0 && CPR == 4, "tile");
     extern __shared__ __align__(16) uint4 hd_sm[];
     const int t = threadIdx.x, lane = t % 32, warp = t / 32;
     const int wm = warp % 4, wn = warp / 4;
@@ -180,7 +180,7 @@ __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_do
 #pragma unroll
             for (int i = 0; i < MI; i++) {
                 uint32_t a[4];
-                const int r = wm * (HD_M / 4) + i * 16 + lane % 16;
+                const int r = wm * (HM / 4) + i * 16 + lane % 16;
                 hd_ldsm_x4(a, ws + hd_swz(r, kk * 2 + lane / 16));
 #pragma unroll
                 for (int j = 0; j < NT; j++) {
@@ -201,7 +201,7 @@ __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_do
             for (int j = 0; j < NT; j++) {
 #pragma unroll
                 for (int l = 0; l < 4; l++) {
-                    const int row = wm * (HD_M / 4) + i * 16 + g + (l >> 1) * 8;
+                    const int row = wm * (HM / 4) + i * 16 + g + (l >> 1) * 8;
                     const int tok = n0 + wn * 8 * NT + j * 8 + 2 * q + (l & 1);
                     if (tok < p.n) {
                         const float v = legion_hc_lo_act(acc[i][j][l], p.act_scale, p.act_bias);
@@ -218,7 +218,7 @@ __global__ void __launch_bounds__(HD_THREADS, 1) hc_down_gemm(const legion_hc_do
         for (int j = 0; j < NT; j++) {
 #pragma unroll
             for (int l = 0; l < 4; l++) {
-                const int row = wm * (HD_M / 4) + i * 16 + g + (l >> 1) * 8;
+                const int row = wm * (HM / 4) + i * 16 + g + (l >> 1) * 8;
                 const int tok = n0 + wn * 8 * NT + j * 8 + 2 * q + (l & 1);
                 if (tok < p.n) {
                     p.dst[(int64_t) tok * p.dst_ld + row] = acc[i][j][l];

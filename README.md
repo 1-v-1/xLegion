@@ -219,6 +219,7 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 | Legion | [NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | none ²³ | 37-38 | 113.3 | 264.0 | 4,272 | 4,455 | 4,067 |
 | vLLM 0.35.0rc1 ²⁴ | NVFP4 | none | 40-41 | 120.3 | 283.1 | 4,606 | 4,859 | 5,324 |
 | Legion | NVFP4 | MTP ²⁵ | **57-69** | **132.4** | 262.4 | 4,077 | **4,372** | 3,990 |
+| Legion | NVFP4 | DFlash 2 ²⁸ | **61-113** | **139.2** | 287.6 | 4,231 | 4,424 | 4,042 |
 | vLLM 0.35.0rc1 ²⁴ | NVFP4 | MTP n=2 | 54-66 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 |
 | Legion | [Q5_K_M GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) | none ²⁷ | **54-55** | **116.8** | **224.2** | **3,146** | **3,154** | **2,963** |
 | llama.cpp b12062 | Q5_K_M GGUF | none ²⁷ | 51-53 | 105.2 | 177.6 | 2,119 | 2,051 | 1,853 |
@@ -236,7 +237,7 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 
 | RAM | Engine | Weights | Drafting | Decode, 1 user | Prefill 8K | 32K |
 |---|---|---|---|--:|--:|--:|
-| ~120 GB DDR5-4800 | Legion | Q5_K_M GGUF | MTP ²² | 144-152 | 5,803 | 6,591 |
+| ~120 GB DDR5-4800 | Legion | Q5_K_M GGUF | MTP ²² | 171-184 | 6,778 | 7,210 |
 
 ### Muse Glimmer 30B
 
@@ -299,7 +300,7 @@ llama.cpp row yet.
 ²¹ The repo's own DFlash drafter, `dflash-kquant.gguf` (see the run command). Greedy text can differ from the row
 without drafting at near ties (the verify steps run the batched matmuls). 16 users are faster without it.
 
-²² One RTX 4090 (24 GB, desktop session on it) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~7,800 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table read from the SSD (all automatic). The file's own MTP layer (`--spec mtp`), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-06); prefill one request each, tok/s to the first token. No other engine measured yet.
+²² One RTX 4090 (24 GB, desktop session on it) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~7,800 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table in RAM (all automatic). The file's own MTP layer (`--spec mtp`, drafting with a 4-bit copy of the first 65,536 output-head rows), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-09); prefill one request each, tok/s to the first token. No other engine measured yet.
 
 ²³ This section's client, the same for both engines (16 sequences, prefix caching off, thinking off): 1 user is three
 greedy chats of 384 tokens, 4 and 16 users the total over two rounds of 256-token essays, prefill one request each of
@@ -329,6 +330,14 @@ accepted length 1.7-2.3 at 1 user and 2.1 at 4 users, no drafting at 16 users; w
 110.7, 241.0, 2,900, 3,063, 2,908. llama.cpp drafts with the file's own MTP layer (`--spec-type draft-mtp`, 29-53% of
 drafts accepted). Legion 2026-12-09 (one server without drafting, the mean of two with MTP), llama.cpp 2026-12-07
 (two servers each).
+
+²⁸ [RadixArk's DFlash 2 drafter](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (5 layers, blocks of 8),
+`--spec dflash` with the default adaptive depth (see the run command), 2026-12-09, this section's client. On one GB10
+the drafter scores its drafts with a 4-bit copy of the BF16 output head and keeps drafting past 8 users where the
+depth policy finds it pays (#1373, qwen4exp targets' defaults). Mean accepted length 3.3 at 1 user (up to 7 drafts),
+2.0-2.1 at 4 and 16 users. Greedy text differs from the row without drafting after 200-250 characters (the verify
+steps round differently) and is the same with the adaptive depth, and (measured before #1373) `--deterministic` and
+`--deterministic --spec-k 3`. vLLM cannot run this drafter for this model yet.
 
 Measured 2026-10-20 to 2026-12-09. Each new speed record is added here.
 

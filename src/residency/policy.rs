@@ -244,6 +244,53 @@ impl LayerSlots {
         out
     }
 
+    /// [`Self::refill`] of the same experts, each placed where `prev` (per slot, the expert
+    /// its bytes still hold) has it if that slot is empty, the others in the empty slots left
+    /// in order (#1369: a lean lend's slot tails kept their bytes, and those copies can go).
+    pub fn refill_placed(&mut self, experts: &[u32], prev: &[Option<u32>]) -> Vec<(u32, u32)> {
+        let free = (0..self.limit)
+            .filter(|&s| self.slots[s] == Slot::Empty)
+            .count();
+        let mut chosen: Vec<u32> = Vec::with_capacity(free);
+        for &e in experts {
+            if chosen.len() == free {
+                break;
+            }
+            if self.slot_of[e as usize].is_none() && !chosen.contains(&e) {
+                chosen.push(e);
+            }
+        }
+        let mut out = Vec::with_capacity(chosen.len());
+        let mut rest = Vec::new();
+        for e in chosen {
+            let at = (prev.iter().take(self.limit))
+                .position(|p| *p == Some(e))
+                .filter(|&s| self.slots[s] == Slot::Empty);
+            match at {
+                Some(s) => {
+                    self.slots[s] = Slot::Filling(e);
+                    self.slot_of[e as usize] = Some(s as u32);
+                    out.push((s as u32, e));
+                }
+                None => rest.push(e),
+            }
+        }
+        let mut s = 0;
+        for e in rest {
+            while s < self.limit && self.slots[s] != Slot::Empty {
+                s += 1;
+            }
+            if s == self.limit {
+                break;
+            }
+            self.slots[s] = Slot::Filling(e);
+            self.slot_of[e as usize] = Some(s as u32);
+            out.push((s as u32, e));
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// Slots holding a ready expert.
     pub fn ready_count(&self) -> usize {
         self.slots

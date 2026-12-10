@@ -21,6 +21,20 @@ legion serve \
 
 Without drafting: the same without `--spec mtp`.
 
+### Images
+
+Add the vision projector from the same Hugging Face repo:
+
+```sh
+  --mmproj mmproj-Qwen4-35B-A3B-BF16.gguf
+```
+
+Requests may then carry images, and `/v1/models` lists `vision`. The tower (27 blocks, 1152 wide, BF16 in the file)
+runs on the GPU (2026-12-09): a 1024 × 768 image (768 image tokens, an 816-token request) encodes in 0.36 s and its
+first token comes 0.71 s after the request; sent again, its rows come from a cache (TTFT 0.34 s). Smaller images
+encode in 0.04-0.16 s (TTFT 0.23-0.42 s). With thinking on, the reasoning and the answer come back split. The
+tested 8K-prompt reply was the same with and without `--mmproj`.
+
 ## llama.cpp
 
 b12062 (upstream `29c720e`), a stock CUDA build for `sm_121a`. That build does not know this GGUF's pre-tokenizer
@@ -67,6 +81,7 @@ llama.cpp (2026-12-07, two servers each, the median): without drafting 52.2 (50.
 - `--ctx-size` (`131072`): Maximum tokens per sequence (prompt plus output). The KV cache is shared, so short requests do not reserve it.
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
 - `--spec` (`mtp`): Speculative decoding with the model's own multi-token-prediction layer, read from the same file. The draft depth follows the measured step times. Every draft is verified by the full model.
+- `--mmproj` (`mmproj-Qwen4-35B-A3B-BF16.gguf`, opt-in above): The vision projector (`qwen3vl_merger`), so requests may carry images. Loading it does not change text-only requests.
 
 ## Optional
 

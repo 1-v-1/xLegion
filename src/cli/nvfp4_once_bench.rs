@@ -8,11 +8,22 @@ use legion::model::core::nvfp4_once::bench::{self, Config};
 
 #[derive(Args)]
 pub struct Nvfp4OnceBenchArgs {
-    /// Tokens per step, comma separated (2-8).
+    /// Tokens per step, comma separated (1-8; 1: the one-token kernels, #1241, labelled with the
+    /// kernels launched: half warps only on rows of at most 8 blocks of 64).
     #[arg(long, value_delimiter = ',')]
     toks: Vec<usize>,
-    /// Pools the tokens pick their 10 experts from, comma separated (10: every token the same
-    /// experts).
+    /// The model's width: gate and up `[k, m]`, down `[m, k]` (Flash-Next's 2560 by default;
+    /// Qwen4-35B-A3B: 2048).
+    #[arg(long, default_value_t = 2560)]
+    k: usize,
+    /// The experts' width (Flash-Next's 640 by default; Qwen4-35B-A3B: 512).
+    #[arg(long, default_value_t = 640)]
+    m: usize,
+    /// Experts each token picks (Flash-Next's 10 by default; Qwen4-35B-A3B: 8).
+    #[arg(long, default_value_t = 10)]
+    used: usize,
+    /// Pools the tokens pick their `--used` experts from, comma separated (a pool equal to
+    /// `--used` gives every token the same experts; smaller pools count as `--used`).
     #[arg(long, value_delimiter = ',')]
     pools: Vec<usize>,
     /// Layers, each with its own expert stack.
@@ -39,8 +50,13 @@ pub struct Nvfp4OnceBenchArgs {
 }
 
 pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
+    check(&args)?;
+    let (k, m) = (args.k, args.m);
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
+        k: args.k,
+        m: args.m,
+        n_used: args.used,
         layers: args.layers,
         n_expert: args.experts,
         rounds: args.rounds,
@@ -95,7 +111,7 @@ pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
     }
     // The nodes ggml's allocator placed over the input (once per step size and graph).
     for r in &rows {
-        if r.variant == "ggml" || r.variant == bench::variant_names()[1] {
+        if r.variant == "ggml" || r.variant == bench::variant_names(r.n_tok, k, m)[1] {
             let graph = if r.variant == "ggml" { "ggml" } else { "once" };
             let over = if r.over_input.is_empty() {
                 "none".to_string()
@@ -110,5 +126,59 @@ pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
     }
     anyhow::ensure!(bad == 0, "{bad} variants differ from ggml's bits");
     println!("all bits equal to ggml's mul_mat_id");
+    Ok(())
+}
+
+/// Rejects shapes the ops' kernels cannot take before anything runs on the GPU: the bench builds
+/// `swiglu_id` and `mul_mat_id` directly, past the shape checks the model's graphs go through.
+fn check(args: &Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
+    use legion::model::core::nvfp4_once::{MAX_PAIRS, MAX_TOKENS, SCRATCH_BLOCKS};
+    anyhow::ensure!(args.used > 0, "--used must be at least 1");
+    anyhow::ensure!(
+        args.used <= args.experts,
+        "--used {} is more than --experts {}",
+        args.used,
+        args.experts
+    );
+    for (name, width) in [("--k", args.k), ("--m", args.m)] {
+        anyhow::ensure!(
+            width > 0 && width.is_multiple_of(64),
+            "{name} {width} must be a positive multiple of 64 (NVFP4 rows)"
+        );
+    }
+    let toks = if args.toks.is_empty() {
+        bench::Config::default().toks
+    } else {
+        args.toks.clone()
+    };
+    for n in toks {
+        anyhow::ensure!(
+            (1..=MAX_TOKENS as usize).contains(&n),
+            "--toks {n} is outside 1-{MAX_TOKENS}"
+        );
+        let pairs = args.used as u128 * n as u128;
+        anyhow::ensure!(
+            pairs <= MAX_PAIRS as u128,
+            "--used {} x --toks {n} is {pairs} pairs, more than the kernels' {MAX_PAIRS}",
+            args.used
+        );
+        // The activations each op quantizes: the SwiGLU op one row of k a token, the down
+        // matmul one row of m a pair.
+        let gate = n as u128 * (args.k / 32) as u128;
+        anyhow::ensure!(
+            gate <= SCRATCH_BLOCKS as u128,
+            "--toks {n} x --k {} / 32 is {gate} activation blocks, more than the scratch's \
+             {SCRATCH_BLOCKS}",
+            args.k
+        );
+        let down = pairs * (args.m / 32) as u128;
+        anyhow::ensure!(
+            down <= SCRATCH_BLOCKS as u128,
+            "--used {} x --toks {n} x --m {} / 32 is {down} activation blocks, more than the \
+             scratch's {SCRATCH_BLOCKS}",
+            args.used,
+            args.m
+        );
+    }
     Ok(())
 }

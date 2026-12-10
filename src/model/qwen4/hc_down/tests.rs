@@ -26,12 +26,12 @@ fn bf16_bytes(x: &[f32]) -> Vec<u8> {
     x.iter().flat_map(|&v| bf16_bits(v).to_ne_bytes()).collect()
 }
 
-/// One-hot down weights `j` of `k` columns: row `r` is 1 at column `(j · M + r) % k`, so the
-/// `ceil(k / M)` of them read every column.
-fn one_hot(k: i64, j: i64) -> Vec<u8> {
-    let mut w = vec![0f32; (k * M) as usize];
-    for r in 0..M {
-        w[(r * k + (j * M + r) % k) as usize] = 1.0;
+/// One-hot down weights `j` of `k` columns and `m` rows: row `r` is 1 at column `(j · m + r) %
+/// k`, so the `ceil(k / m)` of them read every column.
+fn one_hot(k: i64, m: i64, j: i64) -> Vec<u8> {
+    let mut w = vec![0f32; (k * m) as usize];
+    for r in 0..m {
+        w[(r * k + (j * m + r) % k) as usize] = 1.0;
     }
     bf16_bytes(&w)
 }
@@ -44,7 +44,7 @@ struct Case {
     without: [Vec<u8>; 3],
     /// `xnb` widened to F32 (`[k, n]`).
     xnb: Vec<f32>,
-    /// [`mul_mat`] of each one-hot weight (`[M, n]` each).
+    /// [`mul_mat`] of each one-hot weight (`[m, n]` each).
     hot: Vec<Vec<f32>>,
     /// [`mul_mat`] of the random weight and ggml's `mul_mat` of it and `xnb`.
     lo: Vec<f32>,
@@ -52,21 +52,21 @@ struct Case {
 }
 
 /// The norm with BF16 streams on `n` tokens of 4 streams of `e` values, writing `xnb` and not,
-/// [`mul_mat`] of the second's streams with one-hot and random down weights, ggml's `mul_mat` of
-/// the random weight and `xnb`.
-fn case(backend: &mut Backend, e: i64, n: i64) -> Case {
+/// [`mul_mat`] of the second's streams with one-hot and random down weights of `m` rows, ggml's
+/// `mul_mat` of the random weight and `xnb`.
+fn case(backend: &mut Backend, e: i64, m: i64, n: i64) -> Case {
     let (hc, n_inj) = (4i64, 4i64);
     let k = e * hc;
-    let hot_n = (k + M - 1) / M;
+    let hot_n = (k + m - 1) / m;
     let ctx = Context::new(64 + 2 * hot_n as usize, 64 + 2 * hot_n as usize);
     let res = ctx.new_tensor(types::F32, &[e, hc, n]).as_input();
     let out = ctx.new_tensor(types::F32, &[e, n]).as_input();
     let inj = ctx.new_tensor(types::F32, &[hc, n]).as_input();
     let g = ctx.new_tensor(types::F32, &[k]).as_input();
     let w = ctx.new_tensor(types::F32, &[k, n_inj]).as_input();
-    let down = ctx.new_tensor(types::BF16, &[k, M]).as_input();
+    let down = ctx.new_tensor(types::BF16, &[k, m]).as_input();
     let hot: Vec<Tensor<'_>> = (0..hot_n)
-        .map(|_| ctx.new_tensor(types::BF16, &[k, M]).as_input())
+        .map(|_| ctx.new_tensor(types::BF16, &[k, m]).as_input())
         .collect();
     let a = hc_norm::hc_post_norm_rebuilt_xnb(&ctx, res, out, inj, g, w, 1e-6, down, true);
     let b = hc_norm::hc_post_norm_b16_streams(&ctx, res, out, inj, g, w, 1e-6, down);
@@ -108,13 +108,13 @@ fn case(backend: &mut Backend, e: i64, n: i64) -> Case {
     );
     w.set_f32(&noise((k * n_inj) as usize, 75));
     down.set_bytes(&bf16_bytes(
-        &noise((k * M) as usize, 76)
+        &noise((k * m) as usize, 76)
             .iter()
             .map(|v| 0.02 * v)
             .collect::<Vec<_>>(),
     ));
     for (j, h) in hot.iter().enumerate() {
-        h.set_bytes(&one_hot(k, j as i64));
+        h.set_bytes(&one_hot(k, m, j as i64));
     }
     backend.compute(&graph).unwrap();
     Case {
@@ -129,10 +129,11 @@ fn case(backend: &mut Backend, e: i64, n: i64) -> Case {
 
 /// The checks of [`case`]: the norm's other outputs do not move without `xnb`; every value the
 /// rebuilt GEMM multiplies is `xnb`'s (equal values; a one-hot sum turns -0 into +0); the GEMM
-/// is ggml's `mul_mat` of `xnb` within F32 rounding of the sum order.
-fn check(backend: &mut Backend, e: i64, ns: &[i64]) {
+/// is ggml's `mul_mat` of `xnb` within F32 rounding of the sum order. `m`: the down weight's
+/// rows (the rank).
+fn check(backend: &mut Backend, e: i64, m: i64, ns: &[i64]) {
     for &n in ns {
-        let c = case(backend, e, n);
+        let c = case(backend, e, m, n);
         for (i, name) in ["streams", "scales", "inject"].iter().enumerate() {
             assert!(c.with[i] == c.without[i], "{n} tokens: {name} moved");
         }
@@ -140,9 +141,9 @@ fn check(backend: &mut Backend, e: i64, ns: &[i64]) {
         let mut seen = vec![false; k as usize];
         for (j, lo) in c.hot.iter().enumerate() {
             for t in 0..n {
-                for r in 0..M {
-                    let col = (j as i64 * M + r) % k;
-                    let got = lo[(t * M + r) as usize];
+                for r in 0..m {
+                    let col = (j as i64 * m + r) % k;
+                    let got = lo[(t * m + r) as usize];
                     let want = c.xnb[(t * k + col) as usize];
                     assert!(
                         got == want,
@@ -171,7 +172,9 @@ fn check(backend: &mut Backend, e: i64, ns: &[i64]) {
 fn rebuilt_down_reads_xnb_on_the_cpu() {
     let mut cpu = Backend::cpu().unwrap();
     cpu.set_threads(4);
-    check(&mut cpu, 256, &[1, 9]);
+    for m in RANKS {
+        check(&mut cpu, 256, m, &[1, 9]);
+    }
 }
 
 /// [`rebuild`] is the norm's arithmetic: two rounded F32 multiplies, then BF16 nearest even.
@@ -199,7 +202,8 @@ fn token_tile_by_step_size() {
     assert_eq!(pick_nt(1, 0), 2);
 }
 
-/// The shapes the kernel takes: qwen4exp's BF16 10240 x 320 weight and 4 BF16 streams.
+/// The shapes the kernel takes: qwen4exp's BF16 10240 x 320 weight (Qwen3.8-Flash-Next) or
+/// 8192 x 256 (Qwen4-35B-A3B, #1375) and 4 BF16 streams.
 #[test]
 fn shapes_the_kernel_takes() {
     let nb = |k: usize| [2, 2 * k, 2 * k * 320, 2 * k * 320];
@@ -208,6 +212,18 @@ fn shapes_the_kernel_takes() {
         [10240, 320, 1, 1],
         nb(10240),
         [2560, 4, 4096, 1]
+    ));
+    assert!(shape_fits(
+        types::BF16,
+        [8192, 256, 1, 1],
+        nb(8192),
+        [2048, 4, 4096, 1]
+    ));
+    assert!(!shape_fits(
+        types::BF16,
+        [8192, 288, 1, 1],
+        nb(8192),
+        [2048, 4, 4096, 1]
     ));
     assert!(shape_fits(
         types::BF16,
@@ -223,7 +239,7 @@ fn shapes_the_kernel_takes() {
     ));
     assert!(!shape_fits(
         types::BF16,
-        [10240, 256, 1, 1],
+        [10240, 192, 1, 1],
         nb(10240),
         [2560, 4, 4096, 1]
     ));
@@ -271,7 +287,9 @@ fn cuda_rebuilt_down_reads_xnb() {
     }
     for nt in [0, 2, 3, 4] {
         force_nt(nt);
-        check(&mut gpu, 2560, &[1, 33, 300, 4096]);
+        check(&mut gpu, 2560, M, &[1, 33, 300, 4096]);
+        // Qwen4-35B-A3B's shape (#1375).
+        check(&mut gpu, 2048, 256, &[1, 33, 300, 4096]);
     }
     force_nt(0);
 }

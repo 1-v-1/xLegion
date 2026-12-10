@@ -318,6 +318,8 @@ struct KeptState {
     used: std::collections::HashMap<usize, [(u64, u64); 2]>,
     /// Re-initializations so far, and the tensors they initialized again.
     reinits: (u64, u64),
+    /// `--meta-co-init`'s exact view of the buffers ([`super::co_init`]).
+    co: super::co_init::State,
 }
 
 impl KeptState {
@@ -449,6 +451,7 @@ impl Backend {
         };
         self.kept_state.plain = plain;
         self.kept_state.computed(Some(kept));
+        self.co_computed(Some(kept));
         r
     }
 
@@ -487,6 +490,14 @@ impl Backend {
         unsafe { ffi::ggml_backend_is_meta(self.raw.as_ptr()) }
     }
 
+    /// `--meta-co-init`'s record of a compute on a meta backend ([`super::co_init::State`]):
+    /// a kept graph's, or a plain one (`None`).
+    fn co_computed(&mut self, kept: Option<&super::KeptGraph>) {
+        if super::co_init::on() && self.is_meta() {
+            (self.kept_state.co).computed(kept.map(|k| (k.serial(), k.used_buffers())));
+        }
+    }
+
     fn prepare_kept(&mut self, kept: &super::KeptGraph) -> Result<(), GgmlError> {
         self.ready_kept(kept)
     }
@@ -515,6 +526,20 @@ impl Backend {
         if !self.is_meta() {
             return Ok(());
         }
+        if super::co_init::on() {
+            if self.kept_state.co.valid(kept.serial()) {
+                return Ok(());
+            }
+            let t = std::time::Instant::now();
+            // SAFETY: this backend is idle (&mut), so none of its kept graphs runs.
+            let n = unsafe { super::co_init::co_init(&mut self.kept_state.co, kept)? };
+            super::meta::count_reinit(t.elapsed());
+            self.kept_state.reinits.0 += 1;
+            self.kept_state.reinits.1 += n as u64;
+            let epoch = self.kept_state.epoch;
+            self.kept_state.ready.insert(kept.serial(), epoch);
+            return Ok(());
+        }
         let stale = self.kept_state.stale(kept);
         if !stale.is_empty() || !self.kept_state.ready.contains_key(&kept.serial()) {
             let t = std::time::Instant::now();
@@ -540,6 +565,7 @@ impl Backend {
     /// runs in segments around them (see `super::external`).
     pub fn compute(&mut self, graph: &Graph<'_>) -> Result<(), GgmlError> {
         self.kept_state.computed(None);
+        self.co_computed(None);
         // SAFETY: a live backend and an allocated graph, used from this thread only (&mut).
         unsafe { run_graph(self.raw.as_ptr(), graph.raw(), true, None, None) }
     }
@@ -549,6 +575,7 @@ impl Backend {
     /// the backend's stream like the graph's segments.
     pub fn compute_async(&mut self, graph: &Graph<'_>) -> Result<(), GgmlError> {
         self.kept_state.computed(None);
+        self.co_computed(None);
         // SAFETY: as in `compute`.
         unsafe { run_graph(self.raw.as_ptr(), graph.raw(), false, None, None) }
     }
@@ -570,6 +597,7 @@ impl Backend {
         self.kept_state.computed(None);
         self.kept_state.plain = plain;
         self.kept_state.computed(Some(kept));
+        self.co_computed(Some(kept));
         Ok(Launcher {
             raw: self.raw,
             graph: NonNull::new(kept.graph().raw()).expect("a kept graph"),

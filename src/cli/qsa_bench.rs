@@ -28,7 +28,9 @@ pub struct QsaBenchArgs {
     /// Kernels, comma separated, the first the reference for time and bits: mma, gb, gw, auto,
     /// and gw's variants (same bits): gw-cg (K / V copies with cp.async.cg, L2 only, as
     /// LEGION_DEBUG_QSA_GW_L1=0), gw-l1k / gw-l1v (only K / only V through L1), gw-one /
-    /// gw-one-l1 (one CTA per SM), gw-far / gw-far-l1 (consecutive CTAs take tokens far apart).
+    /// gw-one-l1 (one CTA per SM), gw-far / gw-far-l1 (consecutive CTAs take tokens far apart),
+    /// gw-pass (gw in position passes at any context). `auto` and `gw-pass` take the positions
+    /// of a pass after a colon (auto:0 runs one pass; without one, the default 32768).
     #[arg(long, value_delimiter = ',', default_values_t = ["mma".to_string(), "gw".to_string(), "auto".to_string()])]
     kernels: Vec<String>,
     /// Pool layouts, comma separated: local (neighbouring tokens share most pools, as in a
@@ -230,20 +232,37 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         .kernels
         .iter()
         .map(|k| {
-            Ok(match k.as_str() {
-                "mma" => PromptKernel::Mma,
-                "gb" => PromptKernel::Gb,
-                "gw" => PromptKernel::Gw,
-                "gw-cg" => PromptKernel::GwCg,
-                "gw-one" => PromptKernel::GwOne,
-                "gw-far" => PromptKernel::GwFar,
-                "gw-far-l1" => PromptKernel::GwFarL1,
-                "gw-l1k" => PromptKernel::GwL1K,
-                "gw-l1v" => PromptKernel::GwL1V,
-                "gw-one-l1" => PromptKernel::GwOneL1,
-                "auto" => PromptKernel::Auto,
-                _ => anyhow::bail!("--kernels: unknown kernel {k} (see --help)"),
-            })
+            let (k, pass) = match k.split_once(':') {
+                Some((k, n)) => (
+                    k,
+                    n.parse::<i32>().ok().filter(|&n| n >= 0).ok_or_else(|| {
+                        anyhow::anyhow!("--kernels: bad pass positions in {k}:{n}")
+                    })?,
+                ),
+                None => (k.as_str(), legion::model::qwen4::QSA_PASS_POSITIONS),
+            };
+            anyhow::ensure!(
+                pass > 0 || k != "gw-pass",
+                "--kernels: gw-pass needs positions above 0"
+            );
+            Ok((
+                match k {
+                    "mma" => PromptKernel::Mma,
+                    "gb" => PromptKernel::Gb,
+                    "gw" => PromptKernel::Gw,
+                    "gw-cg" => PromptKernel::GwCg,
+                    "gw-one" => PromptKernel::GwOne,
+                    "gw-far" => PromptKernel::GwFar,
+                    "gw-far-l1" => PromptKernel::GwFarL1,
+                    "gw-l1k" => PromptKernel::GwL1K,
+                    "gw-l1v" => PromptKernel::GwL1V,
+                    "gw-one-l1" => PromptKernel::GwOneL1,
+                    "gw-pass" => PromptKernel::GwPass,
+                    "auto" => PromptKernel::Auto,
+                    _ => anyhow::bail!("--kernels: unknown kernel {k} (see --help)"),
+                },
+                pass,
+            ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     anyhow::ensure!(!kernels.is_empty(), "--kernels: none given");

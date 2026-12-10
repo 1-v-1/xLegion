@@ -454,15 +454,20 @@ fn input<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
     }
 }
 
+/// `legion_nvfp4_a4`'s act: 0 F32, 1 relu(v)² as BF16, 2 BF16.
 fn act_code(act: Act) -> i32 {
-    (act == Act::ReluSqr) as i32
+    match act {
+        Act::None => 0,
+        Act::ReluSqr => 1,
+        Act::Bf16 => 2,
+    }
 }
 
 fn out_type(act: Act) -> ffi::ggml_type {
-    if act == Act::ReluSqr {
-        types::BF16
-    } else {
+    if act == Act::None {
         types::F32
+    } else {
+        types::BF16
     }
 }
 
@@ -1169,6 +1174,23 @@ pub fn swiglu_id<'a>(
     sg: Option<Tensor<'a>>,
     su: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
+    swiglu_id_out(ctx, wg, wu, x, ids, sg, su, false)
+}
+
+/// [`swiglu_id`], with `bf16` its outputs rounded to BF16 (BF16 `[m, n_used, n_tok]`, #1375):
+/// half the bytes the GEMM writes and the down matmul's quantization reads, which then
+/// quantizes the rounded values (other bits than the F32 path).
+#[allow(clippy::too_many_arguments)]
+pub fn swiglu_id_out<'a>(
+    ctx: &'a Context,
+    wg: Tensor<'a>,
+    wu: Tensor<'a>,
+    x: Tensor<'a>,
+    ids: Tensor<'a>,
+    sg: Option<Tensor<'a>>,
+    su: Option<Tensor<'a>>,
+    bf16: bool,
+) -> Tensor<'a> {
     assert!(
         super::nvfp4_mm::supports(wg)
             && super::nvfp4_mm::supports(wu)
@@ -1210,21 +1232,26 @@ pub fn swiglu_id<'a>(
         ctx.cont(ids)
     };
     let plan = super::nvfp4_mm::plan_len(n_expert, n_used * n_tok);
-    let (_, total) = layout((m * n_used * n_tok) as usize * 4, n_x * n_tok, k, plan);
+    let (ty, esize) = if bf16 {
+        (types::BF16, 2)
+    } else {
+        (types::F32, 4)
+    };
+    let (_, total) = layout((m * n_used * n_tok) as usize * esize, n_x * n_tok, k, plan);
     let mut args = vec![wg, wu, x, ids];
     args.extend(sg);
     args.extend(su);
     let node = ctx.external_with(
         &A4_SWIGLU_ID,
-        types::F32,
-        [total.div_ceil(4) as i64, 1, 1, 1],
+        ty,
+        [total.div_ceil(esize) as i64, 1, 1, 1],
         &args,
-        &[sg.is_some() as i32, su.is_some() as i32],
+        &[sg.is_some() as i32, su.is_some() as i32, bf16 as i32],
     );
     ctx.view_3d(
         node,
         [m, n_used, n_tok],
-        [m as usize * 4, (m * n_used) as usize * 4],
+        [m as usize * esize, (m * n_used) as usize * esize],
         0,
     )
 }
@@ -1297,6 +1324,8 @@ unsafe fn store(out: *mut u8, i: usize, v: f32, act: i32) {
     unsafe {
         if act == 1 {
             *(out as *mut u16).add(i) = bf16_bits(v.max(0.0) * v.max(0.0));
+        } else if act == 2 {
+            *(out as *mut u16).add(i) = bf16_bits(v);
         } else {
             *(out as *mut f32).add(i) = v;
         }
@@ -1496,7 +1525,8 @@ unsafe fn cpu_swiglu(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
 /// The CPU implementation of [`swiglu_id`]: per (token, slot), the gate and up sums as
 /// [`cpu_mm_id`] makes them, then `silu(gate) · up` in F32.
 unsafe fn cpu_swiglu_id(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
-    let [has_g, has_u, ..] = external_params(dst);
+    let [has_g, has_u, bf16, ..] = external_params(dst);
+    let act = if bf16 != 0 { 2 } else { 0 };
     // SAFETY: a node made by `swiglu_id`: contiguous host tensors as checked there.
     unsafe {
         let (wg, wu, x, ids) = (&*dst.src[0], &*dst.src[1], &*dst.src[2], &*dst.src[3]);
@@ -1506,20 +1536,20 @@ unsafe fn cpu_swiglu_id(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (n_used, n_tok) = (ids.ne[0] as usize, ids.ne[1] as usize);
         let n_x = x.ne[1] as usize;
         let xq = quantized_rows(x, k, n_x * n_tok);
-        let out = dst.data as *mut f32;
+        let out = dst.data as *mut u8;
         for j in (ith..m).step_by(nth) {
             for t in 0..n_tok {
                 for s in 0..n_used {
                     let q = t * n_used + s;
                     // An id of -1 (`nvfp4_mm::skips`): no expert, a zero.
                     let Ok(e) = usize::try_from(*(ids.data as *const i32).add(q)) else {
-                        *out.add(q * m + j) = 0.0;
+                        store(out, q * m + j, 0.0, act);
                         continue;
                     };
                     let xr = &xq[t * n_x + if n_x == 1 { 0 } else { s }];
                     let g = dot(&weight_row(wg, e, j), xr) * sg.map_or(1.0, |p| *p.add(e));
                     let u = dot(&weight_row(wu, e, j), xr) * su.map_or(1.0, |p| *p.add(e));
-                    *out.add(q * m + j) = g / (1.0 + (-g).exp()) * u;
+                    store(out, q * m + j, g / (1.0 + (-g).exp()) * u, act);
                 }
             }
         }
@@ -2036,7 +2066,7 @@ mod cuda {
         // the stream's device.
         let (w, x) = unsafe { (&*dst.src[0], &*dst.src[1]) };
         let (k, m, n) = (w.ne[0], w.ne[1], x.ne[1] * x.ne[2] * x.ne[3]);
-        let esize = if act == 1 { 2 } else { 4 };
+        let esize = if act != 0 { 2 } else { 4 };
         let xq = quantize(dst, x, k, n, (m * n) as usize * esize, stream)?;
         let nt = tokens_tile(n);
         let tiles = (
@@ -2515,7 +2545,7 @@ mod cuda {
         let [has_scale, act, ..] = external_params(dst);
         // SAFETY: a node made by `mul_mat_id_act`.
         let (m, ids) = unsafe { ((*dst.src[0]).ne[1], &*dst.src[2]) };
-        let esize = if act == 1 { 2 } else { 4 };
+        let esize = if act != 0 { 2 } else { 4 };
         let out = (m * ids.ne[0] * ids.ne[1]) as usize * esize;
         let scale = scale_ptr(dst, has_scale, 3);
         grouped(dst, scale, act, dst.data, out, std::ptr::null(), stream)
@@ -2525,10 +2555,12 @@ mod cuda {
         dst: &ffi::ggml_tensor,
         stream: *mut c_void,
     ) -> Result<(), String> {
-        let [has_g, has_u, ..] = external_params(dst);
-        // SAFETY: a node made by `swiglu_id`, tensors in device memory of the stream's device.
+        let [has_g, has_u, bf16, ..] = external_params(dst);
+        // SAFETY: a node made by `swiglu_id_out`, tensors in device memory of the stream's
+        // device.
         let (wg, wu, x, ids) = unsafe { (&*dst.src[0], &*dst.src[1], &*dst.src[2], &*dst.src[3]) };
-        let out = (wg.ne[1] * ids.ne[0] * ids.ne[1]) as usize * 4;
+        let esize = if bf16 != 0 { 2 } else { 4 };
+        let out = (wg.ne[1] * ids.ne[0] * ids.ne[1]) as usize * esize;
         let scales = (
             scale_ptr(dst, has_g, 4),
             scale_ptr(dst, has_u, 4 + has_g as usize),
@@ -2539,7 +2571,7 @@ mod cuda {
             x,
             ids,
             scales,
-            0,
+            if bf16 != 0 { 2 } else { 0 },
             dst.data,
             out,
             std::ptr::null(),

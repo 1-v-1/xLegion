@@ -354,6 +354,16 @@ fn read_rows(
     }
 }
 
+/// Issues the n-gram read-ahead `ahead` holds ([`Executor::prefetch_ngram_after_launch`]),
+/// emptying it.
+fn prefetch_ngram_ahead(model: &Model, ahead: &mut Vec<Vec<u32>>) {
+    for all in ahead.drain(..) {
+        if let Some((tok, before)) = all.split_last() {
+            model.prefetch_ngram(before, std::slice::from_ref(tok));
+        }
+    }
+}
+
 /// [`read_rows`] of captured rows `t` (`[rows][width]`) from row `from` on only (#1133): the
 /// output keeps every row, those before `from` holding anything ([`rows_out::copy_out_tail`]).
 /// A DFlash drafter takes in only a prompt chunk's last rows (its ring): a 16,384-token step of
@@ -820,6 +830,10 @@ pub struct Executor {
     step_laps: Option<crate::tp_net::StepLaps>,
     /// The host time the last stage launch spent writing its late n-gram rows (`launch_stage`).
     late_rows_took: std::time::Duration,
+    /// N-gram rows to read ahead once the next MTP pass is launched or a step starts
+    /// ([`Self::prefetch_ngram_after_launch`]): per entry a sequence's tokens, the last one's
+    /// rows asked for.
+    ngram_ahead: Vec<Vec<u32>>,
     /// See [`Self::set_mtp_ahead`].
     mtp_ahead: bool,
     /// The inputs the last MTP pass queued for the next one ([`mtp_ahead`]), until the next
@@ -1108,6 +1122,7 @@ impl Executor {
             front_clock: Default::default(),
             step_laps: None,
             late_rows_took: std::time::Duration::ZERO,
+            ngram_ahead: Vec::new(),
             mtp_ahead: false,
             mtp_staged: None,
             mtp_pipe_rows: 0,
@@ -1927,12 +1942,13 @@ impl Executor {
         self.stages[0].saved.n_slots()
     }
 
-    /// Moves every stage's saved states ([`Pool::Saved`], prefix caching's) into pinned host
-    /// memory (#441), empty: a save or a resume then copies one state over the host link, and
-    /// the VRAM they took is free for what is sized after them (the expert cache's slots). A
-    /// stage whose device has no pinned host memory keeps its pool. Returns the bytes moved per
-    /// stage.
-    pub fn saved_states_to_host(&mut self) -> Result<Vec<usize>, ModelError> {
+    /// Puts every stage's saved states ([`Pool::Saved`], prefix caching's) in pinned host
+    /// memory (#441), `slots` empty ones: a save or a resume then copies one state over the
+    /// host link, and VRAM is free for what is sized after them (the expert cache's slots, or a
+    /// context, #1263). Built with no saved slots, the executor never holds them in VRAM. A
+    /// stage whose device has no pinned host memory keeps them in its own (`slots` of them).
+    /// Returns the bytes put in host memory per stage.
+    pub fn saved_states_to_host(&mut self, slots: usize) -> Result<Vec<usize>, ModelError> {
         self.wait_commit();
         // GLM's parallel steps keep each GPU's share of the states ([`Executor::new_glm_par`]):
         // the host pool takes the same shapes, or a save or resume copies across mismatched
@@ -1944,16 +1960,16 @@ impl Executor {
         let hp = shard.as_ref().unwrap_or(&self.model.hp);
         let mut moved = Vec::with_capacity(self.stages.len());
         for s in &mut self.stages {
-            let host = match s.backend.device().host_buffer_type() {
-                Some(buft) if !s.saved.is_host() => buft,
-                _ => {
+            let (buft, host) = match s.backend.device().host_buffer_type() {
+                Some(buft) if !s.saved.is_host() => (buft, true),
+                _ if s.saved.n_slots() == slots => {
                     moved.push(0);
                     continue;
                 }
+                _ => (s.backend.buffer_type(), false),
             };
-            let n = s.saved.n_slots();
-            s.saved = StatePool::new_layers(hp, host, n, s.layers.clone())?;
-            moved.push(s.saved.bytes());
+            s.saved = StatePool::new_layers(hp, buft, slots, s.layers.clone())?;
+            moved.push(if host { s.saved.bytes() } else { 0 });
         }
         Ok(moved)
     }
@@ -2094,6 +2110,14 @@ impl Executor {
     /// [`Model::has_mtp`]), laid out like the target's: same block ids.
     pub fn enable_mtp(&mut self) -> Result<(), ModelError> {
         assert!(self.model.has_mtp(), "the model has no MTP head");
+        if !self.mtp_enabled {
+            // A capture of the last layer changes with it (`StepOpts::mtp`: qwen4exp's
+            // residual streams instead of a draft model's tap): no target graph built before
+            // is reused.
+            for s in &mut self.stages {
+                s.forget_graphs();
+            }
+        }
         self.mtp_enabled = true;
         // The head's wide matrices requantized, so each draft pass reads fewer bytes (drafts
         // only: the output stays exact).
@@ -2761,6 +2785,13 @@ impl Executor {
             }
         }
         let t_launched = t_pass.elapsed();
+        // While the head computes: the n-gram read-ahead out since the last pass is taken in
+        // (its reads were issued a pass ago), then the one the last pass's picks asked for is
+        // issued (#1375). Host work only, the same rows.
+        if !self.ngram_ahead.is_empty() {
+            self.model.settle_ngram();
+            prefetch_ngram_ahead(&self.model, &mut self.ngram_ahead);
+        }
         // The other GPUs' commit launches, held for this (`commit_par`): beside the head.
         self.par.start_held();
         let reads = (n_out > 0).then(|| {
@@ -3321,6 +3352,8 @@ impl Executor {
     /// micro-chunk.
     pub fn step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         self.applied.clear();
+        // The last draft pass's read-ahead, before this step's fill asks for its rows.
+        self.issue_ngram_ahead();
         if self.tp.is_some() {
             self.prompt_next = None;
             // A DFlash prompt step's first row read back goes to every rank (`tp_step`): each
@@ -3442,6 +3475,31 @@ impl Executor {
     /// Only the next step reads it.
     pub fn set_hidden_from(&mut self, row: usize) {
         self.hidden_from = row;
+    }
+
+    /// Reads the n-gram rows of `tokens`' last token ahead (its predecessors before it), as
+    /// [`Model::prefetch_ngram`] does, once the next MTP pass is launched rather than now: an
+    /// MTP draft round asks for each pick's rows, and issuing them right after a pass (page
+    /// reads submitted per sequence, ~0.3-0.7 ms of host time at 16 sequences on a GB10) kept
+    /// the GPU idle before the next pass (#1375). The round's last asks go out at its end
+    /// ([`Self::issue_ngram_ahead`]). The reads only fill the n-gram store's cache: the same
+    /// rows either way.
+    pub fn prefetch_ngram_after_launch(&mut self, tokens: Vec<u32>) {
+        if !tokens.is_empty() {
+            self.ngram_ahead.push(tokens);
+        }
+    }
+
+    /// Issues the read-ahead [`Self::prefetch_ngram_after_launch`] holds now, after taking in
+    /// the read-ahead still out (its AIO slots come free, so the new batches go out as AIO
+    /// rather than to the I/O threads): the end of a draft round, whose last picks the next
+    /// verify step's fill reads (#1375). Nothing when none is held.
+    pub fn issue_ngram_ahead(&mut self) {
+        if self.ngram_ahead.is_empty() {
+            return;
+        }
+        self.model.settle_ngram();
+        prefetch_ngram_ahead(&self.model, &mut self.ngram_ahead);
     }
 
     /// The last step's host laps (`--tp-profile`), if it ran as one round of one stage (a
@@ -4144,10 +4202,11 @@ impl Executor {
             return Vec::new();
         }
         let layers = &self.stages[s].layers;
+        let (arch, n_layer) = (&self.model.hp.arch, self.model.hp.n_layer);
         self.hidden
             .iter()
             .copied()
-            .filter(|il| layers.contains(il))
+            .filter(|&il| layers.contains(&arch.capture_runs_in(il, n_layer)))
             .collect()
     }
 
@@ -4883,6 +4942,44 @@ impl Executor {
             .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))?;
         self.alloc_spares();
         Ok(true)
+    }
+
+    /// Makes the next [`Self::lend_experts`] lean ([`ExpertResidency::set_lean_lend`], #1369):
+    /// slot tails its staging does not take stay mapped. Nothing without an expert cache.
+    ///
+    /// [`ExpertResidency::set_lean_lend`]: crate::residency::experts::ExpertResidency::set_lean_lend
+    pub fn set_lean_lend(&mut self, on: bool) {
+        if let Some(r) = self.model.experts_mut() {
+            r.set_lean_lend(on);
+        }
+    }
+
+    /// Per CUDA device, the bytes of the slot tails a lean lend left mapped
+    /// ([`ExpertResidency::lean_left_bytes`]).
+    ///
+    /// [`ExpertResidency::lean_left_bytes`]: crate::residency::experts::ExpertResidency::lean_left_bytes
+    pub fn lean_left_bytes(&self) -> Vec<(usize, u64)> {
+        self.model
+            .experts()
+            .map_or_else(Vec::new, |r| r.lean_left_bytes())
+    }
+
+    /// After a lean lend: lends the slot tails it left mapped ([`ExpertResidency::lend_rest`]),
+    /// for what needs the VRAM a full lend frees (a long prompt's steps, the KV pools' tail).
+    /// The bytes freed.
+    ///
+    /// [`ExpertResidency::lend_rest`]: crate::residency::experts::ExpertResidency::lend_rest
+    pub fn lend_rest(&mut self) -> Result<u64, ModelError> {
+        if !self.model.experts().is_some_and(|r| r.lean_left()) {
+            return Ok(0);
+        }
+        self.wait_commit();
+        self.flush_deferred()?;
+        self.model
+            .experts_mut()
+            .expect("checked above")
+            .lend_rest()
+            .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))
     }
 
     /// Marks the lend as a short prompt's, or not ([`ExpertResidency::set_short_lend`], #37):

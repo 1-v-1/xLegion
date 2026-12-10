@@ -376,3 +376,17 @@ fn the_mtp_head_is_sparse_by_its_own_ratio() {
     assert_eq!(no_head.qsa.as_ref().unwrap().head, 4);
     assert!(!no_head.mtp_sparse());
 }
+
+#[test]
+fn a_step_with_draft_taps_skips_the_micro_batched_split() {
+    // `--tp-overlap`'s micro-batched layers hand no block inputs out (#1373): a step that
+    // taps for a draft model stays whole; one without (MTP's capture, plain steps) may split.
+    assert!(micro_with_taps(&[], false));
+    assert!(!micro_with_taps(&[1], true));
+    assert!(!micro_with_taps(&[0, 19, 39], true));
+    // A rank without the draft model (rank 0 alone drafts) stays whole like rank 0, so both
+    // issue the same exchanges.
+    assert!(!micro_with_taps(&[], true));
+    // Taps alone (no communicator told of them) still keep the step whole.
+    assert!(!micro_with_taps(&[1], false));
+}

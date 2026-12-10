@@ -108,6 +108,7 @@ impl Model {
             n,
             exclusive: false,
             split: None,
+            mtp: false,
         };
         let contig = |t: Tensor<'a>| if t.is_contiguous() { t } else { ctx.cont(t) };
         // The FFN's input from the last GPU: the head's front, as `build_mtp_glm`'s.

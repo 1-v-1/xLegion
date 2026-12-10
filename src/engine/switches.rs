@@ -344,6 +344,9 @@ pub struct Switches {
     /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
     pub qsa_scores_mma: Option<bool>,
+    /// Positions of qwen4exp's GB10 prompt-attention passes, 0 one pass
+    /// ([`crate::model::qwen4::qsa_attn::set_pass_positions`]).
+    pub qsa_attn_pass: Option<i32>,
     /// qwen4exp's Volta prompt kernel accumulating in chains
     /// ([`crate::model::qwen4::qsa_attn::set_attn_chain`]).
     pub qsa_attn_chain: Option<bool>,
@@ -355,6 +358,9 @@ pub struct Switches {
     /// qwen4exp's small-step hyper-connection mixer op on BF16 mixer weights
     /// ([`crate::model::qwen4::hc::set_mix_bf16`]).
     pub hc_mix_bf16: Option<bool>,
+    /// qwen4exp's one-token Q8_0 mixer matvecs on Legion's ops
+    /// ([`crate::model::qwen4::hc_mv1::set_hc_mv1`]).
+    pub hc_mv1: Option<bool>,
     /// Which mixer weights the V100 Q8_0 kernels read into L2 ahead of their reader
     /// ([`crate::model::qwen4::hc::set_mix_l2_prefetch`]).
     pub hc_l2_prefetch: Option<crate::model::qwen4::hc::L2Prefetch>,
@@ -399,6 +405,10 @@ pub struct Switches {
     /// NVFP4 expert matmuls of 2-8 tokens reading each routed expert once, with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_once`]).
     pub nvfp4_once: Option<bool>,
+    /// NVFP4 expert matmuls of one token on Legion's kernels with ggml's MMVQ bits for every
+    /// row length (`true`) or none (`false`); unset: the rows that fill the kernel's warps
+    /// (#1241, [`crate::model::core::set_nvfp4_mv1`]).
+    pub nvfp4_mv1: Option<bool>,
     /// NVFP4 dense matmuls of 5-8 tokens on Legion's tensor-core op with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_mvq`]).
     pub nvfp4_mvq: Option<bool>,
@@ -500,6 +510,10 @@ pub struct Switches {
     /// ([`crate::model::core::stage_ops::set_commit_capture`]; off by default,
     /// `--commit-capture`).
     pub commit_capture: Option<bool>,
+    /// On a meta device, kept graphs initialized again only when their per-device tensors
+    /// are gone, together with the graphs run last ([`crate::ggml::co_init::set_meta_co_init`];
+    /// off by default, `--meta-co-init`).
+    pub meta_co_init: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -594,6 +608,12 @@ pub struct Switches {
     /// MTP take-in passes order their sequences by rows
     /// ([`crate::engine::lm::set_mtp_take_in_sorted`]; on by default).
     pub mtp_take_in_sort: Option<bool>,
+    /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
+    /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default on an integrated GPU).
+    pub mtp_take_in_now: Option<bool>,
+    /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
+    /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).
+    pub mtp_in_ggml: Option<bool>,
     /// qwen4exp's decode and verify pool padding in steps
     /// ([`crate::model::qwen4::set_step_pool_steps`]; 0, the default: off).
     pub qsa_pool_pad_steps: Option<usize>,
@@ -694,6 +714,7 @@ impl Switches {
             self.cluster_select,
             crate::model::cluster_select::set_cluster_select,
         );
+        set(self.meta_co_init, crate::ggml::co_init::set_meta_co_init);
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
         set(self.dense_mv_split, crate::model::dense_mv::set_split);
@@ -863,9 +884,13 @@ impl Switches {
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
+        if let Some(n) = self.qsa_attn_pass {
+            qsa_attn::set_pass_positions(n);
+        }
         set(self.qsa_pick_all, qsa_attn::set_pick_all);
         set(self.hc_mix, qwen4::hc::set_mix_op);
         set(self.hc_mix_bf16, qwen4::hc::set_mix_bf16);
+        set(self.hc_mv1, qwen4::hc_mv1::set_hc_mv1);
         if let Some(m) = self.hc_l2_prefetch {
             qwen4::hc::set_mix_l2_prefetch(m);
         }
@@ -886,6 +911,7 @@ impl Switches {
         set(self.hc_quant, core::set_mmq_preq);
         set(self.mmq_ids, core::set_mmq_ids);
         set(self.nvfp4_once, core::set_nvfp4_once);
+        set(self.nvfp4_mv1, core::set_nvfp4_mv1);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
         set(self.q8_mmq, crate::model::q8_mmq::set_q8_mmq);
         set(self.q8_mmq_stream, |on| {
@@ -978,6 +1004,12 @@ impl Switches {
         }
         if let Some(on) = self.mtp_take_in_sort {
             crate::engine::lm::set_mtp_take_in_sorted(on);
+        }
+        if let Some(on) = self.mtp_take_in_now {
+            crate::engine::lm::set_mtp_take_in_now(on);
+        }
+        if let Some(on) = self.mtp_in_ggml {
+            crate::model::qwen4::mtp_in::set_ggml_chain(on);
         }
         if let Some(n) = self.qsa_pool_pad_steps {
             qwen4::set_step_pool_steps(n);

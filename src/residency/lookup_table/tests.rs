@@ -127,6 +127,49 @@ fn prefetched_rows_come_from_the_cache() {
     assert_eq!(s.cache_hits, picks.len() as u64, "{s:?}");
 }
 
+/// Settled prefetches (#1375): their rows are in the cache before any issue, the read-ahead for
+/// the issue after the next one stays out, and the rows come back exactly; a few reads (one
+/// I/O thread woken each) and many (all woken) alike.
+#[test]
+fn settled_prefetches_are_cached_and_next_ones_stay_out() {
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let (file, rows) = table(dir.path(), 5000);
+    let t = LookupTable::open(
+        file,
+        &TableOptions {
+            io: TableIo::Direct,
+            ram: Default::default(),
+            ram_cache_bytes: Some(4 << 20),
+            inflight: 4,
+            aio_max: 0,
+            keep_awake_ms: 0,
+            node: None,
+            unified: false,
+        },
+        None,
+    )
+    .unwrap();
+    let few: Vec<u32> = (0..3u32).map(|i| 4000 + i * 101).collect();
+    let many: Vec<u32> = (0..500u32).map(|i| i * 7 % 3000).collect();
+    let later = [4999u32];
+    t.prefetch(&few);
+    t.prefetch(&many);
+    t.prefetch_next(&later);
+    t.settle_prefetched();
+    assert!(t.prefetched.lock().unwrap().is_empty());
+    assert_eq!(t.next.lock().unwrap().len(), 1);
+    assert!(t.fetch(&few).unwrap() == want(&rows, &few));
+    assert!(t.fetch(&many).unwrap() == want(&rows, &many));
+    assert_eq!(t.stats().cache_hits, (few.len() + many.len()) as u64);
+    // Nothing out: a settle with no prefetch is a no-op.
+    t.settle_prefetched();
+    assert!(t.fetch(&later).unwrap() == want(&rows, &later));
+}
+
 /// Rows prefetched for the issue after the next one: the next issue leaves them in flight, the
 /// one after takes them into the cache and serves them from it, exactly.
 #[test]
@@ -168,7 +211,7 @@ fn rows_prefetched_next_wait_for_the_issue_after() {
 }
 
 #[test]
-fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
+fn auto_takes_ram_when_the_table_fits() {
     let gib = 1u64 << 30;
     let big = MemInfo {
         total: 574 * gib,
@@ -180,7 +223,10 @@ fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
     };
     let table = 27 * gib;
     assert_eq!(auto_choice(table, &big, true).0, TableIo::Ram);
-    assert_eq!(auto_choice(table, &big, false).0, TableIo::Direct);
+    // Not lockable: still RAM (faulted in, its pages reclaimable), with the reason saying so.
+    let (io, why) = auto_choice(table, &big, false);
+    assert_eq!(io, TableIo::Ram);
+    assert!(why.contains("not lockable"), "{why}");
     // 27 GiB + an 8 GiB margin fit in 40 GiB available; with 30 they do not.
     assert_eq!(auto_choice(table, &pc, true).0, TableIo::Ram);
     let gaming = MemInfo {
@@ -188,6 +234,7 @@ fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
         available: 30 * gib,
     };
     assert_eq!(auto_choice(table, &gaming, true).0, TableIo::Direct);
+    assert_eq!(auto_choice(table, &gaming, false).0, TableIo::Direct);
     // GB10: experts fill most of its 128 GB.
     let gb10 = MemInfo {
         total: 128 * gib,

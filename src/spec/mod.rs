@@ -220,6 +220,14 @@ pub trait ModelDrafter: Send {
         None
     }
 
+    /// Whether a round in which no sequence drafts holds its decode steps' take-ins back for
+    /// the next round that drafts, given the step's rows on the host ([`Self::step`]; DFlash 2,
+    /// #1373): the engine then hands it a plain decode step's rows on the host, and its depth
+    /// policy prices drafting nothing without a pass.
+    fn holds_take_ins(&self) -> bool {
+        false
+    }
+
     /// The first row of a request's [`DraftRequest::hidden`] that [`Self::step`] reads, for a
     /// sequence of at least `n_tokens` tokens ([`DraftRequest::tokens`]) whose step ran `ran`
     /// positions from `start`, the step's only request (a prompt chunk). The rows before it
@@ -450,6 +458,14 @@ pub struct SpecConfig {
     /// DFlash 2: one flash attention per drafter layer over every sequence of a draft pass
     /// (`--spec-draft-batched-attn`).
     pub draft_batched_attn: bool,
+    /// DFlash 2: hold a round's take-ins back while no sequence drafts, for the next round that
+    /// drafts (`--spec-draft-hold-take-ins`, #1373); `None`: the engine's default (on for
+    /// qwen4exp targets only).
+    pub draft_hold_take_ins: Option<bool>,
+    /// A block drafter's new sequences start their depth estimates from the drafter's recent
+    /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's
+    /// default (on for qwen4exp targets only).
+    pub draft_shared_prior: Option<bool>,
     /// MTP: draft the continuation of an earlier occurrence of the sequence's last this many
     /// tokens or more, instead of the head's drafts, where that pays ([`mtp_ngram`],
     /// `--spec-mtp-ngram`; 0: off).
@@ -484,6 +500,8 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_weights", &self.draft_weights)
             .field("draft_lm_head", &self.draft_lm_head)
             .field("draft_batched_attn", &self.draft_batched_attn)
+            .field("draft_hold_take_ins", &self.draft_hold_take_ins)
+            .field("draft_shared_prior", &self.draft_shared_prior)
             .field("mtp_ngram", &self.mtp_ngram)
             .field("mtp_ngram_k", &self.mtp_ngram_k)
             .finish()

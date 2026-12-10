@@ -388,6 +388,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// The layer whose run produces a capture of layer `il` (of `n_layer`): the stage that
+    /// holds it returns that capture. `il` itself, unless the architecture taps a later
+    /// point (qwen4exp: the next layer's block input).
+    fn capture_runs_in(&self, il: usize, _n_layer: usize) -> usize {
+        il
+    }
+
     /// Whether a greedy step's head may run as two shares of the vocabulary on the two ranks
     /// of tensor parallelism ([`crate::model::core::head_split`], `--tp-head-split`): only
     /// architectures on the core's head ([`Self::head`] `None`) whose text was shown to stay

@@ -364,7 +364,10 @@ fn full_attention(
 /// Flash-Next NVFP4's) as I8 E4M3 bytes plus an F32 scale grid ([`crate::model::fp8_block`]),
 /// BF16 ones fused over all experts (Qwen4-35B-A3B NVFP4's) as row ranges of the fused
 /// tensors ([`fused_experts`]).
-/// The head layer's attention is dense (`compress_ratios` 0), as in the released head GGUF.
+/// The head layer's attention is dense (`compress_ratios` 0), as in Flash-Next's released head
+/// GGUF; with [`super::OpenOptions::mtp_sparse_head`] it gets the trunk's ratio
+/// (`indexer_compress_ratio`) and attends through its own indexer, as the checkpoint ships it
+/// and Qwen4-35B-A3B's GGUF (block 40 ratio 4) runs it (#1246).
 pub(super) fn build_mtp(b: &mut Builder, config: &Json) -> Result<(), String> {
     let tc = text_config(config);
     let n_layer = num_u(tc, "num_hidden_layers")?;
@@ -389,10 +392,14 @@ pub(super) fn build_mtp(b: &mut Builder, config: &Json) -> Result<(), String> {
     b.set(&k("nextn_predict_layers"), u(n_mtp))?;
     b.set(&k("nextn_shared_target_tensors"), Value::Bool(true))?;
     b.set(&k("embedding_length"), u(n_embd))?;
-    b.set(
-        &k("attention.compress_ratios"),
-        Value::Array(vec![Value::I32(0); (n_layer + n_mtp) as usize]),
-    )?;
+    let mut ratios = vec![Value::I32(0); (n_layer + n_mtp) as usize];
+    if b.mtp_sparse_head {
+        let ratio = num_u(tc, "indexer_compress_ratio")?;
+        // The indexer's shapes and budget are the target's (`check_mtp_head` reads only the
+        // head layer's ratio from this file).
+        ratios[n_layer as usize] = Value::I32(ratio as i32);
+    }
+    b.set(&k("attention.compress_ratios"), Value::Array(ratios))?;
     // The head and expert shapes, as the released head GGUF carries them: tensor parallelism
     // over machines cuts the head by them (#1150). The model reads its own from the target.
     let n_head = num_u(tc, "num_attention_heads")?;

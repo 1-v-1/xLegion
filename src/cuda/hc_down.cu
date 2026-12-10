@@ -1,7 +1,7 @@
 // The down matmul of qwen4exp's hyper-connection mixer in prompt steps with BF16 streams
 // (#1183, `legion serve --hc-bf16`): `lo = down @ xn` for the BF16 down weight [320 rows of
-// 10240] with xn rebuilt on the fly from the streams the combine-and-norm wrote, so the norm
-// skips writing xn as BF16 (20 KB a token).
+// 10240; Qwen4-35B-A3B's 256 rows of 8192, #1375] with xn rebuilt on the fly from the streams
+// the combine-and-norm wrote, so the norm skips writing xn as BF16 (20 KB a token).
 //
 // What runs without it: hc_post_norm_b16_kernel (fused.cu) writes xnb = BF16((v * scale) * g)
 // per value (v a BF16 stream value widened, scale the stream's norm scale, g gamma, each
@@ -51,13 +51,14 @@ namespace {
 
 constexpr int HD_THREADS = 512;  // 16 warps: 4 along the rows, 4 along the tokens
 constexpr int HD_M = 320;        // rows: the whole down weight (5 m16 tiles a warp)
+constexpr int HD_M2 = 256;       // Qwen4-35B-A3B's rank (#1375): 4 m16 tiles a warp
 constexpr int HD_BK = 32;        // k values a stage (64-byte rows)
 constexpr int HD_STAGES = 3;
 
-// Shared memory of hc_down_gemm<NT>: per stage the weights' rows, 32 * NT token rows (64 bytes
-// each) and 32 gamma values.
-constexpr int hd_smem(int nt) {
-    return HD_STAGES * ((HD_M + 32 * nt) * HD_BK * 2 + HD_BK * 4);
+// Shared memory of hc_down_gemm<NT, m>: per stage the weights' m rows, 32 * NT token rows (64
+// bytes each) and 32 gamma values.
+constexpr int hd_smem(int nt, int m = HD_M) {
+    return HD_STAGES * ((m + 32 * nt) * HD_BK * 2 + HD_BK * 4);
 }
 
 // A row of 4 16-byte chunks; chunk c of row r sits at c ^ ((r >> 1) & 3), so the 8 rows an
@@ -71,12 +72,18 @@ __device__ __forceinline__ int hd_swz(int r, int c) {
 }  // namespace
 
 // The kernels as the CUDA runtime knows them (their host stubs), for Rust's cudaLaunchKernel
-// (src/model/qwen4/hc_down.rs): the GEMM for NT = 2, 3 and 4 (64, 96 and 128 tokens a CTA).
-extern "C" const void * const legion_hc_down_kernels[3] = {
+// (src/model/qwen4/hc_down.rs): the GEMM for NT = 2, 3 and 4 (64, 96 and 128 tokens a CTA), for
+// HD_M rows, then for HD_M2 rows (#1375).
+extern "C" const void * const legion_hc_down_kernels[6] = {
     reinterpret_cast<const void *>(&hc_down_gemm<2>),
     reinterpret_cast<const void *>(&hc_down_gemm<3>),
     reinterpret_cast<const void *>(&hc_down_gemm<4>),
+    reinterpret_cast<const void *>(&hc_down_gemm<2, HD_M2>),
+    reinterpret_cast<const void *>(&hc_down_gemm<3, HD_M2>),
+    reinterpret_cast<const void *>(&hc_down_gemm<4, HD_M2>),
 };
 
-// Dynamic shared memory of the kernels, NT = 2, 3, 4.
-extern "C" const int legion_hc_down_smem[3] = { hd_smem(2), hd_smem(3), hd_smem(4) };
+// Dynamic shared memory of the kernels, in the table's order.
+extern "C" const int legion_hc_down_smem[6] = {
+    hd_smem(2), hd_smem(3), hd_smem(4), hd_smem(2, HD_M2), hd_smem(3, HD_M2), hd_smem(4, HD_M2),
+};

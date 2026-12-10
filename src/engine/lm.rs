@@ -60,6 +60,7 @@ mod tp_node;
 pub mod tp_pair;
 mod vision;
 mod vram;
+mod vram_trace;
 mod waves;
 use chat_format::ChatFormat;
 use response_format::{Constraint, GrammarCache, MaskPool};
@@ -100,6 +101,7 @@ pub use pipe::DEFAULT_MIN_GROUP as DEFAULT_PIPELINE_MIN_GROUP;
 pub use preempt::KvAdmission;
 use preempt::Waiting;
 pub use slo::SloTargets;
+pub use spec::set_take_in_now as set_mtp_take_in_now;
 pub use spec::set_take_in_sorted as set_mtp_take_in_sorted;
 use spec::{Drafting, SeqTarget, draft_cap};
 
@@ -627,6 +629,38 @@ pub(crate) fn default_mtp_window(arch: &str, mtp: bool, integrated: bool) -> usi
     }
 }
 
+/// Whether `--spec-max-batch` leaves the MTP head's depth to its cost model where
+/// `--spec-gate-cost-model` is not given (`gate_cost_model` false): qwen4exp's head (`mtp`,
+/// not `--spec-fixed`) on one integrated GPU (`single`: no tensor parallelism, no second
+/// stage or machine). There a step's rows cost little next to the weights it reads, so drafts
+/// still pay at large batches; the depth policy weighs each depth against the measured verify
+/// step and drafts nothing where it does not pay. Elsewhere the gate stays.
+pub(crate) fn default_mtp_ungated(
+    arch: &str,
+    mtp: bool,
+    fixed: bool,
+    integrated: bool,
+    single: bool,
+) -> bool {
+    mtp && !fixed && integrated && single && arch == "qwen4exp"
+}
+
+/// Whether `--spec-max-batch` leaves a block drafter's depth (DFlash 2, `block`, not
+/// `--spec-fixed`) to its cost model where `--spec-gate-cost-model` is not given: for a
+/// qwen4exp target on one integrated GPU (`single`: no tensor parallelism, no second stage or
+/// machine, #1373). There a verify step's rows cost little next to the weights it reads, so a
+/// few drafts still pay at 16 users; the depth policy drafts nothing where they do not. Other
+/// targets' existing DFlash commands stay gated (`--spec-gate-cost-model off` ungates them).
+pub(crate) fn default_block_ungated(
+    arch: &str,
+    block: bool,
+    fixed: bool,
+    integrated: bool,
+    single: bool,
+) -> bool {
+    block && !fixed && integrated && single && arch == "qwen4exp"
+}
+
 /// Why `--spec-draft-vocab n` cannot apply, if it cannot: it is for the MTP heads of qwen4exp,
 /// qwen35 and glm5-next and for DFlash drafters (`dflash`), and below the vocabulary's size.
 pub(crate) fn draft_vocab_unused(
@@ -689,6 +723,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         fp8: cfg.hf_fp8,
         mtp_nvfp4: split && drafts_with_mtp_head(&cfg.spec) && !bf16,
         dense_fp8: cfg.dense_fp8,
+        mtp_sparse_head: cfg.mtp_sparse_head,
     }
 }
 
@@ -782,6 +817,27 @@ pub(crate) fn saved_states_host(
     vram: Option<bool>,
 ) -> bool {
     cache && discrete && saved_slots > 0 && slot_state && tp <= 1 && vram != Some(true)
+}
+
+/// Whether prefix caching's saved states go to pinned host memory to make room for a context
+/// (#1263): `eligible` (discrete GPUs, a model with recurrent state, no tensor parallelism, no
+/// prompt-step state captures, not already on the host), some `saved_slots`, not kept in VRAM
+/// by `--prefix-states-vram` (`vram`), a KV pool that fits `fit` blocks with them in VRAM, fewer than the `need` blocks
+/// of a context, and `without()` (the fit with them on the host) at least `need`. `without` is
+/// called only when the rest holds.
+pub(crate) fn saved_states_make_room(
+    eligible: bool,
+    saved_slots: usize,
+    vram: Option<bool>,
+    fit: Option<usize>,
+    without: impl FnOnce() -> Option<usize>,
+    need: usize,
+) -> bool {
+    eligible
+        && saved_slots > 0
+        && vram != Some(true)
+        && fit.is_some_and(|f| f < need)
+        && without().is_some_and(|f| f >= need)
 }
 
 /// Recurrent-state slots for sequences being prefilled, above the decode slots: at most this
@@ -1066,16 +1122,28 @@ pub(crate) fn tower_kv_reserve(
     }
 }
 
+/// A local tensor-parallel KV fit's error: no room is [`LoadError::NoRoom`], so a GPU vision
+/// tower on the first GPU can move to the CPU and the load retry ([`vision_cpu_retry`]).
+pub(crate) fn tp_fit_error(e: fit::FitError<LoadError>) -> LoadError {
+    match e {
+        fit::FitError::Measure(e) => e,
+        fit::FitError::NoRoom { ctx, compute } => LoadError::NoRoom(format!(
+            "no room for a KV cache of {ctx} tokens next to {} MiB of compute buffers per GPU",
+            compute >> 20
+        )),
+    }
+}
+
 /// Whether [`LmEngine::load`] may load `cfg` a second time with the vision tower on the CPU
 /// after the KV fit's [`LoadError::NoRoom`]: a tower that would run on the GPU (`--mmproj`, or
 /// an HF checkpoint's own), one CUDA process (no tensor-parallel ranks over GPUs or machines,
-/// no node split).
+/// no node split). Local tensor parallelism (`--tp N` on the meta device) is one process: its
+/// tower takes the first GPU (#1217), and the retry puts it back on the CPU.
 pub(crate) fn vision_cpu_retry(cfg: &LmConfig) -> bool {
     matches!(cfg.device, DeviceChoice::Cuda)
         && !cfg.vision_cpu
         && (cfg.mmproj.is_some() || (!cfg.no_mmproj && cfg.model_path.is_dir()))
         && cfg.node.is_none()
-        && cfg.tp <= 1
         && !cfg.tp_per_gpu
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
@@ -1290,6 +1358,9 @@ pub struct LmConfig {
     /// `--spec mtp`: the head attends to the last this many positions only (0: all; `None`: the
     /// default for the model and device, [`default_mtp_window`]).
     pub mtp_window: Option<usize>,
+    /// `--spec mtp` on a safetensors checkpoint: its head attends sparsely through its own
+    /// indexer (`--mtp-sparse-head`, [`crate::hf::OpenOptions::mtp_sparse_head`]).
+    pub mtp_sparse_head: bool,
     /// `--spec mtp`: which weights the head drafts with (`--spec-draft-head-type`).
     pub draft_head_type: crate::model::core::DraftHeadType,
     /// The CPU backend's reference kernels: slower, but every op gives the same bits whatever
@@ -1680,6 +1751,15 @@ fn short_gate_on(own_graph: bool) -> bool {
     !own_graph && std::env::var_os("LEGION_DEBUG_SHORT_GATE").is_none_or(|v| v != "0")
 }
 
+/// Whether short prompts' lends are lean (#1369, [`Executor::set_lean_lend`]): of the slot
+/// tails such a lend takes, only those its staging buffers are made of are unmapped; the rest
+/// stay mapped, so the restore after it maps no VRAM for them (on an AC922 with 2 GPUs, ~0.25 s
+/// a V100 the reply's first steps ran beside). The same slots lent, the same staging: the same
+/// outputs. Unless `LEGION_DEBUG_LEAN_LEND=0` (every lent tail unmapped, as before).
+fn lean_short_lend() -> bool {
+    std::env::var_os("LEGION_DEBUG_LEAN_LEND").is_none_or(|v| v != "0")
+}
+
 impl LongPrompts {
     /// [`Self::short_min_tokens`] when it is set and below [`Self::min_tokens`].
     pub fn short_from(&self) -> Option<usize> {
@@ -1768,6 +1848,7 @@ impl LmConfig {
             spec: SpecConfig::default(),
             draft_vocab: 0,
             mtp_window: None,
+            mtp_sparse_head: false,
             draft_head_type: Default::default(),
             use_ref: false,
             host_experts: false,
@@ -1951,6 +2032,11 @@ impl Drop for QueueSlot {
 /// need a little more than measured.
 const COMPUTE_MARGIN: usize = 256 << 20;
 
+/// How long the engine idles before the expert cache takes back the VRAM a long prompt's lend
+/// left without slots (#1194, [`Worker::recv_idle`]): back-to-back long prompts (a client's
+/// next one within this) still find it lent.
+const IDLE_REFILL_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Tokens of each GPU's KV pool that keep VRAM by default where `--kv-vmm-keep` is on by
 /// default (a V100 layer split of 2 GPUs with the expert cache, #814).
 const KV_VMM_KEEP_DEFAULT: usize = 32768;
@@ -1990,6 +2076,7 @@ fn fit_tp_cache(
     native: bool,
     tier: TpTier,
     head_pool: usize,
+    vision_scratch: usize,
 ) -> Result<(usize, usize), LoadError> {
     if head_pool > 0 {
         tracing::info!(
@@ -1998,7 +2085,9 @@ fn fit_tp_cache(
              buffers on each GPU"
         );
     }
-    let margin = tp_margin(sched.max_batch) + head_pool;
+    // The GPU tower's largest image (#1217) runs on the first GPU beside the steps: its scratch
+    // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower).
+    let margin = tp_margin(sched.max_batch) + head_pool + vision_scratch;
     let spec_k = sched.spec_k;
     let err = |what: String| {
         move |e: crate::model::core::ModelError| {
@@ -2185,7 +2274,7 @@ fn fit_tp_cache(
         };
         if host > 0 {
             if device == 0 || device + host < ctx_blocks {
-                return Err(LoadError::Device(format!(
+                return Err(LoadError::NoRoom(format!(
                     "--kv-host-tokens {}: with the {} tokens the GPUs hold next to {} MiB of \
                      compute buffers per GPU, that is short of the {asked}-token context",
                     host * KV_BLOCK,
@@ -2211,15 +2300,10 @@ fn fit_tp_cache(
             measure,
         ),
     }
-    .map_err(|e| match e {
-        fit::FitError::Measure(e) => e,
-        fit::FitError::NoRoom { ctx, compute } => LoadError::Device(format!(
-            "no room for a KV cache of {ctx} tokens next to {} MiB of compute buffers per GPU",
-            compute >> 20
-        )),
-    })?;
+    .map_err(tp_fit_error)?;
     if fitted.ctx < asked {
-        // Never lowered silently: say what the asked context needs and what fits.
+        // Never lowered silently: say what the asked context needs and what fits. No room, so
+        // a GPU vision tower on the first GPU can move to the CPU and retry (#1217).
         let n_dev = layout.tp_devices.len().max(1);
         let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
         let kv = per * (asked + spec_k).div_ceil(KV_BLOCK) / n_dev;
@@ -2228,7 +2312,7 @@ fn fit_tp_cache(
         } else {
             format!("a {asked}-token context")
         };
-        return Err(LoadError::Device(format!(
+        return Err(LoadError::NoRoom(format!(
             "{what} does not fit on {n_dev} GPUs: per GPU it needs {:.1} GiB of KV cache and \
              {:.1} GiB of compute buffers (and a {:.1} GiB margin), next to {:.1} GiB free. \
              The largest context that fits is {}. Options: --ctx-size {} (or less); {}more \
@@ -2353,7 +2437,7 @@ fn fit_tp_slots(
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
     let n_dev = layout.tp_devices.len().max(1);
     if hbm_slot == 0 && lend == 0 && !(spilled && matches!(tier, TpTier::Auto(_))) {
-        return Err(LoadError::Device(format!(
+        return Err(LoadError::NoRoom(format!(
             "--kv-slots: no room for {ROUND} blocks of KV cache per sequence on the GPUs next to \
              {:.1} GiB of compute buffers per GPU; lower --max-seqs",
             gib(compute)
@@ -2362,7 +2446,7 @@ fn fit_tp_slots(
     if host > 0 {
         match &tier {
             TpTier::Off => {
-                return Err(LoadError::Device(format!(
+                return Err(LoadError::NoRoom(format!(
                     "--kv-slots: {n_seqs} slots of {} tokens need {:.1} GiB of KV cache per GPU, \
                      the GPUs have room for {:.1} GiB, and there is no host tier \
                      (--kv-host-tokens 0 or --kv-cache-tokens without it); lower --ctx-size or \
@@ -4200,8 +4284,9 @@ impl LmEngine {
     /// 12K q8_0 context fit then, #1214).
     pub fn load(cfg: LmConfig) -> Result<Self, LoadError> {
         let retry = vision_cpu_retry(&cfg).then(|| cfg.clone());
+        vision::clear_placed_on_gpu();
         match Self::load_once(cfg) {
-            Err(LoadError::NoRoom(e)) if retry.is_some() => {
+            Err(LoadError::NoRoom(e)) if retry.is_some() && vision::placed_on_gpu() => {
                 tracing::warn!(
                     error = %e,
                     "vision: the context does not fit beside the GPU vision tower; loading \
@@ -4238,6 +4323,9 @@ impl LmEngine {
         crate::model::qwen4::set_moe_fold(
             matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu(),
         );
+        // A prompt's short last chunk no longer defers the MTP take-in before it on an
+        // integrated GPU, where reading the chunk's rows back costs more (#1375).
+        spec::set_take_in_now(matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu());
         cfg.switches.apply();
         node::check_config(&cfg)?;
         tp_node::check_config(&cfg)?;
@@ -4727,6 +4815,29 @@ impl LmEngine {
                 crate::model::core::set_verify_kept_graphs(v);
             }
         }
+        // `--spec-gate-cost-model` not given: the MTP head's cost model, not the gate, decides
+        // its drafts at large batches where that is the default (#1374), before anything
+        // below sizes for the drafting batch.
+        if !cfg.spec.gate_cost_model_given
+            && default_mtp_ungated(
+                model.hp.arch.name(),
+                mtp,
+                cfg.spec.fixed,
+                integrated,
+                cfg.tp <= 1
+                    && cfg.tp_pair.is_none()
+                    && tp_start.is_none()
+                    && layout.node.is_none()
+                    && layout.stages.len() == 1,
+            )
+        {
+            cfg.spec.gate_cost_model = false;
+            tracing::info!(
+                max_batch = cfg.spec.max_batch,
+                "MTP drafts past --spec-max-batch where the depth policy finds they pay, on \
+                 this integrated GPU (--spec-gate-cost-model on: gated as elsewhere)"
+            );
+        }
         let dflash =
             cfg.spec.kind == crate::spec::SpecKind::Dflash && cfg.spec.model_drafter.is_none();
         // The rows of the target's head a DFlash drafter scores its drafts with (0: all).
@@ -4763,6 +4874,7 @@ impl LmEngine {
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,
+                        mtp_sparse_head: cfg.mtp_sparse_head,
                         ..Default::default()
                     };
                     crate::hf::open_mtp(&cfg.model_path, &hf)?
@@ -4810,8 +4922,10 @@ impl LmEngine {
         // free of the pool (every expert in VRAM, `tower_kv_reserve`), of the cache or of the
         // kept step graphs (host experts). Elsewhere after the pool (`tower_before_kv`).
         let vision_arch = gguf.architecture().unwrap_or_default();
-        // The tower runs on the first stage's GPU (#1195), the CPU without one.
-        let vision_dev = layout.stages.first().and_then(|(d, _)| *d);
+        // The tower runs on the first stage's GPU (#1195), the CPU without one. Local tensor
+        // parallelism's one stage is the meta device: the tower takes its first GPU (#1217).
+        let vision_dev = (layout.tp_devices.first().copied())
+            .or_else(|| layout.stages.first().and_then(|(d, _)| *d));
         let vision_gpu = vision_dev.and_then(cuda_index).filter(|_| !cfg.vision_cpu);
         let vision_early = tower_before_kv(vision_dev.map(|d| d.kind()));
         // Under tensor parallelism only rank 0 loads it (#1195 stage D).
@@ -4837,8 +4951,9 @@ impl LmEngine {
         let prefill_slots = cfg.prefill_slots.max(1);
         let saved_slots = cfg.prefix_cache_states;
         // With the expert cache on discrete GPUs the saved states live in pinned host memory:
-        // their VRAM goes to expert slots (#441).
-        let saved_host = saved_states_host(
+        // their VRAM goes to expert slots (#441). Also when a context does not fit beside them
+        // in VRAM (`saved_states_make_room`, below).
+        let mut saved_host = saved_states_host(
             mode == ExpertMode::Cache,
             layout
                 .stages
@@ -4861,17 +4976,51 @@ impl LmEngine {
             max_seqs: max_seqs + prefill_slots,
             use_ref: cfg.use_ref,
         };
+        // One GPU of one machine: no tensor parallelism, no second stage or node.
+        let one_gpu = cfg.tp <= 1
+            && cfg.tp_pair.is_none()
+            && tp_start.is_none()
+            && layout.node.is_none()
+            && layout.stages.len() == 1;
+        // #1373's DFlash defaults (held take-ins, a 4-bit head, ungated, a shared depth prior)
+        // apply to qwen4exp targets only, whose DFlash drafting is new with it; other targets'
+        // DFlash commands keep their output unless the flags ask for them.
+        let qwen4exp = hp.arch.name() == "qwen4exp";
+        cfg.spec.draft_hold_take_ins.get_or_insert(qwen4exp);
+        cfg.spec.draft_shared_prior.get_or_insert(qwen4exp);
         let mut drafting = match tp_node::rank0_drafting(&cfg)? {
             Some(d) => d,
             None => {
                 let share = tp_node::draft_share(&cfg, tp_start.as_ref());
-                Drafting::new(&cfg.spec, &target, dflash_vocab, share).map_err(LoadError::Device)?
+                // A qwen4exp target's DFlash drafter scores with a 4-bit copy of a 16-bit head
+                // on one integrated GPU unless `--spec-draft-lm-head model` (#1373).
+                let auto_q4 = qwen4exp && integrated && one_gpu;
+                Drafting::new(&cfg.spec, &target, dflash_vocab, share, auto_q4)
+                    .map_err(LoadError::Device)?
             }
         };
         // A block drafter drafts its whole block in one pass: up to all of it without `--spec-k`
         // (the depth policy picks less where verify rows cost).
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
+        }
+        // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
+        // not the gate, decides its depth at many users on one integrated GPU (#1373).
+        if !cfg.spec.gate_cost_model_given
+            && default_block_ungated(
+                hp.arch.name(),
+                drafting.block_drafts().is_some(),
+                cfg.spec.fixed,
+                integrated,
+                one_gpu,
+            )
+        {
+            cfg.spec.gate_cost_model = false;
+            tracing::info!(
+                max_batch = cfg.spec.max_batch,
+                "the block drafter drafts past --spec-max-batch where the depth policy finds \
+                 it pays, on this integrated GPU (--spec-gate-cost-model on: gated as elsewhere)"
+            );
         }
         let spec_k = if drafting.is_on() {
             cfg.spec.verify_k()
@@ -5003,11 +5152,11 @@ impl LmEngine {
             })
         };
         // Per stage: what its recurrent and speculative states and its rings take.
-        let vram_saved = if saved_host { 0 } else { saved_slots };
+        let vram_saved = std::cell::Cell::new(if saved_host { 0 } else { saved_slots });
         let state_bytes_with = |layers: &std::ops::Range<usize>, ring: Option<KvRing>| {
             let layers = &pool_layers(layers);
             let hp = pool_hp;
-            let mut state_bytes = (max_seqs + prefill_slots + vram_saved)
+            let mut state_bytes = (max_seqs + prefill_slots + vram_saved.get())
                 * StatePool::slot_bytes_layers(hp, layers.clone());
             if spec_k > 0 {
                 state_bytes += (max_seqs + prefill_slots)
@@ -5131,7 +5280,41 @@ impl LmEngine {
         let prompt_graphs = lean_prompt_graphs(lean, |kept| {
             fit_with(ring, false, charged(kept)).is_none_or(|f| f.0 >= pool_need)
         });
-        let fit = fit_with(ring, true, charged(prompt_graphs));
+        let mut fit = fit_with(ring, true, charged(prompt_graphs));
+        // A small discrete GPU (a 6 GB card, #1263) whose context does not fit beside the saved
+        // prefix-cache states keeps them in pinned host memory, as with the expert cache (#441),
+        // when the context then fits. Loads whose context fits keep them in VRAM as before. Not
+        // when prompt steps save states inside them (`--prefix-cache-interval` on an
+        // architecture that captures): those need the saved states beside the running ones
+        // (`Executor::can_capture_states`), else the save points cut the steps and move bits.
+        let discrete = layout
+            .stages
+            .iter()
+            .all(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu));
+        let captures =
+            cfg.prefix_cache_interval > 0 && !cfg.prefix_capture_cut && hp.arch.state_captures();
+        if saved_states_make_room(
+            !saved_host && discrete && hp.has_slot_state() && cfg.tp <= 1 && !captures,
+            saved_slots,
+            cfg.switches.saved_states_vram,
+            fit.map(|f| f.0),
+            || {
+                vram_saved.set(0);
+                fit_with(ring, false, charged(prompt_graphs)).map(|f| f.0)
+            },
+            pool_need,
+        ) {
+            saved_host = true;
+            fit = fit_with(ring, true, charged(prompt_graphs));
+            tracing::info!(
+                states = saved_slots,
+                ctx_size = cfg.ctx_size,
+                "saved prefix-cache states go to pinned host memory: the context does not fit \
+                 beside them in VRAM"
+            );
+        } else {
+            vram_saved.set(if saved_host { 0 } else { saved_slots });
+        }
         if prompt_graphs < PROMPT_GRAPHS {
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
@@ -5272,13 +5455,16 @@ impl LmEngine {
                 }
             })
             .collect();
+        // Saved states bound for pinned host memory are put there after (`saved_states_to_host`)
+        // and never take VRAM beside the KV pool sized without them (#1263).
+        let vram_saved_slots = if saved_host { 0 } else { saved_slots };
         let made = if par_hp.is_some() {
             Executor::new_glm_par(
                 model,
                 backends,
                 n_blocks,
                 max_seqs + prefill_slots,
-                saved_slots,
+                vram_saved_slots,
                 ring,
                 types,
             )
@@ -5292,7 +5478,7 @@ impl LmEngine {
                 stages,
                 n_blocks,
                 max_seqs + prefill_slots,
-                saved_slots,
+                vram_saved_slots,
                 ring,
                 types,
                 kv_spill,
@@ -5315,12 +5501,19 @@ impl LmEngine {
                 }
                 Ok(exec)
             })
+            // A capacity failure: NoRoom, so a GPU vision tower can move to the CPU and the
+            // load retry (#1217). A layout error is not one: the retry would fail the same way.
             .map_err(|e| {
-                LoadError::Device(format!(
+                let msg = format!(
                     "cannot allocate the decode state ({n_blocks} KV blocks, {max_seqs} sequences) \
                  on {}: {e}",
                     buft.name()
-                ))
+                );
+                if matches!(e, crate::model::core::ModelError::Layout(_)) {
+                    LoadError::Device(msg)
+                } else {
+                    LoadError::NoRoom(msg)
+                }
             })?;
         // The stop tokens a pick below `min_tokens` may not take (#1176). Set before the node
         // and TP followers branch off: a layer split's rank 1 makes the step's picks.
@@ -5328,7 +5521,7 @@ impl LmEngine {
         exec.set_stop_tokens(&stop_tokens);
         let mut saved_host_bytes = 0u64;
         if saved_host {
-            let moved = exec.saved_states_to_host().map_err(|e| {
+            let moved = exec.saved_states_to_host(saved_slots).map_err(|e| {
                 LoadError::Device(format!(
                     "cannot allocate the {saved_slots} saved prefix-cache states in pinned host \
                      memory: {e}"
@@ -5515,7 +5708,15 @@ impl LmEngine {
                         tp_tier_nodes = nodes.clone();
                     }
                     let (device, host) = fit_tp_cache(
-                        &mut exec, &layout, &mut cfg, sched, mtp, native_ctx, tier, head_pool,
+                        &mut exec,
+                        &layout,
+                        &mut cfg,
+                        sched,
+                        mtp,
+                        native_ctx,
+                        tier,
+                        head_pool,
+                        early_scratch,
                     )?;
                     host_tokens = host * KV_BLOCK;
                     device
@@ -6417,7 +6618,10 @@ impl LmEngine {
         let block = drafting.block_drafts().is_some();
         let depth =
             ((matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed).then(|| {
-                if block {
+                let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
+                if block && holds {
+                    crate::spec::depth::DepthModel::block_holding()
+                } else if block {
                     crate::spec::depth::DepthModel::block()
                 } else {
                     crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
@@ -6639,6 +6843,10 @@ impl LmEngine {
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
+            // A block drafter's new sequences start from its recent chains (#1373,
+            // `--spec-draft-shared-prior`).
+            seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
+                .then(Default::default),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),
             drafting,
@@ -6657,6 +6865,7 @@ impl LmEngine {
             short_gate,
             short_gated: false,
             short_restore: false,
+            lean_due: false,
             can_lend: cfg.long_prompts.min_tokens > 0,
             long_step,
             long_past,
@@ -7145,6 +7354,11 @@ struct Worker {
     /// MTP drafting without `--spec-fixed`: the depth policy's measured costs
     /// ([`crate::spec::depth`]).
     depth: Option<crate::spec::depth::DepthModel>,
+    /// A block drafter's (DFlash 2) chains of every sequence, the estimates a new sequence
+    /// starts from (#1373): the fixed prior (a 0.7 acceptance per position) had 16 new users
+    /// draft 7 deep for their first ~30 steps where the drafter's recent sequences settled at 4,
+    /// each of those verify steps ~8% dearer for nothing.
+    seq_prior: Option<crate::spec::adaptive::AdaptiveState>,
     /// The depth the drafts in flight were made for: verify steps take `1 +` this many rows per
     /// sequence (with `depth`; otherwise `1 + spec_k`).
     mtp_k: usize,
@@ -7178,6 +7392,9 @@ struct Worker {
     /// stages ([`Self::short_gated`], #1369): the steps after it do not wait for its refill
     /// ([`Self::wait_refill_at_admit`]).
     short_restore: bool,
+    /// The current lend is lean (#1369, [`Self::lend_cache`]) and [`Self::lend_rest`] has not
+    /// run: slot tails may still be mapped.
+    lean_due: bool,
     /// Whether lending is possible (cleared after a failure).
     can_lend: bool,
     /// #1216: per stage, its long prompt step's compute buffers as measured at load (empty:
@@ -7383,6 +7600,13 @@ impl Worker {
         let mut pipe = pipe::Pipe::default();
         let mut open = true;
         let mut experts_at = Instant::now();
+        // `LEGION_DEBUG_VRAM_TRACE` (#1194): free VRAM around every step.
+        let mut vram_trace = vram_trace::VramTrace::from_env(
+            crate::ggml::devices()
+                .into_iter()
+                .filter_map(cuda_index)
+                .count(),
+        );
         // `--deterministic` ([`waves`]): requests that arrived since the running wave started.
         let mut held: Vec<Job> = Vec::new();
         // Every block is free before the first request.
@@ -7412,7 +7636,7 @@ impl Worker {
                             break;
                         }
                         self.outbox.flush();
-                        match rx.recv() {
+                        match self.recv_idle(&rx) {
                             Ok(job) => {
                                 self.prefetch_first(&job.prompt);
                                 held.push(job);
@@ -7446,7 +7670,7 @@ impl Worker {
                     // Text queued outside a step (a preempted sequence's end) leaves before
                     // idling.
                     self.outbox.flush();
-                    match rx.recv() {
+                    match self.recv_idle(&rx) {
                         Ok(job) => {
                             // Its first chunk's table rows, read while it is admitted
                             // ([`first_rows`]).
@@ -7568,11 +7792,17 @@ impl Worker {
             }
             self.clock.lap(host_time::Phase::Loop, &mut at);
             let t_step = Instant::now();
+            if let Some(t) = &mut vram_trace {
+                t.before();
+            }
             let stepped = if self.pipeline_groups > 1 {
                 self.step_piped(&mut pipe, &mut decoding, &mut prefilling)
             } else {
                 self.step(&mut decoding, &mut prefilling)
             };
+            if let Some(t) = &mut vram_trace {
+                t.after(decoding.len() + pipe.len(), prefilling.len());
+            }
             if let Some(slo) = &mut self.slo {
                 // The whole step as a decoding stream waits for it: plan, forward pass,
                 // sampling and drafts.
@@ -7636,6 +7866,40 @@ impl Worker {
             self.clock.lap(host_time::Phase::Loop, &mut at);
             self.clock.step(decoding.len() + pipe.len());
         }
+    }
+
+    /// The next request, blocking while the engine is idle. #1194: a restore after a long
+    /// prompt leaves the lent tails of the expert cache without VRAM until a step runs
+    /// (`TailGate`, so that a long prompt right behind finds them still lent); when nothing
+    /// came within [`IDLE_REFILL_AFTER`], the cache takes that VRAM back and refills now, so
+    /// an idle engine keeps its VRAM in the cache rather than several GiB free per GPU.
+    fn recv_idle(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<Job>,
+    ) -> Result<Job, std::sync::mpsc::RecvError> {
+        let pending =
+            !self.lent && (self.exec.model().experts()).is_some_and(|x| x.refill_pending());
+        if pending {
+            match rx.recv_timeout(IDLE_REFILL_AFTER) {
+                Ok(job) => return Ok(job),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(std::sync::mpsc::RecvError);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let t = Instant::now();
+                    match self.exec.refill_experts() {
+                        Ok(()) => tracing::info!(
+                            ms = t.elapsed().as_secs_f64() * 1e3,
+                            "expert cache refilled while idle"
+                        ),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not refill the expert cache")
+                        }
+                    }
+                }
+            }
+        }
+        rx.recv()
     }
 
     /// Admits `job` into prefill slot `slot`: matches its prompt against the prefix cache,
@@ -7714,7 +7978,7 @@ impl Worker {
             ring,
             kv_slot,
             draft_cap: 0,
-            adaptive: Default::default(),
+            adaptive: self.seq_prior.clone().unwrap_or_default(),
             ngram: (self.spec_config.mtp_ngram > 0 && matches!(self.drafting, Drafting::Mtp(_)))
                 .then(|| crate::spec::mtp_ngram::MtpNgram::new(self.spec_config.mtp_ngram)),
             draft_ngram: None,
@@ -8316,13 +8580,15 @@ impl Worker {
             // Lent for the mapping alone (most of a second): all of the tail at once, as the
             // next sequence would lend it again for more. Only a long prompt's lend maps parts.
             blocks = usize::MAX;
-            self.lend_cache(0, 0, usize::MAX);
+            self.lend_cache(0, 0, usize::MAX, false);
             if self.lent {
                 self.lent_short = true;
                 self.exec.set_pipeline_micro(self.micro);
                 self.exec.set_micro_taper(0);
             }
         }
+        // A short prompt's lean lend: the tail's VRAM is what a full lend frees.
+        self.lend_rest();
         self.kv_tail_used = Instant::now();
         let lend = self.kv_lend.as_mut().expect("a lent KV tail");
         let host_held = lend.host_held;
@@ -8373,6 +8639,10 @@ impl Worker {
             return;
         }
         self.warming_seen = on;
+        // The warm refill (`--expert-warm-refill`, #1194) counts the traffic after the warmup.
+        if let Some(experts) = self.exec.experts_mut() {
+            experts.set_warming(on);
+        }
         // Only such a cache is told; every other load runs as before.
         if !(self.exec.model().experts()).is_some_and(|x| x.holds_warmup()) {
             return;
@@ -8538,7 +8808,7 @@ impl Worker {
                 // its full size again by a lend and the restore the loop runs next.
                 let cut = (self.exec.model().experts()).is_some_and(|x| x.cut_slots() > 0);
                 if cut && !self.lent && self.can_lend {
-                    self.lend_cache(0, 0, usize::MAX);
+                    self.lend_cache(0, 0, usize::MAX, false);
                     self.lent_short = self.lent;
                 }
             }
@@ -8554,12 +8824,25 @@ impl Worker {
     /// still to read (they share the big steps the lend sizes for); `longest`: the longest
     /// prompt's (its re-pack threshold, [`crate::residency::ResidencyConfig::lend_repack`],
     /// is per prompt).
-    fn lend_cache(&mut self, tokens: usize, longest: usize, end: usize) {
+    ///
+    /// `lean` (#1369, a short prompt's lend): slot tails the staging does not take stay mapped
+    /// ([`Executor::set_lean_lend`]) until [`Self::lend_rest`]; the micro-chunk cap counts them
+    /// free, as a full lend leaves them.
+    fn lend_cache(&mut self, tokens: usize, longest: usize, end: usize, lean: bool) {
         let t = Instant::now();
-        match self.exec.lend_experts(tokens, longest) {
+        self.exec.set_lean_lend(lean);
+        let lent = self.exec.lend_experts(tokens, longest);
+        self.exec.set_lean_lend(false);
+        self.lean_due = lean && matches!(lent, Ok(true));
+        match lent {
             Ok(true) => {
                 self.lent = true;
-                (self.long_cap, self.long_reserve) = self.long_micro_cap(end);
+                let extra = if lean {
+                    self.exec.lean_left_bytes()
+                } else {
+                    Vec::new()
+                };
+                (self.long_cap, self.long_reserve) = self.long_micro_cap(end, &extra);
                 self.exec.set_pipeline_micro(self.capped(self.long.micro));
                 self.exec.set_micro_taper(self.long.taper);
                 self.tier_fresh = true;
@@ -8577,6 +8860,25 @@ impl Worker {
                     tracing::warn!(error = %e, "could not restore the expert cache");
                 }
             }
+        }
+    }
+
+    /// After a lean lend ([`Self::lend_cache`]), before something needs the VRAM a full lend
+    /// frees (a long prompt's big steps, the KV pools' tail): lends the slot tails it left
+    /// mapped ([`Executor::lend_rest`]). The micro-chunk cap already counted them free.
+    fn lend_rest(&mut self) {
+        if !std::mem::take(&mut self.lean_due) || !self.lent {
+            return;
+        }
+        let t = Instant::now();
+        match self.exec.lend_rest() {
+            Ok(bytes) if bytes > 0 => tracing::info!(
+                ms = t.elapsed().as_secs_f64() * 1e3,
+                mib = bytes >> 20,
+                "expert cache: the short prompt's lend lent its other slot tails too"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "could not lend the rest of the expert cache"),
         }
     }
 
@@ -8689,16 +8991,23 @@ impl Worker {
     /// Smaller micro-chunks stage every expert more often, but a long step's buffer in host
     /// memory ran prompts ~10x slower (an AC922 with 3 GPUs: GLM's staging ring takes nearly
     /// all of a GPU's lent cache).
-    fn long_micro_cap(&self, end: usize) -> (usize, usize) {
+    /// `extra` (#1369, a lean lend): per CUDA device, the bytes of the slot tails the lend left
+    /// mapped, counted free as a full lend would have left them.
+    fn long_micro_cap(&self, end: usize, extra: &[(usize, u64)]) -> (usize, usize) {
         let micro = self.long.micro;
         let mut cap = micro;
+        let extra = |d: crate::ggml::Device| {
+            let c = d.discrete_cuda();
+            let mine = extra.iter().filter(|e| Some(e.0) == c);
+            mine.map(|e| e.1 as usize).sum::<usize>()
+        };
         for s in &self.long_step {
             let bytes = s.at(end, self.long_past);
             let Some(d) = s.device.filter(|_| bytes > 0) else {
                 continue;
             };
             let keep = crate::model::core::LENT_SCRATCH + LENT_MICRO_MARGIN;
-            let free = d.memory().0.saturating_sub(keep);
+            let free = (d.memory().0 + extra(d)).saturating_sub(keep);
             let fits = (free as u128 * micro as u128 / bytes as u128) as usize;
             cap = cap.min(fits / KV_BLOCK * KV_BLOCK);
         }
@@ -8754,7 +9063,13 @@ impl Worker {
         let mtp_device = match (&self.drafting, &plan.chunks[..]) {
             (Drafting::Mtp(_), &[(i, len)]) if decoding.is_empty() => {
                 let s = &prefilling[i];
-                let room = spec::device_take_in_room(s.prompt.len(), s.n_past, len, self.spec_k);
+                let room = spec::device_take_in_room(
+                    s.prompt.len(),
+                    s.n_past,
+                    len,
+                    self.spec_k,
+                    spec::take_in_now(),
+                );
                 room.zip(self.exec.mtp_rows_device())
                     .map(|(n, d)| (i, len, n, d))
             }
@@ -8851,7 +9166,10 @@ impl Worker {
         self.exec.set_hidden_from(from);
         // A decode or verify step: a drafter that gathers its take-in on the device reads the
         // captured rows where the step left them, not a copy of all of them on the host (#1181).
+        // A plain decode step's rows go to the host for a drafter that holds take-ins back
+        // (#1373): most likely the depth policy drafts nothing after it either.
         let on_device = match &self.drafting {
+            Drafting::Model(d) if d.holds_take_ins() && !plan.verify => None,
             Drafting::Model(d) if plan.chunks.is_empty() => d.reads_device_rows(),
             _ => None,
         };
@@ -8979,7 +9297,9 @@ impl Worker {
             let end = prefilling.iter().map(|s| s.prompt.len()).max().unwrap_or(0);
             // Every prompt's tokens: they share the big steps a lend sizes for (#37).
             let longest = prefilling.iter().map(left).max().unwrap_or(0);
-            self.lend_cache(prefilling.iter().map(left).sum(), longest, end);
+            // #1369: a short prompt's lend unmaps only the slot tails its staging takes.
+            let lean = !long && !self.kv_tier && lean_short_lend();
+            self.lend_cache(prefilling.iter().map(left).sum(), longest, end, lean);
             self.lent_short = !long;
             self.short_gated = self.lent && !long && self.short_gate;
             // `--kv-vmm-keep` with `--glm-parallel-decode` (#1174): a long prompt that will
@@ -9038,8 +9358,9 @@ impl Worker {
             }
         }
         // A long prompt turns a short lend into a long one until the cache is restored (the
-        // rest of a long prompt keeps big steps).
+        // rest of a long prompt keeps big steps), with all of the VRAM a long lend frees.
         if long {
+            self.lend_rest();
             self.lent_short = false;
             self.short_gated = false;
         }
@@ -9371,13 +9692,19 @@ impl Worker {
                 step_spec.record(verified, o.accepted);
                 crate::dashboard::hub::record_spec(verified, o.accepted);
                 // The n-gram's drafts teach the n-gram's estimates, not the head's.
-                if !seq.ngram_verified(drafts.tokens.len(), o.accepted) {
+                let head = !seq.ngram_verified(drafts.tokens.len(), o.accepted);
+                if head {
                     seq.adaptive.record(drafts.tokens.len(), o.accepted);
                     seq.adaptive
                         .record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
+                    if let Some(p) = &mut self.seq_prior {
+                        p.record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
+                    }
                 }
                 if let Some(d) = &mut self.depth {
-                    d.record_drafts(&drafts.confidence, o.accepted);
+                    // How far the head drafts: its own drafts only (cap 0 records none).
+                    let cap = if head { seq.draft_cap } else { 0 };
+                    d.record_drafts(cap, drafts.tokens.len(), &drafts.confidence, o.accepted);
                 }
                 for (j, &t) in o.appended.iter().enumerate() {
                     seq.n_past += 1;
@@ -9557,7 +9884,11 @@ impl Worker {
             }
         } else if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
             d.set_context(span);
-            d.record_step(rows, step_ms + sample_ms);
+            let ms = step_ms + sample_ms;
+            d.record_step(rows, ms);
+            if self.spec_config.row_cost {
+                d.record_decode_fill(rows, ms);
+            }
         }
         if matches!(self.drafting, Drafting::Model(_) | Drafting::Mtp(_)) {
             let k = self.spec_k;
@@ -9842,8 +10173,12 @@ impl Worker {
                             ran?;
                             let ms = t.elapsed().as_secs_f64() * 1e3;
                             tracing::debug!(ms, seqs = batch.len(), "model drafts");
-                            // A block drafter's pass, timed without a prompt's take-in.
-                            if let (Some(depth), true) = (&mut self.depth, chunks.is_empty()) {
+                            // A block drafter's pass, timed without a prompt's take-in. One that
+                            // holds take-ins back runs no pass in a round that drafts nothing.
+                            let passed = !d.holds_take_ins() || batch.iter().any(|r| r.max > 0);
+                            if let (Some(depth), true) =
+                                (&mut self.depth, chunks.is_empty() && passed)
+                            {
                                 depth.set_context(draft_span);
                                 depth.record_passes(batch.len(), 1, ms);
                             }

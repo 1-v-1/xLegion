@@ -42,6 +42,32 @@ fn qwen4exp_windows_the_mtp_head_on_integrated_gpus() {
 }
 
 #[test]
+fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
+    assert!(default_mtp_ungated("qwen4exp", true, false, true, true));
+    // A discrete GPU, a fixed depth, no MTP head, several GPUs or machines: the gate stays.
+    assert!(!default_mtp_ungated("qwen4exp", true, false, false, true));
+    assert!(!default_mtp_ungated("qwen4exp", true, true, true, true));
+    assert!(!default_mtp_ungated("qwen4exp", false, false, true, true));
+    assert!(!default_mtp_ungated("qwen4exp", true, false, true, false));
+    // Other architectures keep it until measured.
+    assert!(!default_mtp_ungated("qwen35", true, false, true, true));
+    assert!(!default_mtp_ungated("gemma4", true, false, true, true));
+}
+
+#[test]
+fn block_drafters_draft_ungated_on_one_integrated_gpu() {
+    assert!(default_block_ungated("qwen4exp", true, false, true, true));
+    // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
+    assert!(!default_block_ungated("qwen4exp", false, false, true, true));
+    assert!(!default_block_ungated("qwen4exp", true, true, true, true));
+    assert!(!default_block_ungated("qwen4exp", true, false, false, true));
+    assert!(!default_block_ungated("qwen4exp", true, false, true, false));
+    // Other targets' DFlash commands keep the gate (#1373 is qwen4exp's).
+    assert!(!default_block_ungated("gemma4", true, false, true, true));
+    assert!(!default_block_ungated("qwen35", true, false, true, true));
+}
+
+#[test]
 fn draft_head_type_flag_wins_over_the_default() {
     use crate::model::core::DraftHeadType as T;
     assert!(draft_head_q8(T::Q8_0, "qwen4exp", false, false));
@@ -893,6 +919,46 @@ fn saved_states_go_to_host_memory_with_the_expert_cache_on_discrete_gpus() {
     assert!(!saved_states_host(true, true, 8, false, 1, None));
 }
 
+/// #1263: a context that does not fit beside the saved states in VRAM moves them to the host,
+/// only when it then fits; a context that fits keeps them where they were.
+#[test]
+fn saved_states_make_room_only_for_a_context() {
+    let room = |n: usize| move || Some(n);
+    // A 6 GB card: no blocks with them in VRAM, 40 or 48 without, 48 needed.
+    assert!(!saved_states_make_room(
+        true,
+        8,
+        None,
+        Some(0),
+        room(40),
+        48
+    ));
+    assert!(saved_states_make_room(true, 8, None, Some(0), room(48), 48));
+    // A context that fits as it is: unchanged, and `without` is not asked.
+    let never = || -> Option<usize> { panic!("asked") };
+    assert!(!saved_states_make_room(true, 8, None, Some(48), never, 48));
+    assert!(!saved_states_make_room(true, 8, None, None, never, 48));
+    // Not eligible, no saved states, or `--prefix-states-vram`: unchanged.
+    assert!(!saved_states_make_room(false, 8, None, Some(0), never, 48));
+    assert!(!saved_states_make_room(true, 0, None, Some(0), never, 48));
+    assert!(!saved_states_make_room(
+        true,
+        8,
+        Some(true),
+        Some(0),
+        never,
+        48
+    ));
+    assert!(saved_states_make_room(
+        true,
+        8,
+        Some(false),
+        Some(10),
+        room(60),
+        48
+    ));
+}
+
 #[test]
 fn draft_head_type_f16_copies_to_f16() {
     use crate::ggml::types;
@@ -1373,9 +1439,10 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
     let mut tp = cfg.clone();
     tp.tp_per_gpu = true;
     assert!(!vision_cpu_retry(&tp));
+    // Local tensor parallelism is one process: the tower on its first GPU may move (#1217).
     let mut tp2 = cfg.clone();
     tp2.tp = 2;
-    assert!(!vision_cpu_retry(&tp2));
+    assert!(vision_cpu_retry(&tp2));
     // Nor over machines: a second load would connect to the peers again.
     let mut net = cfg.clone();
     net.tp_net = Some(crate::tp_net::TpNetConfig {
@@ -1384,4 +1451,18 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
         ..Default::default()
     });
     assert!(!vision_cpu_retry(&net));
+}
+
+#[test]
+fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
+    let e = tp_fit_error(fit::FitError::NoRoom {
+        ctx: 512,
+        compute: 3 << 20,
+    });
+    match e {
+        LoadError::NoRoom(m) => assert!(m.contains("512 tokens") && m.contains("3 MiB")),
+        other => panic!("expected NoRoom, got {other}"),
+    }
+    let e = tp_fit_error(fit::FitError::Measure(LoadError::Device("x".into())));
+    assert!(matches!(e, LoadError::Device(m) if m == "x"));
 }

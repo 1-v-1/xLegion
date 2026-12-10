@@ -138,6 +138,7 @@ impl Model {
             n,
             exclusive: false,
             split,
+            mtp: false,
         };
         let w = |name: &str| self.lw(il, name);
 
@@ -155,11 +156,12 @@ impl Model {
         // take-in in pieces without logits, then the last rows with the first drafts), here
         // those of more than 64 tokens: a pass after a decode or verify step outputs drafts,
         // and its pieces (rows past the last 8 accepted) are over 64 tokens only where a
-        // verify kept over 72. Not asked for without --dense-fp8-prompt (not logged: the
-        // reasons logged are of take-ins that asked).
+        // verify kept over 72. Asked for under --dense-fp8-prompt and by default on a
+        // compute capability 12.x GPU (#1375, [`super::mtp_in::by_default`]); not logged
+        // elsewhere (the reasons logged are of take-ins that asked).
         let asked = n_out == 0
             && !crate::model::core::dense_twins::takes_step(n)
-            && self.dense_fp8_mode() == 3;
+            && (self.dense_fp8_mode() == 3 || super::mtp_in::by_default());
         let fused = asked && {
             let why = super::mtp_in::why_not(tok, h, ge, gh, hc);
             if let Some(why) = &why {

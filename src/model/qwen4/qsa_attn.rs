@@ -1185,6 +1185,71 @@ pub enum PromptKernel {
     GwL1V = 9,
     /// [`PromptKernel::GwOne`] with the copies through L1 (no CTA beside it to share lines).
     GwOneL1 = 10,
+    /// `attn_gw_kernel` in position passes of [`pass_positions`] positions (#1237) at any
+    /// context, where [`PromptKernel::Auto`] takes them only past one pass.
+    GwPass = 11,
+}
+
+/// Positions a position pass of the GB10 prompt kernel reads (#1237; 0: one pass over the
+/// whole selection): every CTA of a pass reads K / V rows of that range of the context only,
+/// so a deep prompt step's reads stay in L2. The same bits at any value. `legion serve
+/// --qsa-attn-pass`.
+static PASS_POSITIONS: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(DEFAULT_PASS_POSITIONS);
+
+/// [`set_pass_positions`]'s default: 32,768 positions (32 MiB of one kv head's K and V rows at
+/// head size 256, F16). On a GB10, `legion qsa-bench` on real Qwen4-35B-A3B selections at
+/// 57K-110K: 0.74-0.83x one pass's time, where 16,384 gave 0.85-0.92x (more passes, each a
+/// launch with its own setup and tail).
+pub const DEFAULT_PASS_POSITIONS: i32 = 32768;
+
+/// Sets the positions of the prompt kernel's passes (0: one pass).
+pub fn set_pass_positions(n: i32) {
+    PASS_POSITIONS.store(n.max(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`set_pass_positions`]'s value.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn pass_positions() -> i32 {
+    PASS_POSITIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The position passes' running max and sum per (kv head, token) of each (device, stream),
+/// allocated on first use and grown by powers of two; never freed, since captured graphs
+/// replay its address. Prompt launches on one stream run one after the other, so they share
+/// it.
+#[cfg(feature = "cuda")]
+static PASS_SCRATCH: std::sync::Mutex<
+    Option<std::collections::HashMap<(i32, usize), (usize, usize)>>,
+> = std::sync::Mutex::new(None);
+
+/// A [`PASS_SCRATCH`] buffer of at least `bytes` for `stream` (on its current device).
+#[cfg(feature = "cuda")]
+fn pass_scratch(stream: *mut c_void, bytes: usize) -> Result<*mut f32, String> {
+    let mut dev = 0;
+    // SAFETY: plain queries and an allocation on the current device (a relaxed capture
+    // allows it).
+    unsafe {
+        if cuda::cudaGetDevice(&mut dev) != 0 {
+            cuda::cudaGetLastError();
+            return Err("qsa_attn: no current device".into());
+        }
+        let mut map = PASS_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(&(p, n)) = map.get(&(dev, stream as usize))
+            && n >= bytes
+        {
+            return Ok(p as *mut f32);
+        }
+        let n = bytes.next_power_of_two().max(1 << 20);
+        let mut p = std::ptr::null_mut();
+        if cuda::cudaMalloc(&mut p, n) != 0 {
+            cuda::cudaGetLastError();
+            return Err(format!("qsa_attn: cudaMalloc of {n} bytes"));
+        }
+        map.insert((dev, stream as usize), (p as usize, n));
+        Ok(p as *mut f32)
+    }
 }
 
 /// The prompt kernel launches take from now on ([`PromptKernel`]; `legion qsa-bench`). A graph
@@ -1938,6 +2003,12 @@ mod cuda {
         pub qn_attn_factor: f32,
         /// Set by the launcher.
         pub qn_theta_scale: f32,
+        /// Position passes of the GB10 prompt kernel (#1237; `pass_r` 0: one pass): the
+        /// running max and sum of each (kv head, token) between passes, F32
+        /// `[kv heads * tokens][2 * 16]`, and the positions a pass. `pass_k` is the launcher's.
+        pub pass_ml: *mut f32,
+        pub pass_r: i32,
+        pub pass_k: i32,
     }
 
     #[repr(C)]
@@ -2025,6 +2096,9 @@ mod cuda {
         pub fn legion_qsa_select_launch(p: *const Select, stream: *mut c_void) -> i32;
         pub fn legion_qsa_attn_launch(p: *const Attn, stream: *mut c_void) -> i32;
         pub fn cudaMemsetAsync(p: *mut c_void, v: i32, n: usize, stream: *mut c_void) -> i32;
+        pub fn cudaMalloc(p: *mut *mut c_void, n: usize) -> i32;
+        pub fn cudaGetDevice(dev: *mut i32) -> i32;
+        pub fn cudaGetLastError() -> i32;
     }
 }
 
@@ -2209,6 +2283,14 @@ unsafe fn cuda_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
     if let Some(f) = unsafe { folded(dst) } {
         // SAFETY: as above.
         unsafe { fold_params(&mut p, &f, &o, "qsa_attn")? };
+    }
+    // Prompt steps: the position passes' state (#1237; the launcher takes the passes where the
+    // context is longer than one).
+    let positions = pass_positions();
+    if p.part.is_null() && positions > 0 {
+        let items = p.grid[0] as usize * p.grid[1] as usize;
+        p.pass_ml = pass_scratch(stream, items * 2 * 16 * 4)?;
+        p.pass_r = positions;
     }
     let r = launched("qsa_attn", unsafe {
         cuda::legion_qsa_attn_launch(&p, stream)
@@ -2418,6 +2500,9 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         qn_freq_scale: 0.0,
         qn_attn_factor: 0.0,
         qn_theta_scale: 0.0,
+        pass_ml: std::ptr::null_mut(),
+        pass_r: 0,
+        pass_k: 0,
     };
     Ok(p)
 }

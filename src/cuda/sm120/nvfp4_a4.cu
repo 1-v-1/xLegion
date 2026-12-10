@@ -73,7 +73,8 @@ struct legion_nvfp4_a4 {
     int32_t unread_skips;
     // The dense TMA-fed GEMM's tile (nt 8; see legion_nvfp4_a4_gemm_launch): 0 the default, 1 the
     // kernel before #1133 r12, 2 to 5 one tile forced (A/B and the bench). Bits 8-9: a probe of
-    // tiles 2 and 4 (legion nvfp4-a4-bench; not the GEMM's outputs).
+    // tiles 2 and 4 (legion nvfp4-a4-bench; not the GEMM's outputs). Bits 12-14: the grouped
+    // 16-byte-copy GEMM's probes (nvfp4_a4_gemm's DIAG 1, 2, 4 or 5; the bench only).
     int32_t variant;
 };
 
@@ -617,7 +618,10 @@ __device__ __forceinline__ void a4_epilogue(const legion_nvfp4_a4 & p, const flo
                                             int64_t n0, int n_tok, const float * x_dec, const int64_t * d_off,
                                             float sc, float sc2, int wm, int wn, int g, int t);
 #endif
-template <class T, bool GROUPED, bool GLU, int CW, bool RES = false, bool SH = false>
+// DIAG (legion nvfp4-a4-bench's grouped probes, #1375; outputs not the GEMM's): bit 0 no MMAs
+// (copies and epilogue only), bit 1 no copies or prefetches past the prologue (MMAs on the first
+// stages), bit 2 no epilogue stores.
+template <class T, bool GROUPED, bool GLU, int CW, bool RES = false, bool SH = false, int DIAG = 0>
 __global__ void __launch_bounds__(256, T::MINB) nvfp4_a4_gemm(const legion_nvfp4_a4 p) {
 #ifdef LEGION_FP4_MMA
     constexpr int MI = T::MI, NT = T::NT, KB = T::KB, ST = T::ST, BM = T::BM, BN = T::BN;
@@ -962,14 +966,14 @@ __global__ void __launch_bounds__(256, T::MINB) nvfp4_a4_gemm(const legion_nvfp4
         asm volatile("cp.async.wait_group %0;\n" ::"n"(ST - 2));
         __syncthreads();
         const int64_t next = step + ST - 1;
-        if (next < steps) {
+        if (next < steps && !(DIAG & 2)) {
             load(next, (int) (next % ST));
         }
         asm volatile("cp.async.commit_group;\n" ::);
-        if (step % PF == 0 && step > 0) {
+        if (step % PF == 0 && step > 0 && !(DIAG & 2)) {
             prefetch(step + PF);
         }
-        if (!live(0)) {
+        if (!live(0) || (DIAG & 1)) {
             continue;  // none of this warp's tokens: it only copies
         }
         const unsigned char * ac = smem + (step % ST) * STAGE;
@@ -995,6 +999,18 @@ __global__ void __launch_bounds__(256, T::MINB) nvfp4_a4_gemm(const legion_nvfp4
         }
     }
     asm volatile("cp.async.wait_group 0;\n" ::);
+    if (DIAG & 4) {
+        // Keep the sums live without storing them.
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < MI; i++)
+#pragma unroll
+            for (int j = 0; j < NT; j++) s += acc[i][j][0] + acc[i][j][1] + acc[i][j][2] + acc[i][j][3];
+        if (s == 1234.5f) {
+            ((float *) p.dst)[0] = s;
+        }
+        return;
+    }
     a4_epilogue<MI, NT, GROUPED, GLU, RES>(p, acc, m0, n0, n_tok, x_dec, d_off, sc, sc2, wm, wn, g, t);
 #else
     __trap();  // launched only where nvfp4_a4_probe answers 1
@@ -1398,6 +1414,17 @@ int status() {
 #include "../sm90/tma.cuh"
 #include "nvfp4_a4_tma.cuh"
 
+// The grouped GEMM nvfp4_a4_gemm<ARGS..., DIAG> launched by GO, DIAG the probe of legion
+// nvfp4-a4-bench (variant bits 12-14; 0 the GEMM itself).
+#define A4_DIAG_GO(GO, ...)                                          \
+    switch (p.variant >> 12 & 7) {                                   \
+        case 1: GO(nvfp4_a4_gemm<__VA_ARGS__, 1>); break;            \
+        case 2: GO(nvfp4_a4_gemm<__VA_ARGS__, 2>); break;            \
+        case 4: GO(nvfp4_a4_gemm<__VA_ARGS__, 4>); break;            \
+        case 5: GO(nvfp4_a4_gemm<__VA_ARGS__, 5>); break;            \
+        default: GO(nvfp4_a4_gemm<__VA_ARGS__, 0>); break;           \
+    }
+
 // GROUPED_ONLY: the grouped kernels only (dense calls are -1).
 template <class T, bool GROUPED_ONLY = false>
 int gemm(const legion_nvfp4_a4 & p, cudaStream_t st) {
@@ -1413,6 +1440,20 @@ int gemm(const legion_nvfp4_a4 & p, cudaStream_t st) {
     const bool wide = T::RAW && T::KB % 2 == 0 && bases % 8 == 0 && (p.k / 64) % T::KB == 0;
     constexpr int W = T::RAW && T::KB % 2 == 0 ? 8 : 4;
     auto pick = [&](auto narrow, auto wide_kernel) { wide ? go(wide_kernel) : go(narrow); };
+    if constexpr (GROUPED_ONLY && T::MINB == 2) {
+        // The bench's probes of the two-CTA grouped tile (wide copies only).
+        if (p.plan && (p.variant >> 12 & 7)) {
+            if (!wide) {
+                return -1;
+            }
+            if (p.w2) {
+                A4_DIAG_GO(go, T, true, true, W, false, false);
+            } else {
+                A4_DIAG_GO(go, T, true, false, W, false, false);
+            }
+            return status();
+        }
+    }
     if (p.w2 && p.plan) {
         pick(nvfp4_a4_gemm<T, true, true, 4>, nvfp4_a4_gemm<T, true, true, W>);
     } else if (GROUPED_ONLY) {
@@ -1470,9 +1511,10 @@ template <class T, bool SH> int grouped16(const legion_nvfp4_a4 & p, cudaStream_
     if constexpr (SH) {
         go(nvfp4_a4_gemm<T, true, false, 16, false, true>);
     } else if (p.w2) {
-        go(nvfp4_a4_gemm<T, true, true, 16>);
+        // DIAG: legion nvfp4-a4-bench's probes (variant bits 12-14), outputs not the GEMM's.
+        A4_DIAG_GO(go, T, true, true, 16, false, false);
     } else {
-        go(nvfp4_a4_gemm<T, true, false, 16>);
+        A4_DIAG_GO(go, T, true, false, 16, false, false);
     }
     return status();
 }
@@ -1594,6 +1636,10 @@ int legion_nvfp4_a4_gemm_launch(const legion_nvfp4_a4 * p, int nt, void * stream
             const int r = grouped16<Tile<2, 4, 2, 3, 2, true>, true>(*p, st);
             return r != -1 ? r : gemm<Tile<2, 4, 2, 3, 2, true>, true>(*p, st);
         }
+        // Grouped tiles for legion nvfp4-a4-bench (#1375): the two-CTA tile with 16-byte copies;
+        // 64 tokens x 4 blocks a stage, one CTA per SM.
+        case LEGION_NVFP4_A4_TWO_CTAS | 0x200 | 4: return grouped16<Tile<2, 4, 2, 3, 2, true>, false>(*p, st);
+        case 0x400 | 4: return grouped16<Tile<2, 4, 4, 2, 1, true>, false>(*p, st);
         case 2: return gemm<Tile<2, 2, 2, 4>>(*p, st);
         case 4: return gemm<Tile<2, 4, 2, 4>>(*p, st);
         case 8: {

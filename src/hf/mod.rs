@@ -72,6 +72,10 @@ pub struct OpenOptions {
     /// `--dense-fp8`: a `qwen4_exp` checkpoint's BF16 dense projections get FP8 copies made
     /// at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore it.
     pub dense_fp8: bool,
+    /// `--mtp-sparse-head`: the MTP head's layer gets the trunk's compress ratio and attends
+    /// through its shipped indexer (sparse, as Qwen4-35B-A3B's head GGUF runs it) instead of
+    /// densely ([`qwen4::build_mtp`]). Only the drafts can change.
+    pub mtp_sparse_head: bool,
 }
 
 /// Opens the checkpoint in `dir` as a synthetic GGUF model.
@@ -152,6 +156,7 @@ pub fn open_mtp(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError> {
     // Never `--dense-fp8` copies: the drafter reads the head's BF16 weights
     // ([`dense_fp8::takes_trunk`]).
     b.dense_fp8_on = false;
+    b.mtp_sparse_head = opts.mtp_sparse_head;
     match model_type.as_str() {
         QWEN4_TYPES!() => qwen4::build_mtp(&mut b, &config).map_err(err)?,
         other => {
@@ -177,6 +182,8 @@ pub(crate) struct Builder {
     mtp_nvfp4: bool,
     /// [`OpenOptions::dense_fp8`], for this checkpoint's architecture.
     dense_fp8_on: bool,
+    /// [`OpenOptions::mtp_sparse_head`].
+    mtp_sparse_head: bool,
     /// `--dense-fp8`: the model's own layers (which get copies) and its MTP layers (which do
     /// not, [`dense_fp8::takes_trunk`]), set by the architecture's build.
     dense_fp8_layers: Option<(u64, u64)>,
@@ -208,6 +215,7 @@ impl Builder {
             stacks: HashMap::new(),
             mtp_nvfp4: false,
             dense_fp8_on: false,
+            mtp_sparse_head: false,
             dense_fp8_layers: None,
             dense_fp8_skipped: 0,
             dense_fp8_names: Vec::new(),

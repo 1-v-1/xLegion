@@ -34,6 +34,10 @@ pub(crate) const PURE: &[&str] = &[
     "hc_lo_act",
     "hc_combine",
     "hc_rms_mul",
+    // One-token Q8_0 mixer matvecs on a GB10 (#1228): one kernel each, picked by the node's
+    // shapes and parameters. Left out, each cut a decode step's capture (C=1 3% slower).
+    "hc_mv1_down",
+    "hc_mv1_up_mix",
     // The speed projection's node (`--speed-projection`): one kernel; its device tables are
     // uploaded at graph-build time, so the launch reads pointers that never move.
     "cvec_project",

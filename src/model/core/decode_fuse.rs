@@ -1,5 +1,6 @@
-//! `legion serve --decode-fuse` (#773): Qwen3.8-Flash-Next (`qwen4exp`) decode-sized steps (up to
-//! [`MAX_TOKENS`] tokens) with fewer, larger kernels in place of ggml-cuda's small ops:
+//! `legion serve --decode-fuse` (#773): `qwen4exp` (Qwen3.8-Flash-Next, Qwen4-35B-A3B)
+//! decode-sized steps (up to [`MAX_TOKENS`] tokens) with fewer, larger kernels in place of
+//! ggml-cuda's small ops:
 //!
 //! - MoE layers: the router's and the shared expert's gate logits from one matmul (the joined
 //!   pair of [`super::joined`], up to its 3 tokens), and the layer's tail as one op,

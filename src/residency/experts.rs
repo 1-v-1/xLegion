@@ -220,6 +220,13 @@ struct Layer {
     /// Its tail is lent and not refilled yet (the slots before it still have VRAM).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
     tail_lent: bool,
+    /// #1369, a lean lend ([`ExpertResidency::set_lean_lend`]): per slot, the expert it held
+    /// when the lend cleared it (empty: none recorded), and per kind whether its slot tail
+    /// stayed mapped since, so those slots still hold those bytes.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
+    lean_prev: Vec<Option<u32>>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
+    lean_kept: [bool; 3],
     /// The bounded host tier: its last slots that gave their VRAM to the KV pools' mapped
     /// tail ([`ExpertResidency::restore_leaving`]); they stay empty.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // set by the CUDA restore only
@@ -965,6 +972,15 @@ pub struct ExpertResidency {
     /// saved to start from), so the cache is far from what is routed to and the next round may
     /// plan [`COLD_SWAPS`] times as many.
     cold: bool,
+    /// [`ResidencyConfig::warm_refill`]: routed tokens of the traffic after the startup
+    /// warmup ([`Self::set_warming`]) at which the ranked refill runs; 0 once it ran (or off).
+    warm_refill: usize,
+    /// Tokens of the logged passes since the startup warmup ([`Self::set_warming`]).
+    routed: usize,
+    /// Per layer: whether its warm refill ran (or it has no cache).
+    warm_done: Vec<bool>,
+    /// [`Self::set_warming`]: the startup warmup runs.
+    warming: bool,
     /// Where the per-layer hits and misses go on exit (`--expert-split-misses`).
     split_misses: Option<PathBuf>,
     swaps: u64,
@@ -1055,6 +1071,11 @@ pub struct ExpertResidency {
     /// A short prompt's lend ([`Self::set_short_lend`]): its steps build an unlent step's ops
     /// over the staged copies, and stage from [`short_stage_min`] tokens.
     short_lend: bool,
+    /// The next lend is lean ([`Self::set_lean_lend`], #1369).
+    lean_next: bool,
+    /// The current lend left slot tails mapped ([`Self::set_lean_lend`]) that
+    /// [`Self::lend_rest`] can still lend.
+    lean_left: bool,
     /// [`ResidencyConfig::lend_keep`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     lend_keep: Vec<u64>,
@@ -2078,6 +2099,8 @@ impl ExpertResidency {
                 keep,
                 tier: in_tier,
                 tail_lent: false,
+                lean_prev: Vec::new(),
+                lean_kept: [false; 3],
                 cut: 0,
                 stage_ids: Vec::new(),
                 stage_first: 0,
@@ -2222,6 +2245,10 @@ impl ExpertResidency {
                 super::host_tier::swap_overlap()
             },
             cold: tier_prof.is_none(),
+            warm_refill: cfg.warm_refill,
+            routed: 0,
+            warm_done: Vec::new(),
+            warming: false,
             split_misses: cfg.split_misses.clone(),
             swaps: 0,
             logged: 0,
@@ -2268,6 +2295,8 @@ impl ExpertResidency {
             route_gate: cfg.route_gate,
             stage_min: cfg.stage_min_tokens as i64,
             short_lend: false,
+            lean_next: false,
+            lean_left: false,
             idle: Vec::new(),
             lend_keep: cfg.lend_keep.clone(),
             settle: cfg.settles(),
@@ -2330,6 +2359,8 @@ impl ExpertResidency {
                  routed to most"
             );
         }
+        // Layers without a cache need no warm refill.
+        me.warm_done = me.layers.iter().map(Option::is_none).collect();
         me.upload_tables(None)?;
         Ok(me)
     }
@@ -3106,6 +3137,9 @@ impl ExpertResidency {
             }
         }
         let held = self.held();
+        if count && !held && !self.warming {
+            self.routed = self.routed.saturating_add(n);
+        }
         if n > 0 && n <= LOG_TOKENS {
             if count {
                 self.logged += 1;
@@ -3221,8 +3255,9 @@ impl ExpertResidency {
             self.laps.lap("heat");
             if self.lent.is_none() && !held {
                 for d in 0..self.devices.len() {
-                    if self.rule.on_device(&self.device_swaps, d).budget > 0 {
-                        self.start_swaps(d, scope)?;
+                    let ranked = self.warm_refill_due(d, scope);
+                    if ranked || self.rule.on_device(&self.device_swaps, d).budget > 0 {
+                        self.start_swaps(d, scope, ranked)?;
                     }
                 }
             }
@@ -3266,6 +3301,31 @@ impl ExpertResidency {
         self.laps.lap("later");
         self.laps.log((self.swaps - swaps0) as usize);
         r
+    }
+
+    /// Whether the warm refill ([`ResidencyConfig::warm_refill`]) runs on device `d` in this
+    /// after-step: once the traffic since the startup warmup routed that many tokens, over the
+    /// device's layers in `scope` (all: None) that it has not refilled yet (a split
+    /// after-step, #362, and an MTP head's own after-steps cover a device's layers in several
+    /// calls; [`Self::start_swaps`] marks each layer done). Not with the bounded host tier (its
+    /// swaps read from disk).
+    fn warm_refill_due(&self, d: usize, scope: Option<&dyn Fn(usize) -> bool>) -> bool {
+        if self.warm_refill == 0 || self.routed < self.warm_refill || self.host.is_some() {
+            return false;
+        }
+        (self.layers.iter().enumerate()).any(|(il, l)| {
+            l.as_ref().is_some_and(|l| l.dev == d && l.backed)
+                && !self.warm_done[il]
+                && scope.is_none_or(|f| f(il))
+        })
+    }
+
+    /// The startup warmup begins (`true`) or is over: the warm refill
+    /// ([`ResidencyConfig::warm_refill`]) counts only the tokens routed after it, so the
+    /// warmup's synthetic prompts do not start it.
+    pub fn set_warming(&mut self, on: bool) {
+        self.warming = on;
+        self.routed = 0;
     }
 
     /// The startup warmup begins (`true`) or is over: while it runs over slots a saved heat
@@ -3408,8 +3468,10 @@ impl ExpertResidency {
         &mut self,
         d: usize,
         scope: Option<&dyn Fn(usize) -> bool>,
+        ranked: bool,
     ) -> Result<(), String> {
         let swaps = {
+            let done = &mut self.warm_done;
             let mut view: Vec<Option<&mut LayerSlots>> = self
                 .layers
                 .iter_mut()
@@ -3417,13 +3479,36 @@ impl ExpertResidency {
                 .map(|(il, l)| {
                     l.as_mut()
                         .filter(|l| l.dev == d && l.backed && scope.is_none_or(|f| f(il)))
+                        .filter(|_| !ranked || !done[il])
                         .map(|l| &mut l.slots)
                 })
                 .collect();
             let rule = self.rule.on_device(&self.device_swaps, d);
-            let swaps = plan_swaps(&mut view, cold_rule(rule, self.host.is_some() && self.cold));
-            self.cold = swaps.len() >= rule.budget;
-            swaps
+            if ranked {
+                // The warm refill: every slot whose expert is colder than one outside.
+                for (il, l) in view.iter().enumerate() {
+                    done[il] |= l.is_some();
+                }
+                if done.iter().all(|&x| x) {
+                    self.warm_refill = 0;
+                }
+                let slots = view.iter().flatten().map(|l| l.n_slots()).sum();
+                let swaps = plan_swaps(&mut view, warm_rule(slots));
+                tracing::info!(
+                    device = self.devices[d].place.cuda.unwrap_or(d),
+                    layers = view.iter().flatten().count(),
+                    swaps = swaps.len(),
+                    tokens = self.routed,
+                    "expert cache: ranked refill with the experts routed to most \
+                     (--expert-warm-refill)"
+                );
+                swaps
+            } else {
+                let swaps =
+                    plan_swaps(&mut view, cold_rule(rule, self.host.is_some() && self.cold));
+                self.cold = swaps.len() >= rule.budget;
+                swaps
+            }
         };
         self.laps.lap("plan");
         if swaps.is_empty() {
@@ -3722,6 +3807,88 @@ impl ExpertResidency {
         self.short_lend
     }
 
+    /// Makes the next [`Self::lend_for`] lean (#1369): of the slot tails it lends
+    /// (`lend_spread`), a staging device unmaps only those its staging buffers are made of, and
+    /// the rest stay mapped, unused, until the restore, which then has no VRAM to map for them
+    /// (~0.25 s a V100 on two GPUs). For a short prompt's lend, whose steps need no VRAM past
+    /// the staging. The same slots are lent and the same experts staged into the same buffers:
+    /// the same outputs. [`Self::lend_rest`] lends the rest when more VRAM is needed.
+    pub fn set_lean_lend(&mut self, on: bool) {
+        self.lean_next = on;
+    }
+
+    /// Whether the current lend left slot tails mapped ([`Self::set_lean_lend`]).
+    pub fn lean_left(&self) -> bool {
+        self.lean_left && self.lent.is_some()
+    }
+
+    /// Per CUDA device, the bytes of the slot tails the current lend left mapped
+    /// ([`Self::set_lean_lend`]): what [`Self::lend_rest`] would free.
+    pub fn lean_left_bytes(&self) -> Vec<(usize, u64)> {
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut out: Vec<(usize, u64)> = Vec::new();
+        if !self.lean_left() {
+            return out;
+        }
+        #[cfg(feature = "cuda")]
+        for l in self.layers.iter().flatten() {
+            let Some(c) = self.devices[l.dev].place.cuda else {
+                continue;
+            };
+            if l.backed || !l.tail_lent {
+                continue;
+            }
+            for k in 0..3 {
+                if let Some((n, false)) = super::cuda::mapped_tail(l.tensor(k)) {
+                    match out.iter_mut().find(|e| e.0 == c) {
+                        Some(e) => e.1 += n as u64,
+                        None => out.push((c, n as u64)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// After a lean lend ([`Self::set_lean_lend`]): unmaps the slot tails it left mapped, their
+    /// VRAM free for the next taker as after a full lend. The bytes freed (0: none were left).
+    pub fn lend_rest(&mut self) -> Result<u64, String> {
+        if !std::mem::take(&mut self.lean_left) || self.lent.is_none() {
+            return Ok(0);
+        }
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut freed = 0u64;
+        #[cfg(feature = "cuda")]
+        {
+            let mut synced = vec![false; self.devices.len()];
+            for l in self.layers.iter_mut().flatten() {
+                if l.backed || !l.tail_lent {
+                    continue;
+                }
+                // Lent now: the slots' bytes go with it.
+                l.lean_kept = [false; 3];
+                for k in 0..3 {
+                    let Some((_, false)) = super::cuda::mapped_tail(l.tensor(k)) else {
+                        continue;
+                    };
+                    // Steps queued before may still run; none reads these slots (their table
+                    // entries left them at the lend), but the unmap waits for the device.
+                    if !synced[l.dev] {
+                        if let Some(c) = self.devices[l.dev].place.cuda {
+                            super::cuda::sync_device(c)?;
+                        }
+                        synced[l.dev] = true;
+                    }
+                    if let Some(mem) = super::cuda::unback_tail(l.tensor(k))? {
+                        freed += mem.size() as u64;
+                        super::cuda::lent_pool_put(mem);
+                    }
+                }
+            }
+        }
+        Ok(freed)
+    }
+
     /// The fewest tokens a pass stages: [`ResidencyConfig::stage_min_tokens`], or in a short
     /// prompt's lend [`short_stage_min`] if fewer. Steps of fewer tokens never stage.
     pub fn stage_from(&self) -> i64 {
@@ -3803,6 +3970,9 @@ impl ExpertResidency {
     pub fn lend_for(&mut self, tokens: usize, longest: usize) -> Result<(), String> {
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
         let repack_kept = self.lend_repack > 0 && longest >= self.lend_repack;
+        // #1369: [`Self::set_lean_lend`] holds for this lend only.
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let lean = std::mem::take(&mut self.lean_next);
         if self.lent.is_some() || !self.can_lend() {
             return Ok(());
         }
@@ -3956,6 +4126,16 @@ impl ExpertResidency {
                             repacked[l.dev].1 += moves.len() - host;
                             repack[l.dev].extend(l.repack_copies(&moves));
                         }
+                        // #1369: what the tail's slots hold, for a restore after a lean lend
+                        // that left them mapped (only with VRAM and no re-pack moving them).
+                        l.lean_kept = [false; 3];
+                        l.lean_prev = if lean && l.backed && !repack_kept {
+                            let mut prev = l.slots.ready();
+                            prev.iter_mut().take(keep).for_each(|p| *p = None);
+                            prev
+                        } else {
+                            Vec::new()
+                        };
                         held[il] = l.slots.clear_from(keep);
                     }
                     Lend::Whole => held[il] = l.slots.clear(),
@@ -4059,6 +4239,7 @@ impl ExpertResidency {
                             layers,
                             parked,
                             repack: moves,
+                            lean,
                         },
                     )
                 })
@@ -4076,8 +4257,10 @@ impl ExpertResidency {
             let mut first_err = None;
             let (mut unback_ms, mut alloc_ms, mut repack_ms) = (0f64, 0f64, 0f64);
             let mut ranges_ms = 0f64;
+            let mut left_mapped = 0usize;
             for (d, r) in done {
                 let r = r.and_then(|r| {
+                    left_mapped += r.left_mapped;
                     unback_ms = unback_ms.max(r.unback_ms);
                     alloc_ms = alloc_ms.max(r.alloc_ms);
                     repack_ms = repack_ms.max(r.repack_ms);
@@ -4097,6 +4280,7 @@ impl ExpertResidency {
                     }
                 }
             }
+            self.lean_left = left_mapped > 0;
             if let Some(e) = first_err {
                 return Err(e);
             }
@@ -4104,6 +4288,8 @@ impl ExpertResidency {
             tracing::debug!(
                 unrefilled,
                 kept,
+                lean,
+                left_mapped,
                 sync_ms = ms(t_sync),
                 fill_ms,
                 from_ram,
@@ -4156,6 +4342,7 @@ impl ExpertResidency {
         leave: &[(usize, u64)],
     ) -> Result<(), String> {
         self.short_lend = false;
+        self.lean_left = false;
         let Some(held) = self.lent.take() else {
             free_first();
             return Ok(());
@@ -4190,6 +4377,15 @@ impl ExpertResidency {
     /// gives them VRAM again.
     pub fn cut_slots(&self) -> usize {
         self.layers.iter().flatten().map(|l| l.cut).sum()
+    }
+
+    /// Whether a restore's refill has not been taken in yet: its lent tails may still wait for
+    /// a step without VRAM ([`TailGate`]). [`Self::refill_unbacked`] takes it in.
+    pub fn refill_pending(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.lent.is_none() && self.restoring.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
     }
 
     /// Refills, while not lent, the layers [`Self::restore_leaving`] left without VRAM (after a
@@ -4428,6 +4624,8 @@ impl ExpertResidency {
             }
             // Per layer to restore: its device, slot ranges and the copies that refill them.
             let mut work = Vec::new();
+            // Expert copies a lean lend's kept slot tails make unneeded (#1369).
+            let mut in_place = 0usize;
             for (il, (l, held)) in self.layers.iter_mut().zip(&held).enumerate() {
                 // Not lent: only devices without parked staging (it would hold their memory).
                 let Some(l) = l
@@ -4457,15 +4655,26 @@ impl ExpertResidency {
                 // seen, those it took.
                 // The bounded host tier has no host bytes of every expert: its layers' slots
                 // only take VRAM here, and `refill` fills them from the tier's RAM slots.
+                // #1369: after a lean lend, slots whose tail stayed mapped still hold what
+                // they held: the same experts go back there (refill_placed) without a copy.
+                let prev = std::mem::take(&mut l.lean_prev);
+                let lean_kept = std::mem::take(&mut l.lean_kept);
+                let placed = lean_kept.iter().any(|&b| b) && !prev.is_empty();
                 let fills = match l.slots.ranked() {
                     _ if l.tier => Vec::new(),
+                    Some(ranked) if placed => l.slots.refill_placed(&ranked, &prev),
                     Some(ranked) => l.slots.refill(&ranked),
+                    None if placed => l.slots.refill_placed(held, &prev),
                     None => l.slots.refill(held),
                 };
                 let n_slots = l.slots.n_slots();
                 let mut copies = Vec::with_capacity(3 * fills.len());
                 for &(slot, e) in &fills {
                     for k in 0..3 {
+                        if lean_kept[k] && prev.get(slot as usize) == Some(&Some(e)) {
+                            in_place += 1;
+                            continue;
+                        }
                         let n = l.expert_bytes[k];
                         copies.push((l.addr(k, slot as usize), l.addr(k, n_slots + e as usize), n));
                     }
@@ -4524,6 +4733,7 @@ impl ExpertResidency {
             self.restoring = Some(thread);
             tracing::debug!(
                 ms = t0.elapsed().as_secs_f64() * 1e3,
+                in_place,
                 "expert cache restore"
             );
         }
@@ -5079,6 +5289,18 @@ pub(crate) fn save_heat(path: &std::path::Path, mut learned: Profile) -> std::io
 /// the chats changed, the budget is what holds the VRAM hits back, not the routing.
 pub(crate) const COLD_SWAPS: usize = 4;
 
+/// The rule of the warm refill ([`ResidencyConfig::warm_refill`]) over `slots` slots: any
+/// expert hotter than a slot's holder takes its slot, as many as there are slots, which leaves
+/// every layer's slots with its experts routed to most (ties keep the holder), as a restore's
+/// ranked refill does.
+pub(crate) fn warm_rule(slots: usize) -> SwapRule {
+    SwapRule {
+        budget: slots,
+        margin: 0.0,
+        ratio: 0.0,
+    }
+}
+
 /// `rule` for a round of swaps, its budget [`COLD_SWAPS`] times as big when `cold`.
 pub(crate) fn cold_rule(rule: SwapRule, cold: bool) -> SwapRule {
     SwapRule {
@@ -5489,10 +5711,11 @@ const RAM_FILL_BATCH: usize = 16;
 /// When the slot thread of a restore ([`ExpertResidency::restore`]) gives the lent tails
 /// (`lend_spread`: the slots past [`Layer::keep`]) their VRAM back (#37 round 27). The kept
 /// slots' layers (lent whole) go first, at once; the tails wait until a step runs (an
-/// after-step opens the gate) or something needs the whole refill. A long prompt that comes
-/// before that (back-to-back prompts, or after an idle gap) finds the tails still lent and
-/// has nothing to unmap: on a 4090 the thread re-backed all 48 tails during a 3 s gap and the
-/// next lend unmapped them again (~2 ms a layer each way, 85-101 ms of its lend).
+/// after-step opens the gate), something needs the whole refill, or the engine has idled for
+/// a while (#1194: an idle engine keeps its VRAM in the cache, not several GiB free per GPU).
+/// A long prompt that comes before that (back-to-back prompts) finds the tails still lent
+/// and has nothing to unmap: on a 4090 the thread re-backed all 48 tails during a 3 s gap
+/// and the next lend unmapped them again (~2 ms a layer each way, 85-101 ms of its lend).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct TailGate {
     open: std::sync::Mutex<bool>,
@@ -5805,6 +6028,9 @@ struct LendWork<'a> {
     /// `(CUDA index, copies)` that re-pack the kept slots ([`LayerSlots::repack_kept`]),
     /// made before any slot is unmapped (some read slots about to be lent).
     repack: Option<(usize, Copies)>,
+    /// A lean lend ([`ExpertResidency::set_lean_lend`]): slot tails its staging does not take
+    /// stay mapped.
+    lean: bool,
 }
 
 /// Device copies `(dst, src, bytes)` ([`Layer::repack_copies`]).
@@ -5833,6 +6059,8 @@ struct LendDone {
     alloc_ms: f64,
     ranges_ms: f64,
     repack_ms: f64,
+    /// Slot tails a lean lend left mapped ([`LendWork::lean`]).
+    left_mapped: usize,
 }
 
 /// Whether a whole lend takes the kept staging of a lend that kept slots (#37): with kept
@@ -5863,6 +6091,7 @@ impl LendWork<'_> {
             mut layers,
             mut parked,
             repack,
+            lean,
         } = self;
         let t = std::time::Instant::now();
         let repacked = match repack {
@@ -5877,6 +6106,7 @@ impl LendWork<'_> {
                 alloc_ms: 0.0,
                 ranges_ms: 0.0,
                 repack_ms,
+                left_mapped: 0,
             };
         }
         let reused = (reuse || adopt)
@@ -5886,12 +6116,19 @@ impl LendWork<'_> {
             };
         let stages = stage.is_some();
         let t = std::time::Instant::now();
+        // #1369, a lean lend: the slot tails no staging buffer takes stay mapped, and the
+        // staging buffers take the parts the plan over every lent part picked.
+        let (stay, planned) = match &stage {
+            Some((_, need, _)) if lean => lean_plan(&layers, need, reused, reuse),
+            _ => Default::default(),
+        };
         // The slots' VRAM, kept for the staging buffers (freed at once without staging).
         let mut pool = Vec::new();
         let unback = layers
             .iter_mut()
-            .filter(|(_, mode, _)| *mode != Lend::Keep)
-            .try_for_each(|(_, mode, l)| {
+            .enumerate()
+            .filter(|(_, (_, mode, _))| *mode != Lend::Keep)
+            .try_for_each(|(i, (_, mode, l))| {
                 l.backed = false;
                 l.tail_lent = *mode == Lend::Tail;
                 (0..3).try_for_each(|k| {
@@ -5900,6 +6137,10 @@ impl LendWork<'_> {
                         let tail = *mode == Lend::Tail;
                         l.shared[k] =
                             super::cuda::slot_handles(l.tensor(k), tail).filter(|_| reuse);
+                    }
+                    if stay.contains(&(i, k)) {
+                        l.lean_kept[k] = true;
+                        return Ok(());
                     }
                     let mem = if *mode == Lend::Tail {
                         super::cuda::unback_tail(l.tensor(k))?
@@ -5935,7 +6176,14 @@ impl LendWork<'_> {
                 drop(parked.take());
                 let pooled: std::collections::HashSet<u64> =
                     pool.iter().flat_map(|m| m.handles()).map(|h| h.0).collect();
-                let st = super::staging::Staging::new(c, &need, rows, ring, pool, reuse)?;
+                // The lean plan, if the parts came out as it saw them.
+                let sizes: Vec<usize> = pool.iter().map(|m| m.size()).collect();
+                let st = match planned.filter(|(want, _)| *want == sizes) {
+                    Some((_, plan)) => {
+                        super::staging::Staging::with_plan(c, &need, rows, ring, pool, plan)?
+                    }
+                    None => super::staging::Staging::new(c, &need, rows, ring, pool, reuse)?,
+                };
                 (st, true, pooled)
             };
             alloc_ms = ms(t);
@@ -6050,9 +6298,96 @@ impl LendWork<'_> {
             alloc_ms,
             ranges_ms,
             repack_ms,
+            left_mapped: stay.len(),
         }
     }
 }
+
+/// #1369, a lean lend's plan ([`ExpertResidency::set_lean_lend`]) over a device's `layers`
+/// before they unmap anything: the tensors `(index into layers, kind)` whose slot tail stays
+/// mapped, and the staging plan over the parts the others hand out, in the order the unback
+/// hands them (with those parts' sizes, to check them against). A tail stays when it is a
+/// packed staged layer's own lent tail that no buffer takes: with kept staging that fits
+/// (`reused`) every such tail, else those [`plan_staging_sized`] (`cover`) over every part the
+/// lend would hand out leaves to be freed. Whole lent layers and a kept staging's tails
+/// unmap as before.
+#[cfg(feature = "cuda")]
+fn lean_plan(
+    layers: &[(bool, Lend, &mut Layer)],
+    need: &[usize],
+    reused: bool,
+    cover: bool,
+) -> LeanPlan {
+    // Per part the unback would hand out: its tensor, bytes and whether it may stay.
+    let mut parts: Vec<((usize, usize), usize, bool)> = Vec::new();
+    for (i, (stages, mode, l)) in layers.iter().enumerate() {
+        let packed = *stages && !l.stage_ids.is_empty();
+        for k in 0..3 {
+            let t = l.tensor(k);
+            match mode {
+                Lend::Keep => {}
+                Lend::Tail => match super::cuda::mapped_tail(t) {
+                    Some((n, false)) => parts.push(((i, k), n, packed)),
+                    // A kept staging buffer's: unmapped, it hands nothing out.
+                    Some((_, true)) | None => {}
+                },
+                Lend::Whole => {
+                    if let Some(n) = super::cuda::mapped_slots(t) {
+                        parts.push(((i, k), n, false));
+                    }
+                }
+            }
+        }
+    }
+    if reused {
+        let stay = parts.iter().filter(|p| p.2).map(|p| p.0).collect();
+        return (stay, None);
+    }
+    let sizes: Vec<(usize, bool)> = parts.iter().map(|p| (p.1, p.2)).collect();
+    let (stays, left, plan) = lean_split(&sizes, need, cover);
+    let stay = stays.into_iter().map(|p| parts[p].0).collect();
+    (stay, Some((left, plan)))
+}
+
+/// [`lean_plan`] over parts `(bytes, may stay)` in the order a lend hands them out: the
+/// [`plan_staging_sized`] (`cover`) over all of them, then the parts that may stay and that
+/// no buffer takes (their indices), the sizes of the others (the parts the lend hands out),
+/// and the plan renumbered over those. The buffers take the same parts as over all of them.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))] // used by `lean_plan` (CUDA only) and tests
+pub(super) fn lean_split(
+    parts: &[(usize, bool)],
+    need: &[usize],
+    cover: bool,
+) -> (Vec<usize>, Vec<usize>, Vec<(usize, Vec<usize>)>) {
+    let sizes: Vec<usize> = parts.iter().map(|p| p.0).collect();
+    let plan = plan_staging_sized(&sizes, need, cover);
+    let mut taken = vec![false; parts.len()];
+    for p in plan.iter().flat_map(|(_, picked)| picked) {
+        taken[*p] = true;
+    }
+    let stays = |p: usize| parts[p].1 && !taken[p];
+    // The parts that unmap, renumbered in their order.
+    let mut at = vec![usize::MAX; parts.len()];
+    let mut left = Vec::new();
+    for p in (0..parts.len()).filter(|&p| !stays(p)) {
+        at[p] = left.len();
+        left.push(parts[p].0);
+    }
+    let plan = plan
+        .into_iter()
+        .map(|(i, picked)| (i, picked.into_iter().map(|p| at[p]).collect()))
+        .collect();
+    let stay = (0..parts.len()).filter(|&p| stays(p)).collect();
+    (stay, left, plan)
+}
+
+/// [`lean_plan`]'s result: the tensors whose tail stays mapped, and the staging plan with the
+/// sizes of the parts it is over.
+#[cfg(feature = "cuda")]
+type LeanPlan = (
+    std::collections::HashSet<(usize, usize)>,
+    Option<(Vec<usize>, Vec<(usize, Vec<usize>)>)>,
+);
 
 /// Queues `copies` `(dst, src, bytes)` on a copy stream of CUDA device `device` and waits
 /// for them.

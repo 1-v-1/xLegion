@@ -72,7 +72,7 @@ pub(crate) mod mmq_preq;
 pub use mmq_preq::set_mmq_preq;
 pub(crate) mod norm_rope;
 pub mod nvfp4_once;
-pub use nvfp4_once::set_nvfp4_once;
+pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once};
 pub mod head_mm;
 pub use head_mm::set_head_mm;
 pub(crate) mod head_split;
@@ -1533,6 +1533,10 @@ pub struct Pass<'a> {
     /// ([`GroupShape::last_only`], [`paged::attention_last`]); shared by the groups, which run
     /// one after another. `None`: every row computed.
     pub(crate) split: Option<Tensor<'a>>,
+    /// An MTP head drafts from this step's captured rows ([`StepOpts::mtp`]): a capture of
+    /// the last layer is what that head reads, not a draft model's tap (qwen4exp's
+    /// hyper-connection streams against a block input).
+    pub(crate) mtp: bool,
 }
 
 impl<'a> Pass<'a> {
@@ -2538,9 +2542,12 @@ impl Model {
                     j.as_ref().map_or(0, of)
                 };
                 let (small, prompt) = (count(types::F32), count(types::BF16));
+                let merged = j.as_ref().map_or(0, |j| {
+                    j.tensors().filter(|t| joined::quant_type(t.ty())).count()
+                });
                 tracing::info!(
                     "weight pairs read as one matrix: {small} by small steps, {prompt} by \
-                     prompt steps"
+                     prompt steps, {merged} merged GGUF weights by decode steps"
                 );
                 j
             })
@@ -2630,7 +2637,8 @@ impl Model {
         x: Tensor<'a>,
     ) -> Option<Vec<Tensor<'a>>> {
         let n: i64 = x.ne()[1..].iter().product();
-        if !(joined::takes(n) || joined::takes_prompt(n)) || x.ne()[1] != n || names.len() < 2 {
+        let takes = joined::takes(n) || joined::takes_prompt(n) || joined::takes_quant(n);
+        if !takes || x.ne()[1] != n || names.len() < 2 {
             return None;
         }
         let names: Vec<String> = names.iter().map(|m| format!("blk.{il}.{m}")).collect();
@@ -2661,6 +2669,9 @@ impl Model {
             .iter()
             .map(|m| self.w(m).ok())
             .collect::<Option<Vec<_>>>()?;
+        if joined::quant_type(ws[0].ty()) {
+            return self.mm_merged(ctx, &ws, x, Some(&names[0]));
+        }
         let j = self.joined()?.get_run(&ws)?;
         if !joined::serves(j.ty(), n) {
             return None;
@@ -2679,6 +2690,56 @@ impl Model {
             self.linear.hint(ctx, &names[0], j, r);
             r
         };
+        let rows: Vec<i64> = ws.iter().map(|w| w.ne()[1]).collect();
+        Some(joined::split_run(ctx, r, &rows))
+    }
+
+    /// The weight a GGUF stored as one, which the loader opened as the parts `ws` (in order,
+    /// views of its bytes), if it is one (#1228).
+    pub(crate) fn merged_weight<'a>(&'a self, ws: &[Tensor<'a>]) -> Option<Tensor<'a>> {
+        self.joined()?.get_run(ws)
+    }
+
+    /// `w @ x` for the parts `ws` of a merged GGUF weight ([`joined::MERGED`], quantized, in
+    /// storage order) as one ggml matmul of the weight they were split from (#1228), as row views
+    /// of its result: where the step is a decode step ([`joined::takes_quant`]) and each part's
+    /// own matmul would run on ggml-cuda's vector kernel too (no Legion kernel takes it), which
+    /// sums every row on its own: each view has the bits of that part's matmul. `hint`: the
+    /// weight whose precision mark [`linear::Linear::mul_mat`] puts on the parts' matmuls
+    /// (`None`: a plain `ctx.mul_mat`, as the hyper-connection mixers run). `None`: run each.
+    pub(crate) fn mm_merged<'a>(
+        &'a self,
+        ctx: &'a Context,
+        ws: &[Tensor<'a>],
+        x: Tensor<'a>,
+        hint: Option<&str>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        let n = x.ne()[1];
+        let ggml_route = |w: Tensor<'_>| {
+            !(dense_mv::takes(w, x)
+                || dense_mv::takes_small(&[w], x)
+                || dense_mv::takes_wide_chain(w, x)
+                || q8_head::takes_out(w, x)
+                || crate::model::q8_mmq::takes(w, x)
+                || q_small_m::takes(w, x)
+                || crate::model::tu_mmq::takes(w, x)
+                || crate::model::q40_mm::takes(w, x))
+        };
+        let fits = joined::takes_quant(n)
+            && x.ty() == types::F32
+            && x.ne()[2..] == [1, 1]
+            && ws.len() >= 2
+            && ws
+                .iter()
+                .all(|&w| joined::quant_type(w.ty()) && ggml_route(w));
+        if !fits {
+            return None;
+        }
+        let j = self.joined()?.get_run(ws)?;
+        let r = ctx.mul_mat(j, x);
+        if let Some(name) = hint {
+            self.linear.hint(ctx, name, j, r);
+        }
         let rows: Vec<i64> = ws.iter().map(|w| w.ne()[1]).collect();
         Some(joined::split_run(ctx, r, &rows))
     }
@@ -3167,7 +3228,8 @@ impl Model {
     }
 
     /// Layer `il`'s routed gate and up matmuls of `x` and their SwiGLU on
-    /// [`nvfp4_once::swiglu_id`] (`--nvfp4-once`, #836), when it takes them.
+    /// [`nvfp4_once::swiglu_id`] (`--nvfp4-once`, #836; one-token steps #1241), when it takes
+    /// them.
     fn once_glu<'a>(
         &'a self,
         ctx: &'a Context,
@@ -3594,6 +3656,7 @@ impl Model {
             n,
             exclusive: false,
             split: None,
+            mtp: opts.mtp,
         };
         let arch = &hp.arch;
         let x = match inputs.res_in {
@@ -4034,10 +4097,18 @@ impl Model {
             }
             _ => match self.lmm_dense(ctx, il, &users[..2], h).as_deref() {
                 Some(&[qkv, z]) => (qkv, z),
-                _ => (
-                    self.lmm_q(ctx, il, "attn_qkv.weight", h, hq)?,
-                    self.lmm_q(ctx, il, "attn_gate.weight", h, hq)?,
-                ),
+                // A GGUF's merged `attn_qkv_gate` (#1228): one-token steps only, where qkv's
+                // row view is contiguous (the conv's reshape needs it).
+                _ => match (h.ne()[1] == 1)
+                    .then(|| self.lmm_joined(ctx, il, users[0], users[1], h))
+                    .flatten()
+                {
+                    Some(qz) => qz,
+                    None => (
+                        self.lmm_q(ctx, il, "attn_qkv.weight", h, hq)?,
+                        self.lmm_q(ctx, il, "attn_gate.weight", h, hq)?,
+                    ),
+                },
             },
         };
         // Dense models' steps of a few users on a GB10 (#689 round 13): z's FP8 GEMM on the side
@@ -4423,6 +4494,13 @@ impl Model {
         let ab = prep
             .then(|| self.lmm_joined(ctx, il, ab_names[0], ab_names[1], h))
             .flatten()
+            // A GGUF's merged `ssm_beta_alpha` (beta first, #1228).
+            .or_else(|| {
+                let (beta, alpha) = prep
+                    .then(|| self.lmm_joined(ctx, il, ab_names[1], ab_names[0], h))
+                    .flatten()?;
+                Some((alpha, beta))
+            })
             .or_else(|| {
                 match prep
                     .then(|| self.lmm_mvf(ctx, il, &ab_names, h))
@@ -5420,6 +5498,9 @@ impl Model {
             },
         };
         tap.tap("ffn_moe_logits", il, logits);
+        // On CUDA `router_mv`'s weights node launches the one kernel that writes the logits,
+        // the ids and the weights; its logits and ids nodes launch nothing.
+        let by_router_mv = routed.is_some();
         let (selected, w) = if !router {
             // ggml's chain, whose steps the taps name
             let probs = ctx.soft_max(logits);
@@ -5451,8 +5532,13 @@ impl Model {
         // ggml-cuda runs as one fused top-k MoE kernel instead of nine (with
         // `--stable-fusions`, whatever the layout).
         if router {
-            // With `--decode-fuse` the tail op finds the weights itself.
-            graph.borrow_mut().expand(if df { selected } else { w });
+            // With `--decode-fuse` the tail op finds the weights itself, but `router_mv`'s
+            // weights node goes in all the same: without it nothing wrote the logits and ids
+            // the experts and the tail read (#1243: an MMU fault on compute capability 9.0+,
+            // where steps of 1-3 tokens take `router_mv`).
+            graph
+                .borrow_mut()
+                .expand(if df && !by_router_mv { selected } else { w });
         } else {
             stable_fusions::pin_router(graph, logits, w);
         }
@@ -5815,8 +5901,10 @@ impl Model {
             } {
                 Some(out)
             } else if let Some(act) = self.once_glu(ctx, il, x, selected)? {
-                // Verify steps on a GB10 with `--nvfp4-once`: gate, up, their scales and the
-                // SwiGLU in one op reading each routed expert once, the bits of the ops below.
+                // Verify steps on a GB10 with `--nvfp4-once`, and decode steps there (#1241, rows
+                // that fill its warps unless `--nvfp4-mv1` / `--no-nvfp4-mv1`): gate, up, their
+                // scales and the SwiGLU in one op reading each routed expert once, the bits of
+                // the ops below.
                 Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             } else if mmvq_glu::takes(refs.gate, refs.up, n) {
                 // Decode and verify steps on ggml's NVFP4 MMVQ: gate, up and the SwiGLU in the

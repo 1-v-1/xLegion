@@ -18,6 +18,15 @@ legion serve \
   --prefix-cache-states 0
 ```
 
+### Images
+
+The checkpoint ships its vision tower (`model.visual.*`, BF16), and the command above loads it: requests may carry
+images, and `/v1/models` lists `vision`. `--no-mmproj` leaves it out. The tower runs on the GPU (2026-12-09): a
+1024 × 768 image (768 image tokens, an 816-token request) encodes in 0.36 s and its first token comes 0.64 s after
+the request; sent again, its rows come from a cache (TTFT 0.26 s). Smaller images encode in 0.05-0.16 s (TTFT
+0.18-0.35 s). With thinking on, the reasoning and the answer come back split. Text-only requests give the same
+output as with `--no-mmproj` (the same 8K-prompt reply).
+
 ## Legion, MTP
 
 The same command plus the checkpoint's own MTP head:
@@ -28,6 +37,16 @@ The same command plus the checkpoint's own MTP head:
 
 The draft depth follows the measured step times (up to 8 drafts on a GB10). Adding `--deterministic --spec-k 3`
 fixes it at 3, so the text repeats run to run; it is slower at 1 and 4 users (see below).
+
+## Legion, DFlash 2
+
+The first command plus RadixArk's DFlash 2 drafter, `RadixArk/Qwen4-35B-A3B-Dflash2` (the downloaded snapshot, BF16
+safetensors as shipped):
+
+```sh
+  --spec dflash \
+  --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2
+```
 
 ## Long context
 
@@ -87,6 +106,19 @@ MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the
   run; with `--deterministic` it repeats. A chat with thinking on and a tool splits the reasoning and returns the
   tool call.
 
+DFlash 2 (2026-12-09, the adaptive depth, #1373; one session, ABBA, the mean of two servers per build): 60.6 / 112.6 /
+84.9 tok/s on the same chats, 139.2 total at 4 users, 198.6 at 8, 287.6 at 16; prefill 4,231 / 4,424 / 4,042 (the
+drafter takes in the prompt as it runs). The same session before #1373 (#323's build): 58.0 / 102.6 / 75.1, 129.8 at
+4 users, 167.1 at 8, 242.8 at 16; prefill 4,222 / 4,420 / 4,035. For a qwen4exp target on one GB10 the drafter scores
+with a 4-bit copy of the BF16 output head, keeps drafting past 8 users where the depth policy finds it pays, holds its
+take-ins back while nothing is drafted and starts new users from the drafter's recent depths. Mean accepted length 3.3
+on the chats (up to 7 drafts a step), 2.0-2.1 at 4 to 16 users. The chats' text is the same before and after #1373
+with the adaptive depth, and differs from the text without drafting after 200-250 characters. Before #1373 (#323's
+build, an earlier session), `--deterministic` (k 7) gave 58.6 / 104.8 / 76.5, 108.9 at 4 users, 273.1 at 16, and
+`--deterministic --spec-k 3` 59.7 / 83.2 / 71.5, 132.2, 286.1, both with the same text as the adaptive depth. The drafter
+reads the next layer's block input after layers 19, 23, 27, 31 and 35 (vLLM's `block_input` tap); vLLM itself refuses
+DFlash for this architecture so far.
+
 Long context (2026-12-07, one request each, prefill / decode tok/s):
 
 | Prompt tokens | Legion | vLLM |
@@ -105,6 +137,8 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 - `--ctx-size` (`131072`, `1048576` for long context): Maximum tokens per sequence (prompt plus output). The KV cache is shared, so short requests do not reserve it.
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
 - `--spec` (`mtp`): Speculative decoding with the checkpoint's own multi-token-prediction head. The head's experts are BF16 in the file and are requantized to Q8_0 at load (54 MiB); drafts use a 4-bit copy of the output head. Every draft is verified by the full model.
+- `--spec` (`dflash`, DFlash 2 command): Speculative decoding with a block-diffusion drafter: one pass of a small model that reads the target's hidden states drafts up to 7 tokens, and one verify step checks them. Output-moving: the verify steps round differently from plain decode.
+- `--spec-draft` (`RadixArk/Qwen4-35B-A3B-Dflash2`): The drafter, RadixArk's DFlash 2 checkpoint for this model (5 layers, blocks of 8, Apache-2.0).
 
 ## Optional
 
