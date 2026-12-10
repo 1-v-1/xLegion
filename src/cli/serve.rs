@@ -378,6 +378,16 @@ pub(super) struct ModelArgs {
     /// the same outputs. At several sequences it also folds different users' routings.
     #[arg(long, value_name = "ROUTINGS", value_parser = non_negative, default_value_t = 0.0)]
     pub expert_heat_pass_cap: f32,
+    /// Once the traffic after the startup warmup has routed this many tokens, the expert
+    /// cache takes in the experts routed to most at once: every slot whose expert is colder
+    /// than one outside the cache swaps (as the refill after a long prompt's lend does),
+    /// instead of `--expert-swaps` copies per pass, so a fresh server does not spend its first
+    /// requests reading most experts from host memory (an AC922 with 2 GPUs, Qwen3.8-Flash-Next
+    /// UD-Q4_K_XL + MTP, 16 users right after load: hit rate 0.70-0.74 -> 0.90-0.91 and their
+    /// 128 tokens 17.0-18.7 -> 15.8-16.1 s; later traffic unchanged). The startup warmup does
+    /// not count. 0: never. Placement only: the same outputs.
+    #[arg(long, value_name = "TOKENS", default_value_t = 2048)]
+    pub expert_warm_refill: usize,
     /// Hybrid decode (CUDA; decode and verify steps of up to 8 tokens): the host computes this
     /// share of each MoE layer's missed experts (those read from host memory) on a pinned
     /// worker pool per NUMA node while the GPU computes the rest, cutting the bytes the GPU
@@ -1146,6 +1156,7 @@ impl ModelArgs {
             device_swaps: self.expert_swaps_device.clone(),
             decay: self.expert_heat_decay,
             heat_pass_cap: self.expert_heat_pass_cap,
+            warm_refill: self.expert_warm_refill,
             fetch: self.expert_fetch,
             arena: !self.no_expert_arena,
             staging: self.prefill_staging,

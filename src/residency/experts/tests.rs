@@ -546,6 +546,38 @@ fn a_cold_cache_plans_more_swaps_a_round() {
     assert_eq!((cold.margin, cold.ratio), (rule.margin, rule.ratio));
 }
 
+/// #1194: the warm refill swaps every slot whose expert is colder than one outside, over all
+/// layers at once, and leaves each layer with its hottest experts; ties keep the holder.
+#[test]
+fn the_warm_refill_leaves_every_layer_its_hottest_experts() {
+    use crate::residency::policy::{LayerSlots, plan_swaps};
+    let mut a = LayerSlots::new(8, 3);
+    let mut b = LayerSlots::new(8, 2);
+    a.fill(&[0, 1, 2]);
+    b.fill(&[0, 1]);
+    a.add_heat(&[1.0, 0.0, 9.0, 0.0, 5.0, 7.0, 0.5, 0.0]);
+    b.add_heat(&[0.0, 2.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0]);
+    let rule = super::warm_rule(5);
+    assert_eq!((rule.budget, rule.margin, rule.ratio), (5, 0.0, 0.0));
+    let swaps = plan_swaps(&mut [Some(&mut a), Some(&mut b)], rule);
+    // Layer 0: 4 and 5 take the slots of 0 and 1 (2 stays); layer 1: 3 takes 0's slot and
+    // 2 (as hot as 1) does not take 1's.
+    assert_eq!(swaps.len(), 3);
+    for s in &swaps {
+        let l = if s.layer == 0 { &mut a } else { &mut b };
+        l.complete(s.slot);
+    }
+    let held = |l: &LayerSlots| {
+        let mut v: Vec<u32> = l.ready().into_iter().flatten().collect();
+        v.sort();
+        v
+    };
+    assert_eq!(held(&a), vec![2, 4, 5]);
+    assert_eq!(held(&b), vec![1, 3]);
+    // Nothing left to swap: a second round plans none.
+    assert!(plan_swaps(&mut [Some(&mut a), Some(&mut b)], rule).is_empty());
+}
+
 #[test]
 fn the_warmup_is_not_learned_from_only_over_a_saved_heat_file() {
     assert!(super::hold_applies(true, true));

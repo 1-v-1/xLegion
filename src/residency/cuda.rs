@@ -1325,6 +1325,12 @@ pub fn free_vram(device: usize) -> Result<usize, String> {
     Ok(raw_free_vram(device)? + lent_pool::bytes(device))
 }
 
+/// Free VRAM on `device` as the driver reports it, without the lent pool's bytes (the VRAM
+/// trace, #1194).
+pub fn raw_free(device: usize) -> Result<usize, String> {
+    raw_free_vram(device)
+}
+
 /// Free VRAM on `device`, as the driver reports it.
 fn raw_free_vram(device: usize) -> Result<usize, String> {
     use_device(device)?;

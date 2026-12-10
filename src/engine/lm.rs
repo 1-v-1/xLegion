@@ -60,6 +60,7 @@ mod tp_node;
 pub mod tp_pair;
 mod vision;
 mod vram;
+mod vram_trace;
 mod waves;
 use chat_format::ChatFormat;
 use response_format::{Constraint, GrammarCache, MaskPool};
@@ -2021,6 +2022,11 @@ impl Drop for QueueSlot {
 /// VRAM the expert cache leaves beside the measured step compute buffers, for the steps that
 /// need a little more than measured.
 const COMPUTE_MARGIN: usize = 256 << 20;
+
+/// How long the engine idles before the expert cache takes back the VRAM a long prompt's lend
+/// left without slots (#1194, [`Worker::recv_idle`]): back-to-back long prompts (a client's
+/// next one within this) still find it lent.
+const IDLE_REFILL_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Tokens of each GPU's KV pool that keep VRAM by default where `--kv-vmm-keep` is on by
 /// default (a V100 layer split of 2 GPUs with the expert cache, #814).
@@ -7480,6 +7486,13 @@ impl Worker {
         let mut pipe = pipe::Pipe::default();
         let mut open = true;
         let mut experts_at = Instant::now();
+        // `LEGION_DEBUG_VRAM_TRACE` (#1194): free VRAM around every step.
+        let mut vram_trace = vram_trace::VramTrace::from_env(
+            crate::ggml::devices()
+                .into_iter()
+                .filter_map(cuda_index)
+                .count(),
+        );
         // `--deterministic` ([`waves`]): requests that arrived since the running wave started.
         let mut held: Vec<Job> = Vec::new();
         // Every block is free before the first request.
@@ -7509,7 +7522,7 @@ impl Worker {
                             break;
                         }
                         self.outbox.flush();
-                        match rx.recv() {
+                        match self.recv_idle(&rx) {
                             Ok(job) => {
                                 self.prefetch_first(&job.prompt);
                                 held.push(job);
@@ -7543,7 +7556,7 @@ impl Worker {
                     // Text queued outside a step (a preempted sequence's end) leaves before
                     // idling.
                     self.outbox.flush();
-                    match rx.recv() {
+                    match self.recv_idle(&rx) {
                         Ok(job) => {
                             // Its first chunk's table rows, read while it is admitted
                             // ([`first_rows`]).
@@ -7665,11 +7678,17 @@ impl Worker {
             }
             self.clock.lap(host_time::Phase::Loop, &mut at);
             let t_step = Instant::now();
+            if let Some(t) = &mut vram_trace {
+                t.before();
+            }
             let stepped = if self.pipeline_groups > 1 {
                 self.step_piped(&mut pipe, &mut decoding, &mut prefilling)
             } else {
                 self.step(&mut decoding, &mut prefilling)
             };
+            if let Some(t) = &mut vram_trace {
+                t.after(decoding.len() + pipe.len(), prefilling.len());
+            }
             if let Some(slo) = &mut self.slo {
                 // The whole step as a decoding stream waits for it: plan, forward pass,
                 // sampling and drafts.
@@ -7713,6 +7732,40 @@ impl Worker {
             self.clock.lap(host_time::Phase::Loop, &mut at);
             self.clock.step(decoding.len() + pipe.len());
         }
+    }
+
+    /// The next request, blocking while the engine is idle. #1194: a restore after a long
+    /// prompt leaves the lent tails of the expert cache without VRAM until a step runs
+    /// (`TailGate`, so that a long prompt right behind finds them still lent); when nothing
+    /// came within [`IDLE_REFILL_AFTER`], the cache takes that VRAM back and refills now, so
+    /// an idle engine keeps its VRAM in the cache rather than several GiB free per GPU.
+    fn recv_idle(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<Job>,
+    ) -> Result<Job, std::sync::mpsc::RecvError> {
+        let pending =
+            !self.lent && (self.exec.model().experts()).is_some_and(|x| x.refill_pending());
+        if pending {
+            match rx.recv_timeout(IDLE_REFILL_AFTER) {
+                Ok(job) => return Ok(job),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(std::sync::mpsc::RecvError);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let t = Instant::now();
+                    match self.exec.refill_experts() {
+                        Ok(()) => tracing::info!(
+                            ms = t.elapsed().as_secs_f64() * 1e3,
+                            "expert cache refilled while idle"
+                        ),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "could not refill the expert cache")
+                        }
+                    }
+                }
+            }
+        }
+        rx.recv()
     }
 
     /// Admits `job` into prefill slot `slot`: matches its prompt against the prefix cache,
@@ -8450,6 +8503,10 @@ impl Worker {
             return;
         }
         self.warming_seen = on;
+        // The warm refill (`--expert-warm-refill`, #1194) counts the traffic after the warmup.
+        if let Some(experts) = self.exec.experts_mut() {
+            experts.set_warming(on);
+        }
         // Only such a cache is told; every other load runs as before.
         if !(self.exec.model().experts()).is_some_and(|x| x.holds_warmup()) {
             return;

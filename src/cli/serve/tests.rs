@@ -45,6 +45,19 @@ fn cpu_expert_share_flag() {
 }
 
 #[test]
+fn expert_warm_refill_flag() {
+    assert_eq!(residency(&[]).warm_refill, 2048);
+    assert_eq!(ResidencyConfig::default().warm_refill, 0);
+    assert_eq!(residency(&["--expert-warm-refill", "0"]).warm_refill, 0);
+    assert_eq!(
+        residency(&["--expert-warm-refill", "8192"]).warm_refill,
+        8192
+    );
+    let argv = ["legion", "serve", "--expert-warm-refill", "-1"];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
 fn expert_heat_pass_cap_flag() {
     assert_eq!(residency(&[]).heat_pass_cap, 0.0);
     assert_eq!(ResidencyConfig::default().heat_pass_cap, 0.0);

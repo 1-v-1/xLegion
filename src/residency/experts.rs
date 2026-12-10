@@ -965,6 +965,15 @@ pub struct ExpertResidency {
     /// saved to start from), so the cache is far from what is routed to and the next round may
     /// plan [`COLD_SWAPS`] times as many.
     cold: bool,
+    /// [`ResidencyConfig::warm_refill`]: routed tokens of the traffic after the startup
+    /// warmup ([`Self::set_warming`]) at which the ranked refill runs; 0 once it ran (or off).
+    warm_refill: usize,
+    /// Tokens of the logged passes since the startup warmup ([`Self::set_warming`]).
+    routed: usize,
+    /// Per layer: whether its warm refill ran (or it has no cache).
+    warm_done: Vec<bool>,
+    /// [`Self::set_warming`]: the startup warmup runs.
+    warming: bool,
     /// Where the per-layer hits and misses go on exit (`--expert-split-misses`).
     split_misses: Option<PathBuf>,
     swaps: u64,
@@ -2222,6 +2231,10 @@ impl ExpertResidency {
                 super::host_tier::swap_overlap()
             },
             cold: tier_prof.is_none(),
+            warm_refill: cfg.warm_refill,
+            routed: 0,
+            warm_done: Vec::new(),
+            warming: false,
             split_misses: cfg.split_misses.clone(),
             swaps: 0,
             logged: 0,
@@ -2330,6 +2343,8 @@ impl ExpertResidency {
                  routed to most"
             );
         }
+        // Layers without a cache need no warm refill.
+        me.warm_done = me.layers.iter().map(Option::is_none).collect();
         me.upload_tables(None)?;
         Ok(me)
     }
@@ -3106,6 +3121,9 @@ impl ExpertResidency {
             }
         }
         let held = self.held();
+        if count && !held && !self.warming {
+            self.routed = self.routed.saturating_add(n);
+        }
         if n > 0 && n <= LOG_TOKENS {
             if count {
                 self.logged += 1;
@@ -3221,8 +3239,9 @@ impl ExpertResidency {
             self.laps.lap("heat");
             if self.lent.is_none() && !held {
                 for d in 0..self.devices.len() {
-                    if self.rule.on_device(&self.device_swaps, d).budget > 0 {
-                        self.start_swaps(d, scope)?;
+                    let ranked = self.warm_refill_due(d, scope);
+                    if ranked || self.rule.on_device(&self.device_swaps, d).budget > 0 {
+                        self.start_swaps(d, scope, ranked)?;
                     }
                 }
             }
@@ -3266,6 +3285,31 @@ impl ExpertResidency {
         self.laps.lap("later");
         self.laps.log((self.swaps - swaps0) as usize);
         r
+    }
+
+    /// Whether the warm refill ([`ResidencyConfig::warm_refill`]) runs on device `d` in this
+    /// after-step: once the traffic since the startup warmup routed that many tokens, over the
+    /// device's layers in `scope` (all: None) that it has not refilled yet (a split
+    /// after-step, #362, and an MTP head's own after-steps cover a device's layers in several
+    /// calls; [`Self::start_swaps`] marks each layer done). Not with the bounded host tier (its
+    /// swaps read from disk).
+    fn warm_refill_due(&self, d: usize, scope: Option<&dyn Fn(usize) -> bool>) -> bool {
+        if self.warm_refill == 0 || self.routed < self.warm_refill || self.host.is_some() {
+            return false;
+        }
+        (self.layers.iter().enumerate()).any(|(il, l)| {
+            l.as_ref().is_some_and(|l| l.dev == d && l.backed)
+                && !self.warm_done[il]
+                && scope.is_none_or(|f| f(il))
+        })
+    }
+
+    /// The startup warmup begins (`true`) or is over: the warm refill
+    /// ([`ResidencyConfig::warm_refill`]) counts only the tokens routed after it, so the
+    /// warmup's synthetic prompts do not start it.
+    pub fn set_warming(&mut self, on: bool) {
+        self.warming = on;
+        self.routed = 0;
     }
 
     /// The startup warmup begins (`true`) or is over: while it runs over slots a saved heat
@@ -3408,8 +3452,10 @@ impl ExpertResidency {
         &mut self,
         d: usize,
         scope: Option<&dyn Fn(usize) -> bool>,
+        ranked: bool,
     ) -> Result<(), String> {
         let swaps = {
+            let done = &mut self.warm_done;
             let mut view: Vec<Option<&mut LayerSlots>> = self
                 .layers
                 .iter_mut()
@@ -3417,13 +3463,36 @@ impl ExpertResidency {
                 .map(|(il, l)| {
                     l.as_mut()
                         .filter(|l| l.dev == d && l.backed && scope.is_none_or(|f| f(il)))
+                        .filter(|_| !ranked || !done[il])
                         .map(|l| &mut l.slots)
                 })
                 .collect();
             let rule = self.rule.on_device(&self.device_swaps, d);
-            let swaps = plan_swaps(&mut view, cold_rule(rule, self.host.is_some() && self.cold));
-            self.cold = swaps.len() >= rule.budget;
-            swaps
+            if ranked {
+                // The warm refill: every slot whose expert is colder than one outside.
+                for (il, l) in view.iter().enumerate() {
+                    done[il] |= l.is_some();
+                }
+                if done.iter().all(|&x| x) {
+                    self.warm_refill = 0;
+                }
+                let slots = view.iter().flatten().map(|l| l.n_slots()).sum();
+                let swaps = plan_swaps(&mut view, warm_rule(slots));
+                tracing::info!(
+                    device = self.devices[d].place.cuda.unwrap_or(d),
+                    layers = view.iter().flatten().count(),
+                    swaps = swaps.len(),
+                    tokens = self.routed,
+                    "expert cache: ranked refill with the experts routed to most \
+                     (--expert-warm-refill)"
+                );
+                swaps
+            } else {
+                let swaps =
+                    plan_swaps(&mut view, cold_rule(rule, self.host.is_some() && self.cold));
+                self.cold = swaps.len() >= rule.budget;
+                swaps
+            }
         };
         self.laps.lap("plan");
         if swaps.is_empty() {
@@ -4190,6 +4259,15 @@ impl ExpertResidency {
     /// gives them VRAM again.
     pub fn cut_slots(&self) -> usize {
         self.layers.iter().flatten().map(|l| l.cut).sum()
+    }
+
+    /// Whether a restore's refill has not been taken in yet: its lent tails may still wait for
+    /// a step without VRAM ([`TailGate`]). [`Self::refill_unbacked`] takes it in.
+    pub fn refill_pending(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.lent.is_none() && self.restoring.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
     }
 
     /// Refills, while not lent, the layers [`Self::restore_leaving`] left without VRAM (after a
@@ -5079,6 +5157,18 @@ pub(crate) fn save_heat(path: &std::path::Path, mut learned: Profile) -> std::io
 /// the chats changed, the budget is what holds the VRAM hits back, not the routing.
 pub(crate) const COLD_SWAPS: usize = 4;
 
+/// The rule of the warm refill ([`ResidencyConfig::warm_refill`]) over `slots` slots: any
+/// expert hotter than a slot's holder takes its slot, as many as there are slots, which leaves
+/// every layer's slots with its experts routed to most (ties keep the holder), as a restore's
+/// ranked refill does.
+pub(crate) fn warm_rule(slots: usize) -> SwapRule {
+    SwapRule {
+        budget: slots,
+        margin: 0.0,
+        ratio: 0.0,
+    }
+}
+
 /// `rule` for a round of swaps, its budget [`COLD_SWAPS`] times as big when `cold`.
 pub(crate) fn cold_rule(rule: SwapRule, cold: bool) -> SwapRule {
     SwapRule {
@@ -5489,10 +5579,11 @@ const RAM_FILL_BATCH: usize = 16;
 /// When the slot thread of a restore ([`ExpertResidency::restore`]) gives the lent tails
 /// (`lend_spread`: the slots past [`Layer::keep`]) their VRAM back (#37 round 27). The kept
 /// slots' layers (lent whole) go first, at once; the tails wait until a step runs (an
-/// after-step opens the gate) or something needs the whole refill. A long prompt that comes
-/// before that (back-to-back prompts, or after an idle gap) finds the tails still lent and
-/// has nothing to unmap: on a 4090 the thread re-backed all 48 tails during a 3 s gap and the
-/// next lend unmapped them again (~2 ms a layer each way, 85-101 ms of its lend).
+/// after-step opens the gate), something needs the whole refill, or the engine has idled for
+/// a while (#1194: an idle engine keeps its VRAM in the cache, not several GiB free per GPU).
+/// A long prompt that comes before that (back-to-back prompts) finds the tails still lent
+/// and has nothing to unmap: on a 4090 the thread re-backed all 48 tails during a 3 s gap
+/// and the next lend unmapped them again (~2 ms a layer each way, 85-101 ms of its lend).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct TailGate {
     open: std::sync::Mutex<bool>,
