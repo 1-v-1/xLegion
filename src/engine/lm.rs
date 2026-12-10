@@ -721,6 +721,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         fp8: cfg.hf_fp8,
         mtp_nvfp4: split && drafts_with_mtp_head(&cfg.spec) && !bf16,
         dense_fp8: cfg.dense_fp8,
+        mtp_sparse_head: cfg.mtp_sparse_head,
     }
 }
 
@@ -1343,6 +1344,9 @@ pub struct LmConfig {
     /// `--spec mtp`: the head attends to the last this many positions only (0: all; `None`: the
     /// default for the model and device, [`default_mtp_window`]).
     pub mtp_window: Option<usize>,
+    /// `--spec mtp` on a safetensors checkpoint: its head attends sparsely through its own
+    /// indexer (`--mtp-sparse-head`, [`crate::hf::OpenOptions::mtp_sparse_head`]).
+    pub mtp_sparse_head: bool,
     /// `--spec mtp`: which weights the head drafts with (`--spec-draft-head-type`).
     pub draft_head_type: crate::model::core::DraftHeadType,
     /// The CPU backend's reference kernels: slower, but every op gives the same bits whatever
@@ -1821,6 +1825,7 @@ impl LmConfig {
             spec: SpecConfig::default(),
             draft_vocab: 0,
             mtp_window: None,
+            mtp_sparse_head: false,
             draft_head_type: Default::default(),
             use_ref: false,
             host_experts: false,
@@ -4836,6 +4841,7 @@ impl LmEngine {
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,
+                        mtp_sparse_head: cfg.mtp_sparse_head,
                         ..Default::default()
                     };
                     crate::hf::open_mtp(&cfg.model_path, &hf)?

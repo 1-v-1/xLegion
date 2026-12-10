@@ -1719,6 +1719,13 @@ struct EngineArgs {
         value_parser = clap::value_parser!(u32).range(0..=i32::MAX as i64)
     )]
     mtp_window: Option<u32>,
+    /// Model engine, `--spec mtp` on a Qwen4-35B-A3B / Flash-Next safetensors checkpoint: the
+    /// MTP head attends sparsely through the indexer the checkpoint ships for it (the trunk's
+    /// compress ratio and budget), as its head GGUF does, instead of densely over every
+    /// position. Only the drafts can change: every token is verified by the full model.
+    /// No effect with --spec-draft (the head GGUF's own ratio decides).
+    #[arg(long)]
+    mtp_sparse_head: bool,
     /// Model engine, `--spec mtp`: which weights the MTP head drafts with. `q8_0` makes a Q8_0
     /// copy of the head's BF16/F16/F32 matrices at load (~1 s) and drafts with it, which halves
     /// what a draft pass reads of a 16-bit head (Qwen3.8-27B-NVFP4: 810 -> 430 MiB; GB10, k=4:
@@ -2301,6 +2308,7 @@ pub async fn run(
                 spec,
                 draft_vocab: e.spec_draft_vocab,
                 mtp_window: e.mtp_window.map(|n| n as usize),
+                mtp_sparse_head: e.mtp_sparse_head,
                 draft_head_type: e.spec_draft_head_type,
                 use_ref: false,
                 host_experts: e.model.host_experts,

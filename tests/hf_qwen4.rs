@@ -1070,6 +1070,27 @@ fn mtp_head_opens_as_shipped() {
     );
 }
 
+/// `--mtp-sparse-head`: the head layer takes the trunk's compress ratio (it attends through its
+/// shipped indexer); every other entry and tensor stays as without it.
+#[test]
+fn mtp_sparse_head_takes_the_trunk_ratio() {
+    let dir = tempfile::tempdir().unwrap();
+    checkpoint(dir.path(), SHUFFLED);
+    let opts = legion::hf::OpenOptions {
+        mtp_sparse_head: true,
+        ..Default::default()
+    };
+    let g = legion::hf::open_mtp(dir.path(), &opts).unwrap();
+    let n = LAYERS.len();
+    let mut want = vec![0; n + 1];
+    want[n] = 4;
+    assert_eq!(ints(&g, "qwen4exp.attention.compress_ratios"), want);
+    for t in ["q_proj", "k_proj", "q_norm", "k_norm"] {
+        let name = format!("blk.{n}.indexer.{t}.weight");
+        assert!(g.tensor(&name).is_some(), "{name}");
+    }
+}
+
 /// The checkpoint's head drafts through its block-scaled FP8 experts what the same head with
 /// the experts dequantized to F32 drafts: same draft tokens, residuals equal to rounding.
 #[test]
