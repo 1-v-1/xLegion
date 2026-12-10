@@ -661,6 +661,12 @@ impl LookupTable {
         self.row_bytes
     }
 
+    /// Whether rows are read from the disk by the store's own reads (the direct tier), so a
+    /// step may want them late; the ram tier's rows are a copy from memory.
+    pub fn reads_disk(&self) -> bool {
+        matches!(self.tier, Tier::Direct(_))
+    }
+
     pub fn n_rows(&self) -> u64 {
         self.n_rows
     }
@@ -975,10 +981,18 @@ fn auto_choice(bytes: u64, mem: &MemInfo, lockable: bool) -> (TableIo, String) {
             ),
         )
     } else if !lockable {
+        // Faulted in, not locked: its pages may be reclaimed under memory pressure (then read
+        // back from the file), but a step copies its rows from RAM instead of waiting on SSD
+        // reads (as Strata's residency policy picks `--ple-io ram` without the lock, MIT).
         (
-            TableIo::Direct,
-            "the table fits but may not be locked (no CAP_IPC_LOCK, RLIMIT_MEMLOCK too low)"
-                .to_string(),
+            TableIo::Ram,
+            format!(
+                "{:.1} GiB table + {:.1} GiB margin fit in {:.1} GiB available (not lockable: \
+                 no CAP_IPC_LOCK, RLIMIT_MEMLOCK too low)",
+                gib(bytes),
+                gib(margin(mem)),
+                gib(mem.available)
+            ),
         )
     } else {
         (

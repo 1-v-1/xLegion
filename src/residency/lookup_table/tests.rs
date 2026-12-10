@@ -168,7 +168,7 @@ fn rows_prefetched_next_wait_for_the_issue_after() {
 }
 
 #[test]
-fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
+fn auto_takes_ram_when_the_table_fits() {
     let gib = 1u64 << 30;
     let big = MemInfo {
         total: 574 * gib,
@@ -180,7 +180,10 @@ fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
     };
     let table = 27 * gib;
     assert_eq!(auto_choice(table, &big, true).0, TableIo::Ram);
-    assert_eq!(auto_choice(table, &big, false).0, TableIo::Direct);
+    // Not lockable: still RAM (faulted in, its pages reclaimable), with the reason saying so.
+    let (io, why) = auto_choice(table, &big, false);
+    assert_eq!(io, TableIo::Ram);
+    assert!(why.contains("not lockable"), "{why}");
     // 27 GiB + an 8 GiB margin fit in 40 GiB available; with 30 they do not.
     assert_eq!(auto_choice(table, &pc, true).0, TableIo::Ram);
     let gaming = MemInfo {
@@ -188,6 +191,7 @@ fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
         available: 30 * gib,
     };
     assert_eq!(auto_choice(table, &gaming, true).0, TableIo::Direct);
+    assert_eq!(auto_choice(table, &gaming, false).0, TableIo::Direct);
     // GB10: experts fill most of its 128 GB.
     let gb10 = MemInfo {
         total: 128 * gib,

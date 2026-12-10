@@ -237,7 +237,7 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 
 | RAM | Engine | Weights | Drafting | Decode, 1 user | Prefill 8K | 32K |
 |---|---|---|---|--:|--:|--:|
-| ~120 GB DDR5-4800 | Legion | Q5_K_M GGUF | MTP ²² | 144-152 | 5,803 | 6,591 |
+| ~120 GB DDR5-4800 | Legion | Q5_K_M GGUF | MTP ²² | 171-184 | 6,778 | 7,210 |
 
 ### Muse Glimmer 30B
 
@@ -300,7 +300,7 @@ llama.cpp row yet.
 ²¹ The repo's own DFlash drafter, `dflash-kquant.gguf` (see the run command). Greedy text can differ from the row
 without drafting at near ties (the verify steps run the batched matmuls). 16 users are faster without it.
 
-²² One RTX 4090 (24 GB, desktop session on it) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~7,800 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table read from the SSD (all automatic). The file's own MTP layer (`--spec mtp`), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-06); prefill one request each, tok/s to the first token. No other engine measured yet.
+²² One RTX 4090 (24 GB, desktop session on it) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~7,800 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table in RAM (all automatic). The file's own MTP layer (`--spec mtp`, drafting with a 4-bit copy of the first 65,536 output-head rows), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-09); prefill one request each, tok/s to the first token. No other engine measured yet.
 
 ²³ This section's client, the same for both engines (16 sequences, prefix caching off, thinking off): 1 user is three
 greedy chats of 384 tokens, 4 and 16 users the total over two rounds of 256-token essays, prefill one request each of
