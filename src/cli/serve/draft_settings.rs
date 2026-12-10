@@ -43,9 +43,11 @@ pub(super) struct DraftSettings {
     /// GLM-5.3-Flash Maya-S's Q6_K head at --spec-draft-vocab 65536: 212 -> 145 MiB, ~0.7 ms
     /// less a step on a GB10 but lower acceptance on some chats).
     /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) when the
-    /// target's head is 16- or 32-bit (Qwen3.8-Flash-Next-NVFP4's BF16 head), else `model`
-    /// (always `model` for DFlash). Drafts only: every token is verified by the target. Unchanged
-    /// greedy output requires identical target logits and token selection at every committed position;
+    /// target's head is 16- or 32-bit (Qwen3.8-Flash-Next-NVFP4's BF16 head), and for a DFlash
+    /// drafter of a qwen4exp target borrowing such a head on one integrated GPU (Qwen4-35B-A3B
+    /// NVFP4 with its DFlash 2 drafter on a GB10: chats +6-13%), else `model` (other targets'
+    /// DFlash drafters: `q4` only when given). Drafts only: every token is verified by the
+    /// target. Unchanged greedy output requires identical target logits and token selection at every committed position;
     /// changed acceptance can change target step shapes. Exact stochastic acceptance preserves
     /// the target distribution, not the plain decoder's seeded sample path. Ignored for a
     /// DFlash drafter with its own head.
@@ -59,6 +61,25 @@ pub(super) struct DraftSettings {
     /// under --deterministic the text) can move. One sequence drafts as without it.
     #[arg(long)]
     pub spec_draft_batched_attn: bool,
+    /// DFlash 2: a round in which the depth policy drafts nothing (many users, or
+    /// `--spec-max-batch`) holds the decoding sequences' rows on the host, and the next round
+    /// that drafts (or the 64th held row) takes them in first, in one graph: an idle drafter
+    /// costs nothing per step (Qwen4-35B-A3B NVFP4 with its DFlash 2 drafter on a GB10, gated
+    /// at 8+ users: 16 users 242 -> 262 tok/s). `off`: every step's rows go in at once. Default:
+    /// `on` for a qwen4exp target, `off` for others. The same positions reach the drafter
+    /// either way; only rounding of its cache can differ, so drafts (never the verified tokens'
+    /// rule) and with them acceptance and greedy text may move.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_draft_hold_take_ins: Option<bool>,
+    /// A block drafter (DFlash 2) without --spec-fixed: a new sequence starts its depth
+    /// estimates from the drafter's recent chains over all sequences, instead of the fixed prior
+    /// (0.7 acceptance per position, which had 16 new users of Qwen4-35B-A3B draft 7 deep for
+    /// their first ~30 steps where recent sequences settled at 4). Default: `on` for a qwen4exp
+    /// target, `off` for others. Changes the depths drafted, so greedy text can move.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_draft_shared_prior: Option<bool>,
 }
 
 fn temperature(value: &str) -> Result<f32, String> {

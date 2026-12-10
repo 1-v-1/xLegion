@@ -37,12 +37,14 @@ pub(super) enum Drafting {
 impl Drafting {
     /// The drafter `cfg` asks for, or why there is none yet. A DFlash drafter scores its drafts
     /// with the first `dflash_vocab` rows of the target's head (`--spec-draft-vocab`; 0: all).
-    /// `tp`: this rank's share of a DFlash drafter's FFN (`--tp-draft-split`).
+    /// `tp`: this rank's share of a DFlash drafter's FFN (`--tp-draft-split`). `auto_q4_head`:
+    /// `--spec-draft-lm-head auto` is `q4` for a DFlash drafter's borrowed 16-bit head.
     pub(super) fn new(
         cfg: &SpecConfig,
         target: &TargetInfo,
         dflash_vocab: usize,
         tp: Option<TpShare>,
+        auto_q4_head: bool,
     ) -> Result<Self, String> {
         if !cfg.enabled() {
             return Ok(Drafting::Off);
@@ -66,7 +68,9 @@ impl Drafting {
                 weights: cfg.draft_weights,
                 draft_vocab: dflash_vocab,
                 lm_head: cfg.draft_lm_head,
+                auto_q4_head,
                 batched_attn: cfg.draft_batched_attn,
+                hold_take_ins: cfg.draft_hold_take_ins.unwrap_or(false),
                 tp,
                 ..Default::default()
             };

@@ -97,12 +97,16 @@ MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the
   run; with `--deterministic` it repeats. A chat with thinking on and a tool splits the reasoning and returns the
   tool call.
 
-DFlash 2 (2026-12-09, the adaptive depth): 57.8 / 102.8 / 75.3 tok/s on the same chats, 128.4 total at 4 users, 243.2
-at 16; prefill 4,234 / 4,430 / 4,031 (the drafter takes in the prompt as it runs). Mean accepted length 3.3 on the
-chats (up to 7 drafts a step), 2.0 at 4 users; at 16 users the depth policy mostly stops drafting, but every token is
-still taken in, so 16 users run 8% under no drafting. The chats' text is the same with the adaptive depth,
-`--deterministic` (k 7: 58.6 / 104.8 / 76.5, 108.9 at 4 users, 273.1 at 16) and `--deterministic --spec-k 3`
-(59.7 / 83.2 / 71.5, 132.2, 286.1), and differs from the text without drafting after 200-250 characters. The drafter
+DFlash 2 (2026-12-09, the adaptive depth, #1373; one session, ABBA, the mean of two servers per build): 60.6 / 112.6 /
+84.9 tok/s on the same chats, 139.2 total at 4 users, 198.6 at 8, 287.6 at 16; prefill 4,231 / 4,424 / 4,042 (the
+drafter takes in the prompt as it runs). The same session before #1373 (#323's build): 58.0 / 102.6 / 75.1, 129.8 at
+4 users, 167.1 at 8, 242.8 at 16; prefill 4,222 / 4,420 / 4,035. For a qwen4exp target on one GB10 the drafter scores
+with a 4-bit copy of the BF16 output head, keeps drafting past 8 users where the depth policy finds it pays, holds its
+take-ins back while nothing is drafted and starts new users from the drafter's recent depths. Mean accepted length 3.3
+on the chats (up to 7 drafts a step), 2.0-2.1 at 4 to 16 users. The chats' text is the same before and after #1373
+with the adaptive depth, and differs from the text without drafting after 200-250 characters. Before #1373 (#323's
+build, an earlier session), `--deterministic` (k 7) gave 58.6 / 104.8 / 76.5, 108.9 at 4 users, 273.1 at 16, and
+`--deterministic --spec-k 3` 59.7 / 83.2 / 71.5, 132.2, 286.1, both with the same text as the adaptive depth. The drafter
 reads the next layer's block input after layers 19, 23, 27, 31 and 35 (vLLM's `block_input` tap); vLLM itself refuses
 DFlash for this architecture so far.
 

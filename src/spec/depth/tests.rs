@@ -93,6 +93,22 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
 }
 
 #[test]
+fn a_holding_block_drafter_pays_no_pass_at_depth_zero() {
+    let mut m = DepthModel::block_holding();
+    for r in 1..=8 {
+        m.record_step(r, 80.0 + r as f64);
+    }
+    m.record_passes(1, 1, 12.0);
+    let t0 = m.throughput(&geo(0.7, 7), 0).unwrap();
+    assert!((t0 - 1.0 / 81.0).abs() < 1e-9, "{t0}");
+    for k in 1..=7 {
+        let t = m.throughput(&geo(0.7, 7), k).unwrap();
+        let want = geometric_gain(0.7, k) as f64 / (80.0 + (1 + k) as f64 + 12.0);
+        assert!((t - want).abs() < 1e-9, "k {k}: {t} vs {want}");
+    }
+}
+
+#[test]
 fn a_batch_adds_its_sequences_gains() {
     let mut m = DepthModel::new(false);
     m.record_step(2, 10.0);

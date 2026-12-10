@@ -326,6 +326,66 @@ fn sequences_drafted_together_draft_what_they_draft_alone() {
 }
 
 #[test]
+fn held_take_ins_draft_what_take_ins_at_once_draft() {
+    // #1373: rounds that draft nothing hold their decode rows (a rollback into them too), and
+    // the next round that drafts takes them in first: alone, and two sequences in one round.
+    let fx = Fixture::new();
+    let path = fx.gguf("d.gguf", &v2_draft());
+    let (a, b) = (tokens_to(20), tokens_to(18));
+    for opts in [DflashOptions::default(), sampling(64)] {
+        let held = DflashOptions {
+            hold_take_ins: true,
+            ..opts.clone()
+        };
+        let reqs: [Req<'_>; 8] = [
+            (1, &a[..10], 0, 10, 7, 0),
+            (1, &a[..11], 10, 1, 0, 0),
+            (1, &a[..12], 11, 1, 0, 0),
+            (1, &a[..14], 12, 2, 0, 0),
+            (1, &a[..13], 12, 1, 0, 0),
+            (1, &a[..16], 13, 3, 7, 0),
+            (1, &a[..17], 16, 1, 0, 0),
+            (1, &a[..19], 17, 2, 7, 0),
+        ];
+        let mut at_once = fx.load(&path, opts.clone());
+        let mut holding = fx.load(&path, held.clone());
+        assert!(holding.holds_take_ins() && !at_once.holds_take_ins());
+        for (i, &(seq, t, start, ran, max, salt)) in reqs.iter().enumerate() {
+            let want = step(&mut at_once, seq, t, start, ran, max, salt);
+            let got = step(&mut holding, seq, t, start, ran, max, salt);
+            assert_eq!(holding.held.contains_key(&1), max == 0, "request {i}");
+            assert_eq!(got.tokens.len(), want.tokens.len(), "request {i}");
+            match want.probs.first() {
+                None => assert_eq!(got.tokens, want.tokens, "request {i}"),
+                Some(q) => assert!(max_diff(&got.probs[0], q) < 1e-5, "request {i}"),
+            }
+        }
+        assert_eq!(holding.held.len(), 0);
+
+        let mut at_once = fx.load(&path, opts.clone());
+        let mut holding = fx.load(&path, held);
+        let rounds: [&[Req<'_>]; 3] = [
+            &[(1, &a[..10], 0, 10, 7, 0), (2, &b[..8], 0, 8, 7, 1)],
+            &[(1, &a[..11], 10, 1, 0, 0), (2, &b[..10], 8, 2, 0, 1)],
+            &[(1, &a[..13], 11, 2, 7, 0), (2, &b[..11], 10, 1, 7, 1)],
+        ];
+        for (r, round) in rounds.iter().enumerate() {
+            let want = step_many(&mut at_once, round);
+            let got = step_many(&mut holding, round);
+            for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(got.tokens.len(), want.tokens.len(), "round {r} request {i}");
+                match want.probs.first() {
+                    None => assert_eq!(got.tokens, want.tokens, "round {r} request {i}"),
+                    Some(q) => assert!(max_diff(&got.probs[0], q) < 1e-5, "round {r} {i}"),
+                }
+            }
+        }
+        holding.release(1);
+        assert!(holding.held.is_empty());
+    }
+}
+
+#[test]
 fn batched_attention_drafts_what_sequences_draft_alone() {
     // `--spec-draft-batched-attn`: one flash attention per layer over the pool's slots, whose
     // sums round differently (the CPU kernel accumulates in F16): the distributions match

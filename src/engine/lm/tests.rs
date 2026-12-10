@@ -55,6 +55,19 @@ fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
 }
 
 #[test]
+fn block_drafters_draft_ungated_on_one_integrated_gpu() {
+    assert!(default_block_ungated("qwen4exp", true, false, true, true));
+    // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
+    assert!(!default_block_ungated("qwen4exp", false, false, true, true));
+    assert!(!default_block_ungated("qwen4exp", true, true, true, true));
+    assert!(!default_block_ungated("qwen4exp", true, false, false, true));
+    assert!(!default_block_ungated("qwen4exp", true, false, true, false));
+    // Other targets' DFlash commands keep the gate (#1373 is qwen4exp's).
+    assert!(!default_block_ungated("gemma4", true, false, true, true));
+    assert!(!default_block_ungated("qwen35", true, false, true, true));
+}
+
+#[test]
 fn draft_head_type_flag_wins_over_the_default() {
     use crate::model::core::DraftHeadType as T;
     assert!(draft_head_q8(T::Q8_0, "qwen4exp", false, false));
