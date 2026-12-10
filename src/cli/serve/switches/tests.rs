@@ -176,6 +176,7 @@ fn flags_set_their_switches() {
         "--hc-quant-ggml",
         "--expert-mmq",
         "--nvfp4-once",
+        "--nvfp4-mv1",
         "--nvfp4-mvq",
         "--q8-mmq",
         "--q8-mmq-stream",
@@ -389,6 +390,7 @@ fn flags_set_their_switches() {
             hc_quant: Some(false),
             mmq_ids: Some(true),
             nvfp4_once: Some(true),
+            nvfp4_mv1: Some(true),
             nvfp4_mvq: Some(true),
             q8_mmq: Some(true),
             q8_mmq_stream: Some(true),
@@ -580,6 +582,16 @@ fn nvfp4_mvq_either_way() {
     assert_eq!(switches(&["--nvfp4-mvq"]).nvfp4_mvq, Some(true));
     assert_eq!(switches(&["--no-nvfp4-mvq"]).nvfp4_mvq, Some(false));
     let argv = ["legion", "serve", "--nvfp4-mvq", "--no-nvfp4-mvq"];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
+fn nvfp4_mv1_either_way() {
+    // No flag: the default (rows that fill the kernel's warps, on 12.x).
+    assert_eq!(switches(&[]).nvfp4_mv1, None);
+    assert_eq!(switches(&["--nvfp4-mv1"]).nvfp4_mv1, Some(true));
+    assert_eq!(switches(&["--no-nvfp4-mv1"]).nvfp4_mv1, Some(false));
+    let argv = ["legion", "serve", "--nvfp4-mv1", "--no-nvfp4-mv1"];
     assert!(Cli::try_parse_from(argv).is_err());
 }
 
@@ -834,6 +846,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-quant-ggml",
         "--expert-mmq",
         "--nvfp4-once",
+        "--nvfp4-mv1",
+        "--no-nvfp4-mv1",
         // --nvfp4-mvq is hidden since it became the default (#1133).
         "--no-nvfp4-mvq",
         // --q8-mmq is hidden since it became the default (#858).

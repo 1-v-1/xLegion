@@ -1040,6 +1040,21 @@ pub(in crate::cli) struct SwitchArgs {
     /// by default.
     #[arg(long, help_heading = HEADING)]
     nvfp4_once: bool,
+    /// NVFP4 expert FFNs of one token (decode steps) on compute capability 12.x (GB10; RTX 50,
+    /// whose bits want a `legion nvfp4-once-bench --toks 1` run first; no effect elsewhere):
+    /// Legion's one-token kernels instead of ggml's MMVQ, for every expert row of up to 4032
+    /// values: gate and up with their per-expert scales and the SwiGLU in one op, then the down
+    /// matmul, a warp (half a warp on rows of at most 512 values) per expert's rows with all of
+    /// a row's weight loads in flight at once. MMVQ's bits, with the scales too. By default only
+    /// rows whose K steps fill the warps take them (512 values or fewer, or a multiple of 1024:
+    /// Qwen4-35B-A3B's experts, 0.86x ggml's time per layer on a GB10); this flag adds the
+    /// others (Flash-Next's 2560 and 640, no faster there).
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_nvfp4_mv1")]
+    nvfp4_mv1: bool,
+    /// Keep every one-token NVFP4 expert matmul on ggml's MMVQ (see --nvfp4-mv1; the same output
+    /// either way). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_nvfp4_mv1: bool,
     /// The default since #1133 round 2; accepted for older command lines (see --no-nvfp4-mvq).
     #[arg(long, hide = true, conflicts_with = "no_nvfp4_mvq")]
     nvfp4_mvq: bool,
@@ -1801,6 +1816,11 @@ impl SwitchArgs {
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
             nvfp4_once: self.nvfp4_once.then_some(true),
+            nvfp4_mv1: if self.no_nvfp4_mv1 {
+                Some(false)
+            } else {
+                self.nvfp4_mv1.then_some(true)
+            },
             nvfp4_mvq: if self.no_nvfp4_mvq {
                 Some(false)
             } else {

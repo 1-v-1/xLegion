@@ -72,7 +72,7 @@ pub(crate) mod mmq_preq;
 pub use mmq_preq::set_mmq_preq;
 pub(crate) mod norm_rope;
 pub mod nvfp4_once;
-pub use nvfp4_once::set_nvfp4_once;
+pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once};
 pub mod head_mm;
 pub use head_mm::set_head_mm;
 pub(crate) mod head_split;
@@ -3171,7 +3171,8 @@ impl Model {
     }
 
     /// Layer `il`'s routed gate and up matmuls of `x` and their SwiGLU on
-    /// [`nvfp4_once::swiglu_id`] (`--nvfp4-once`, #836), when it takes them.
+    /// [`nvfp4_once::swiglu_id`] (`--nvfp4-once`, #836; one-token steps #1241), when it takes
+    /// them.
     fn once_glu<'a>(
         &'a self,
         ctx: &'a Context,
@@ -5828,8 +5829,10 @@ impl Model {
             } {
                 Some(out)
             } else if let Some(act) = self.once_glu(ctx, il, x, selected)? {
-                // Verify steps on a GB10 with `--nvfp4-once`: gate, up, their scales and the
-                // SwiGLU in one op reading each routed expert once, the bits of the ops below.
+                // Verify steps on a GB10 with `--nvfp4-once`, and decode steps there (#1241, rows
+                // that fill its warps unless `--nvfp4-mv1` / `--no-nvfp4-mv1`): gate, up, their
+                // scales and the SwiGLU in one op reading each routed expert once, the bits of
+                // the ops below.
                 Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             } else if mmvq_glu::takes(refs.gate, refs.up, n) {
                 // Decode and verify steps on ggml's NVFP4 MMVQ: gate, up and the SwiGLU in the
