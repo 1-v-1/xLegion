@@ -29,6 +29,7 @@ pub mod hc_down;
 pub(crate) use hc_chain::lo_act_scale;
 pub use hc_chain::set_hc_chain;
 mod hc_mix16;
+pub mod hc_mv1;
 pub use hc_mix16::{set_hc_pre, set_mix16, set_rebuild_bf16 as set_mix_rebuild_bf16};
 mod hc_norm;
 pub use hc_norm::lazy_bench as hc_lazy_bench;
@@ -1069,6 +1070,10 @@ impl Model {
                 )
             };
             let xn = ctx.reshape_2d(xn, e * hc.n, n);
+            // One token on a GB10, Q8_0 mixer weights: Legion's matvecs, ggml's bits (#1228).
+            if let Some(r) = self.hc_mix_mv1(ctx, xn, prefix, inject, fused)? {
+                return Ok(r);
+            }
             // A GGUF's merged `hc_*_down_inject` (#1228): the down and inject matmuls as the one
             // matmul of the weight they were split from, each part's rows with its own bits.
             // (Not where ggml's chain would read the parts' strided rows, `--hc-chain-ggml`.)
@@ -1091,6 +1096,51 @@ impl Model {
         Ok((self.hc_mix_tail(ctx, xn, None, prefix, fused, n)?, inject))
     }
 
+    /// The mixer after its norm at a one-token step on a GB10 with Q8_0 weights, on
+    /// [`hc_mv1`]'s ops (#1228): the down projection with the gate's activation (and a GGUF's
+    /// merged inject rows) as one matvec, then the up projection and the gated mix as one where
+    /// they fit. `(mixed, inject)` as [`Self::hc_mix`]; `None`: the step or weights do not fit.
+    fn hc_mix_mv1<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        prefix: &str,
+        inject: bool,
+        fused: bool,
+    ) -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, ModelError> {
+        // Not with `--hc-chain-ggml`: the down op applies the gate's scale and SiLU itself, and
+        // that switch asks for ggml's.
+        if !hc_mv1::enabled() || !hc_chain::on() || xn.ne()[1] != 1 {
+            return Ok(None);
+        }
+        let hc = self.qwen4().hc.n;
+        let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
+        let (down, up) = (w("down")?, w("up")?);
+        let rank = down.ne()[1];
+        let wd = if inject {
+            match self.merged_weight(&[down, w("inject")?]) {
+                Some(j) => j,
+                None => return Ok(None),
+            }
+        } else {
+            down
+        };
+        if !hc_mv1::down_fits(wd, rank, xn) {
+            return Ok(None);
+        }
+        let scale = 1.0 / hc as f32;
+        let r = hc_mv1::down(ctx, wd, xn, rank, scale);
+        let (rows, nb1) = (wd.ne()[1], r.nb()[1]);
+        let lo = ctx.view_2d(r, [rank, 1], nb1, 0);
+        let inj = inject.then(|| ctx.view_2d(r, [rows - rank, 1], nb1, rank as usize * 4));
+        let mixed = if fused && hc_mv1::up_mix_fits(up, lo, xn, hc) {
+            hc_mv1::up_mix(ctx, up, lo, xn, hc, scale)
+        } else {
+            self.hc_mix_up(ctx, xn, lo, prefix, fused, 1)?
+        };
+        Ok(Some((mixed, inj)))
+    }
+
     /// The mixer after its norm: from the normed streams `xn` (`[n_embd · hc, n]`), the
     /// low-rank gate and the gated mix of the streams into `[n_embd, n]`. `lo`: the down
     /// projection `mul_mat(down, xn)` if the caller has it from [`hc_norm::hc_post_norm`]'s
@@ -1105,9 +1155,7 @@ impl Model {
         fused: bool,
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
-        let hp = &self.hp;
         let hc = &self.qwen4().hc;
-        let e = hp.n_embd;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let lo = match lo {
             Some(lo) => lo,
@@ -1120,6 +1168,23 @@ impl Model {
             None => ctx.mul_mat(w("down")?, xn),
         };
         let lo = hc_chain::lo_act(ctx, lo, 1.0 / hc.n as f32, hc_chain::on_gpu(w("up")?));
+        self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
+    }
+
+    /// The mixer after its low-rank gate's activation `lo` (`silu(down · xn / hc)`): the up
+    /// projection and the gated mix of the streams `xn` into `[n_embd, n]`.
+    fn hc_mix_up<'a>(
+        &'a self,
+        ctx: &'a Context,
+        xn: Tensor<'a>,
+        lo: Tensor<'a>,
+        prefix: &str,
+        fused: bool,
+        n: i64,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let hc = &self.qwen4().hc;
+        let e = self.hp.n_embd;
+        let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         // On a GB10, the up matmul and the gated mix as one op: ggml's bits (#526).
         if fused && hc_up_mix::fits(w("up")?, lo, xn, hc.n) {
             let mixed = hc_up_mix::up_mix(ctx, w("up")?, lo, xn, hc.n, 1.0 / hc.n as f32);

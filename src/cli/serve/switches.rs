@@ -931,6 +931,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// 13.4 -> 13.6, prefill unchanged (#748). Q8_0 mixers (the GGUF) take the op either way.
     #[arg(long, help_heading = HEADING)]
     hc_mix_bf16: bool,
+    /// qwen4exp, CUDA, GB10: keeps ggml's matvecs for one-token steps' hyper-connection mixers
+    /// with Q8_0 weights (Qwen4-35B-A3B's GGUF) instead of Legion's two ops (the default: the
+    /// down rows with the gate's SiLU, then the up rows with the gated mix; the same bits, two to
+    /// three launches fewer per mixer). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    hc_mv1_ggml: bool,
     /// qwen4exp, CUDA, the hyper-connection mixer op's V100 Q8_0 kernels: which weights the
     /// kernel before their reader fetches into L2 while it runs, so the reader finds them there
     /// instead of in DRAM. `down`: extra CTAs of the norm read the down matrix (3.5 MB on
@@ -1836,6 +1842,7 @@ impl SwitchArgs {
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),
             hc_mix_bf16: self.hc_mix_bf16.then_some(true),
+            hc_mv1: self.hc_mv1_ggml.then_some(false),
             hc_l2_prefetch: self.hc_l2_prefetch,
             hc_norm_regs: self.no_hc_norm_regs.then_some(false),
             hc_down_split: self.no_hc_down_split.then_some(false),

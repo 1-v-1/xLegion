@@ -2694,6 +2694,12 @@ impl Model {
         Some(joined::split_run(ctx, r, &rows))
     }
 
+    /// The weight a GGUF stored as one, which the loader opened as the parts `ws` (in order,
+    /// views of its bytes), if it is one (#1228).
+    pub(crate) fn merged_weight<'a>(&'a self, ws: &[Tensor<'a>]) -> Option<Tensor<'a>> {
+        self.joined()?.get_run(ws)
+    }
+
     /// `w @ x` for the parts `ws` of a merged GGUF weight ([`joined::MERGED`], quantized, in
     /// storage order) as one ggml matmul of the weight they were split from (#1228), as row views
     /// of its result: where the step is a decode step ([`joined::takes_quant`]) and each part's
