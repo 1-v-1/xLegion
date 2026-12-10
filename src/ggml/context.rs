@@ -1751,6 +1751,9 @@ impl Shadow {
     /// # Safety
     /// A live graph none of whose unplanned tensors has memory yet.
     unsafe fn plan(&self, raw: *mut ffi::ggml_cgraph, fresh: bool) -> bool {
+        // SAFETY: the caller's; as in `ComputeAllocator::plan`, a plan whose leaf slots do
+        // not fit the graph's leaves is made afresh (#1375).
+        let fresh = fresh || unsafe { stale_leafs(self.raw, raw) };
         // SAFETY: the caller's; as in `ComputeAllocator::plan`.
         let ok = unsafe {
             (!fresh || ffi::ggml_gallocr_reserve(self.raw.as_ptr(), raw))
@@ -1778,6 +1781,26 @@ impl Shadow {
         // SAFETY: the shadow's own allocator.
         unsafe { ffi::ggml_gallocr_get_buffer_size(self.raw.as_ptr(), 0) }
     }
+}
+
+/// Whether ggml would keep its plan for `graph` and give a leaf a slot it does not fit
+/// ([`super::leaf_plan::misfit`], logged): then the graph is planned afresh.
+///
+/// # Safety
+/// A live allocator and graph.
+unsafe fn stale_leafs(galloc: NonNull<ffi::ggml_gallocr>, graph: *mut ffi::ggml_cgraph) -> bool {
+    // SAFETY: the caller's.
+    let misfit = unsafe { super::leaf_plan::misfit(galloc.as_ptr(), graph) };
+    if let Some(m) = &misfit {
+        tracing::debug!(
+            leaf = m.leaf,
+            name = m.name,
+            bytes = m.bytes,
+            slot = ?m.slot,
+            "a graph's leaf does not fit the plan ggml would reuse: planned afresh"
+        );
+    }
+    misfit.is_some()
 }
 
 /// The tensors of `graph` an allocation gives memory: its nodes, their sources and its leafs
@@ -2272,7 +2295,9 @@ impl ComputeAllocator {
     /// the failed plan and frees the buffer it could not grow, and a graph fitting that plan
     /// would get memory in no buffer.
     fn plan(&self, raw: *mut ffi::ggml_cgraph, fresh: bool) -> bool {
-        let fresh = fresh || self.failed.get();
+        // SAFETY: a live allocator and graph. A plan whose leaf slots do not fit the graph's
+        // leaves (ggml would give them none, or too little: #1375) is made afresh.
+        let fresh = fresh || self.failed.get() || unsafe { stale_leafs(self.raw, raw) };
         // SAFETY: a live allocator and graph; reserving plans the graph and grows the buffer
         // if needed, and the allocation then finds the plan valid for this graph.
         let ok = unsafe {
@@ -2284,6 +2309,12 @@ impl ComputeAllocator {
             self.moved.set(true);
         }
         ok
+    }
+
+    /// ggml's allocator, for tests that read its plan ([`super::leaf_plan`]).
+    #[cfg(test)]
+    pub(crate) fn raw_for_tests(&self) -> *const ffi::ggml_gallocr {
+        self.raw.as_ptr()
     }
 
     /// This allocator taking `r` on every graph it allocates (whatever its buffer type), as

@@ -8,6 +8,7 @@ mod external;
 mod graph_uid;
 pub mod input_audit;
 mod keep;
+mod leaf_plan;
 pub mod meta;
 pub mod model_bytes;
 #[cfg(feature = "cuda")]
