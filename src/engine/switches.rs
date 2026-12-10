@@ -335,6 +335,9 @@ pub struct Switches {
     /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
     pub qsa_scores_mma: Option<bool>,
+    /// Positions of qwen4exp's GB10 prompt-attention passes, 0 one pass
+    /// ([`crate::model::qwen4::qsa_attn::set_pass_positions`]).
+    pub qsa_attn_pass: Option<i32>,
     /// qwen4exp's Volta prompt kernel accumulating in chains
     /// ([`crate::model::qwen4::qsa_attn::set_attn_chain`]).
     pub qsa_attn_chain: Option<bool>,
@@ -858,6 +861,9 @@ impl Switches {
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
+        if let Some(n) = self.qsa_attn_pass {
+            qsa_attn::set_pass_positions(n);
+        }
         set(self.qsa_pick_all, qsa_attn::set_pick_all);
         set(self.hc_mix, qwen4::hc::set_mix_op);
         set(self.hc_mix_bf16, qwen4::hc::set_mix_bf16);

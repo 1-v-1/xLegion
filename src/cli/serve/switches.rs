@@ -903,6 +903,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// it changes the sums' rounding. Replaces LEGION_QSA_ATTN_CHAIN=1.
     #[arg(long, help_heading = HEADING)]
     qsa_attn_chain: bool,
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, without
+    /// --dense-fp8-prompt): the sparse-attention kernel runs in passes over this many context
+    /// positions each (default 32768; 0: one pass), so a deep step's K / V reads stay in L2
+    /// instead of going to DRAM for every token. Each token's keys keep their order and
+    /// chunks: the same output bits at any value. For tuning.
+    #[arg(long, help_heading = HEADING, value_name = "POSITIONS",
+          value_parser = clap::value_parser!(i32).range(0..=(1 << 24)))]
+    qsa_attn_pass: Option<i32>,
     /// qwen4exp, CUDA paged sparse attention: score every visible pool and take the indexer's
     /// top_k even in steps where no token sees more pools than it picks (contexts up to its
     /// top_k positions, 2048 on Qwen3.8-Flash-Next), instead of selecting them all with no
@@ -1794,6 +1802,7 @@ impl SwitchArgs {
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),
             qsa_scores_mma: self.qsa_scores_mma.then_some(true),
             qsa_attn_chain: self.qsa_attn_chain.then_some(true),
+            qsa_attn_pass: self.qsa_attn_pass,
             qsa_pick_all: self.qsa_always_score.then_some(false),
             hc_mix: self.hc_mix_ggml.then_some(false),
             hc_mix_bf16: self.hc_mix_bf16.then_some(true),

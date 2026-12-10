@@ -746,6 +746,8 @@ pub(crate) fn prompt_pools(n_ctx: usize, n_tok: usize, local: bool) -> Vec<Vec<u
 #[cfg(feature = "cuda")]
 pub struct Timing {
     pub kernel: PromptKernel,
+    /// The positions of its passes ([`set_pass_positions`]).
+    pub pass: i32,
     /// Milliseconds per call: the best round's mean over its `reps` calls.
     pub ms: f64,
     /// [`bits_hash`] of the output: equal for kernels that agree bit for bit.
@@ -783,8 +785,8 @@ pub enum Layout<'a> {
 /// caches of `types`: `n_tok` tokens at the end of an `n_ctx` context, every token with the
 /// pools of [`prompt_pools`] (2,048 keys or fewer) plus its tail, or the recorded rows of
 /// [`Layout::Real`] (their tokens and positions instead). Each round runs every kernel of
-/// `kernels` in turn, one warm-up call and `reps` timed ones. Leaves the launches on
-/// [`PromptKernel::Auto`].
+/// `kernels` in turn (each with its [`set_pass_positions`] value), one warm-up call and `reps`
+/// timed ones. Leaves the launches on [`PromptKernel::Auto`] and the default passes.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub fn prompt_ms(
@@ -796,7 +798,7 @@ pub fn prompt_ms(
     reps: usize,
     rounds: usize,
     layout: Layout<'_>,
-    kernels: &[PromptKernel],
+    kernels: &[(PromptKernel, i32)],
 ) -> Vec<Timing> {
     use crate::ggml::ComputeAllocator;
     let (n_ctx, n_tok) = match layout {
@@ -877,8 +879,9 @@ pub fn prompt_ms(
     sel.set_i32(&rows);
     let mut out: Vec<Timing> = kernels
         .iter()
-        .map(|&kernel| Timing {
+        .map(|&(kernel, pass)| Timing {
             kernel,
+            pass,
             ms: f64::INFINITY,
             bits: 0,
             keys,
@@ -891,6 +894,7 @@ pub fn prompt_ms(
     for _ in 0..rounds.max(1) {
         for o in out.iter_mut() {
             set_prompt_kernel(o.kernel);
+            set_pass_positions(o.pass);
             backend.compute(&graph).unwrap();
             let t0 = std::time::Instant::now();
             for _ in 0..reps {
@@ -902,5 +906,6 @@ pub fn prompt_ms(
         }
     }
     set_prompt_kernel(PromptKernel::Auto);
+    set_pass_positions(DEFAULT_PASS_POSITIONS);
     out
 }

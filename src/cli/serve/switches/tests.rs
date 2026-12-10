@@ -158,6 +158,8 @@ fn flags_set_their_switches() {
         "--qsa-scores-mma",
         "--qsa-always-score",
         "--qsa-attn-chain",
+        "--qsa-attn-pass",
+        "8192",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
         "--hc-l2-prefetch",
@@ -372,6 +374,7 @@ fn flags_set_their_switches() {
             qsa_scores_tc: Some(true),
             qsa_scores_mma: Some(true),
             qsa_attn_chain: Some(true),
+            qsa_attn_pass: Some(8192),
             qsa_pick_all: Some(false),
             hc_mix: Some(false),
             hc_mix_bf16: Some(true),
@@ -708,6 +711,7 @@ fn out_of_range_values_are_refused() {
         &["--nvfp4-expert-mv-tile", "3"],
         &["--nvfp4-expert-mv-tile", "8"],
         &["--nvfp4-expert-mv-split", "gemm"],
+        &["--qsa-attn-pass", "-1"],
     ] {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
         assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
@@ -827,6 +831,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--qsa-scores-tc",
         "--qsa-scores-mma",
         "--qsa-attn-chain",
+        "--qsa-attn-pass",
         "--qsa-always-score",
         "--hc-mix-ggml",
         "--hc-mix-bf16",
@@ -1013,4 +1018,16 @@ fn paged_verify_split_keys_takes_whole_key_blocks() {
         let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
         assert!(Cli::try_parse_from(argv).is_err(), "{bad} parsed");
     }
+}
+
+#[test]
+fn qsa_attn_pass_is_the_default_unless_given() {
+    // No flag: the built-in 32,768 positions a pass (#1237).
+    assert_eq!(switches(&[]).qsa_attn_pass, None);
+    assert_eq!(switches(&["--qsa-attn-pass", "0"]).qsa_attn_pass, Some(0));
+    assert_eq!(
+        legion::model::qwen4::QSA_PASS_POSITIONS,
+        32768,
+        "the --help text states 32768"
+    );
 }

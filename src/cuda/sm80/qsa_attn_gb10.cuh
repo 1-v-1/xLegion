@@ -487,7 +487,15 @@ __device__ __forceinline__ void qn_column(float (&x)[ROWS_], int g, const float 
     }
 }
 
-template <int HD, int VAR, bool CODES = false, bool QN = false>
+// PASS (#1237, without CODES): one position pass of legion_qsa_attn's pass_r / pass_k. The
+// CTA runs its token's chunks [cb, ce) (cb: the first chunk whose first position is at least
+// pass_k * pass_r, ce: the same for the next pass), with the same boundaries and order as one
+// pass. A CTA after the token's first that ran chunks takes the running max and sum from
+// pass_ml and the unscaled output from its rows of dst (F32 values stored and loaded exactly;
+// the zero padding rows past G are not kept, and no real row reads them), and a pass that does
+// not end the selection stores them back instead of the output. So the output has the
+// one-pass bits.
+template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
 __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     GbSmem<HD> & S = *reinterpret_cast<GbSmem<HD> *>(smem_raw);
@@ -515,6 +523,37 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     const int32_t * table = p.table + (size_t) s * p.table_width;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, tig = lane & 3;
+    static_assert(!(PASS && CODES), "position passes write the output, not codes");
+
+    // The selection's entries this launch runs: [c_begin, c_end), whole chunks of one pass.
+    int c_begin = 0, c_end = n;
+    [[maybe_unused]] bool resume = false, finish = true;
+    [[maybe_unused]] const size_t item = (size_t) kvh * gridDim.x + tok;
+    if constexpr (PASS) {
+        // The first chunk whose first position is at least `lo` (every warp finds the same).
+        const int nch = (n + MCH - 1) / MCH;
+        auto first_at = [&](long long lo) {
+            for (int c = 0; c < nch; c += 32) {
+                const bool at = c + lane < nch && __ldg(ids + (size_t) (c + lane) * MCH) >= lo;
+                const unsigned b = __ballot_sync(0xffffffffu, at);
+                if (b != 0) {
+                    return c + __ffs(b) - 1;
+                }
+            }
+            return nch;
+        };
+        const long long lo = (long long) p.pass_k * p.pass_r;
+        const int cb = p.pass_k == 0 ? 0 : first_at(lo);
+        const int ce = first_at(lo + p.pass_r);
+        // Nothing here: chunks of other passes (an empty selection ends in pass 0).
+        if (cb == ce && !(n == 0 && p.pass_k == 0)) {
+            return;
+        }
+        c_begin = cb * MCH;
+        c_end = min(n, ce * MCH);
+        resume = cb > 0;
+        finish = ce == nch;
+    }
 
     // Lane l: the position of row l of the chunk at c0 (-1 past the selection), its cell.
     auto pos_at = [&](int c0) { return c0 + lane < n ? ld_issue(ids + c0 + lane) : -1; };
@@ -557,15 +596,15 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     };
     int pos_n = -1;  // the next chunk's positions
     [[maybe_unused]] int cell_0 = -1;  // QN: the first chunk's V comes after the q tile
-    if (n > 0) {
-        const int cell0 = cell_of(pos_at(0));
+    if (c_begin < c_end) {
+        const int cell0 = cell_of(pos_at(c_begin));
         issue_k(cell0);
         if constexpr (QN) {
             cell_0 = cell0;
         } else {
             issue_v(cell0);
         }
-        pos_n = pos_at(MCH);
+        pos_n = pos_at(c_begin + MCH);
     }
 
     // QN: the norm's scale per head and the RoPE's cos / sin per pair in S.s (no chunk's scores
@@ -652,8 +691,13 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         S.qmax[warp] = qm;
     }
     if (t < ROWS) {
-        S.mrow[t] = -INFINITY;
-        S.lsum[t] = 0.0f;
+        if (PASS && resume) {
+            S.mrow[t] = p.pass_ml[item * 2 * ROWS + t];
+            S.lsum[t] = p.pass_ml[item * 2 * ROWS + ROWS + t];
+        } else {
+            S.mrow[t] = -INFINITY;
+            S.lsum[t] = 0.0f;
+        }
     }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
@@ -690,7 +734,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     }
     if constexpr (QN) {
         __syncthreads();  // every warp's fragments built: the scores may write S.s, V S.v
-        if (n > 0) {
+        if (c_begin < c_end) {
             issue_v(cell_0);
         }
     }
@@ -700,10 +744,30 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     for (int j = 0; j < NT; ++j) {
         acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.0f;
     }
+    if constexpr (PASS) {
+        // The earlier passes' unscaled output (the real rows; padding rows restart at zero).
+        if (resume) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int d = warp * DW + j * 8 + 2 * tig;
+                if (gid < G) {
+                    const float2 a = *reinterpret_cast<const float2 *>(out + (size_t) gid * HD + d);
+                    acc[j][0] = a.x;
+                    acc[j][1] = a.y;
+                }
+                if (gid + 8 < G) {
+                    const float2 a =
+                        *reinterpret_cast<const float2 *>(out + (size_t) (gid + 8) * HD + d);
+                    acc[j][2] = a.x;
+                    acc[j][3] = a.y;
+                }
+            }
+        }
+    }
 
-    for (int c0 = 0; c0 < n; c0 += MCH) {
+    for (int c0 = c_begin; c0 < c_end; c0 += MCH) {
         const int nh = min(MCH, n - c0);
-        const bool more = c0 + MCH < n;
+        const bool more = c0 + MCH < c_end;
         // The next chunk's cells (their loads land during the scores), and the positions of
         // the one after.
         const int cell_n = cell_of(pos_n);
@@ -848,6 +912,29 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         // This warp's V dims are free: the next chunk's come in during the next scores.
         if (more) {
             issue_v(cell_n);
+        }
+    }
+    if constexpr (PASS) {
+        if (!finish) {
+            // The next pass's state (every warp's last softmax wrote S before the barrier
+            // ahead of the last p.v).
+            if (t < ROWS) {
+                p.pass_ml[item * 2 * ROWS + t] = S.mrow[t];
+                p.pass_ml[item * 2 * ROWS + ROWS + t] = S.lsum[t];
+            }
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int d = warp * DW + j * 8 + 2 * tig;
+                if (gid < G) {
+                    *reinterpret_cast<float2 *>(out + (size_t) gid * HD + d) =
+                        make_float2(acc[j][0], acc[j][1]);
+                }
+                if (gid + 8 < G) {
+                    *reinterpret_cast<float2 *>(out + (size_t) (gid + 8) * HD + d) =
+                        make_float2(acc[j][2], acc[j][3]);
+                }
+            }
+            return;
         }
     }
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
