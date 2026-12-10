@@ -144,6 +144,52 @@ fn fits_checks() {
     assert!(plain_node(ctx.cont(inj)));
 }
 
+/// Merged down + inject parts (#1228) go to the chain only where its ops read their strided
+/// rows: with `--hc-chain-ggml` (chain off) or off a GPU, only one-token steps, whose parts are
+/// contiguous.
+#[test]
+fn merged_parts_only_where_the_chain_reads_strides() {
+    for n in [2, 3, 8] {
+        assert!(!takes_merged_with(false, true, n), "chain off, {n} tokens");
+        assert!(!takes_merged_with(true, false, n), "off a GPU, {n} tokens");
+        assert!(!takes_merged_with(false, false, n));
+        assert_eq!(takes_merged_with(true, true, n), cfg!(feature = "cuda"));
+    }
+    for (on, gpu) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert!(takes_merged_with(on, gpu, 1));
+    }
+}
+
+/// ggml's chain on a strided part of a matmul's rows (a merged down + inject's down part)
+/// gives each token's own rows: `lo_act` off the GPU equals it on the part made contiguous.
+#[test]
+fn lo_act_fallback_reads_each_tokens_rows() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(2);
+    let (k, rows, part, n) = (64i64, 40i64, 32i64, 3i64);
+    let run = |strided: bool, cpu: &mut Backend| {
+        let ctx = Context::new(32, 32);
+        let w = ctx.new_tensor(types::F32, &[k, rows]).as_input();
+        let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+        let r = ctx.mul_mat(w, x);
+        let lo = ctx.view_2d(r, [part, n], r.nb()[1], 0);
+        let lo = if strided { lo } else { ctx.cont(lo) };
+        assert_eq!(lo.is_contiguous(), !strided);
+        let out = ctx.cont(lo_act(&ctx, lo, 0.25, false)).as_output();
+        let mut graph = ctx.new_graph(64);
+        graph.expand(out);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(cpu.buffer_type()))
+            .unwrap();
+        w.set_f32(&noise((k * rows) as usize, 3));
+        x.set_f32(&noise((k * n) as usize, 4));
+        cpu.compute(&graph).unwrap();
+        floats(&out.bytes())
+    };
+    let (a, b) = (run(true, &mut cpu), run(false, &mut cpu));
+    assert_eq!(a.len(), (part * n) as usize);
+    assert_eq!(a, b);
+}
+
 /// On a GPU each op gives ggml-cuda's bits at qwen4exp's shape (2560 columns, 4 streams) and
 /// the step sizes the chain runs (1-8 tokens) and a prompt's.
 #[cfg(feature = "cuda")]

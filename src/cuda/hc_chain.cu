@@ -28,7 +28,7 @@
 extern "C" {
 
 struct legion_hc_chain {
-    const float * x;    // lo_act: F32 [n] contiguous; combine: out [e, n]; rms_mul: x [e, hc, n]
+    const float * x;    // lo_act: F32 [n] (rows of e, x1 apart); combine: out [e, n]; rms_mul: x [e, hc, n]
     const float * res;  // combine: the streams [e, hc, n]
     const float * inj;  // combine: the block's inject weights [hc, n]
     const float * g;    // rms_mul: gamma [e, hc] contiguous
@@ -52,14 +52,16 @@ namespace {
 constexpr int WARP = 32;
 
 // ggml's scale_f32 then ggml_cuda_op_silu_single (legion_hc_lo_act, hc_lo_act.cuh), one value a
-// thread (in place: x may be dst).
+// thread (in place: x may be dst). Rows of `e` values `x1` floats apart (x1 == e: contiguous;
+// x1 > e: the rows of a merged down + inject matmul's down part, #1228).
 __global__ void lo_act_kernel(const float * x, float * dst, const float scale, const float bias,
-                              const int64_t n) {
+                              const int64_t n, const int64_t e, const int64_t x1) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
         return;
     }
-    dst[i] = legion_hc_lo_act(x[i], scale, bias);
+    const int64_t at = (i / e) * x1 + i % e;
+    dst[at] = legion_hc_lo_act(x[at], scale, bias);
 }
 
 // ggml's scale, sigmoid and scale of the inject weights (each a kernel writing F32 there, the
@@ -140,10 +142,16 @@ extern "C" int legion_hc_lo_act_launch(const legion_hc_chain * p, void * stream)
     if (p->n < 1) {
         return (int) cudaErrorInvalidValue;
     }
+    // e and x1 unset (0): n contiguous values.
+    const int64_t e  = p->e > 0 ? p->e : p->n;
+    const int64_t x1 = p->x1 > 0 ? p->x1 : e;
+    if (x1 < e) {
+        return (int) cudaErrorInvalidValue;
+    }
     constexpr int threads = 256;
     const int64_t blocks = (p->n + threads - 1) / threads;
     lo_act_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(p->x, p->dst, p->scale,
-                                                                            p->bias, p->n);
+                                                                            p->bias, p->n, e, x1);
     return (int) cudaGetLastError();
 }
 
