@@ -919,6 +919,46 @@ fn saved_states_go_to_host_memory_with_the_expert_cache_on_discrete_gpus() {
     assert!(!saved_states_host(true, true, 8, false, 1, None));
 }
 
+/// #1263: a context that does not fit beside the saved states in VRAM moves them to the host,
+/// only when it then fits; a context that fits keeps them where they were.
+#[test]
+fn saved_states_make_room_only_for_a_context() {
+    let room = |n: usize| move || Some(n);
+    // A 6 GB card: no blocks with them in VRAM, 40 or 48 without, 48 needed.
+    assert!(!saved_states_make_room(
+        true,
+        8,
+        None,
+        Some(0),
+        room(40),
+        48
+    ));
+    assert!(saved_states_make_room(true, 8, None, Some(0), room(48), 48));
+    // A context that fits as it is: unchanged, and `without` is not asked.
+    let never = || -> Option<usize> { panic!("asked") };
+    assert!(!saved_states_make_room(true, 8, None, Some(48), never, 48));
+    assert!(!saved_states_make_room(true, 8, None, None, never, 48));
+    // Not eligible, no saved states, or `--prefix-states-vram`: unchanged.
+    assert!(!saved_states_make_room(false, 8, None, Some(0), never, 48));
+    assert!(!saved_states_make_room(true, 0, None, Some(0), never, 48));
+    assert!(!saved_states_make_room(
+        true,
+        8,
+        Some(true),
+        Some(0),
+        never,
+        48
+    ));
+    assert!(saved_states_make_room(
+        true,
+        8,
+        Some(false),
+        Some(10),
+        room(60),
+        48
+    ));
+}
+
 #[test]
 fn draft_head_type_f16_copies_to_f16() {
     use crate::ggml::types;

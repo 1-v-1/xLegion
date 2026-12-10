@@ -1825,12 +1825,13 @@ impl Executor {
         self.stages[0].saved.n_slots()
     }
 
-    /// Moves every stage's saved states ([`Pool::Saved`], prefix caching's) into pinned host
-    /// memory (#441), empty: a save or a resume then copies one state over the host link, and
-    /// the VRAM they took is free for what is sized after them (the expert cache's slots). A
-    /// stage whose device has no pinned host memory keeps its pool. Returns the bytes moved per
-    /// stage.
-    pub fn saved_states_to_host(&mut self) -> Result<Vec<usize>, ModelError> {
+    /// Puts every stage's saved states ([`Pool::Saved`], prefix caching's) in pinned host
+    /// memory (#441), `slots` empty ones: a save or a resume then copies one state over the
+    /// host link, and VRAM is free for what is sized after them (the expert cache's slots, or a
+    /// context, #1263). Built with no saved slots, the executor never holds them in VRAM. A
+    /// stage whose device has no pinned host memory keeps them in its own (`slots` of them).
+    /// Returns the bytes put in host memory per stage.
+    pub fn saved_states_to_host(&mut self, slots: usize) -> Result<Vec<usize>, ModelError> {
         self.wait_commit();
         // GLM's parallel steps keep each GPU's share of the states ([`Executor::new_glm_par`]):
         // the host pool takes the same shapes, or a save or resume copies across mismatched
@@ -1842,16 +1843,16 @@ impl Executor {
         let hp = shard.as_ref().unwrap_or(&self.model.hp);
         let mut moved = Vec::with_capacity(self.stages.len());
         for s in &mut self.stages {
-            let host = match s.backend.device().host_buffer_type() {
-                Some(buft) if !s.saved.is_host() => buft,
-                _ => {
+            let (buft, host) = match s.backend.device().host_buffer_type() {
+                Some(buft) if !s.saved.is_host() => (buft, true),
+                _ if s.saved.n_slots() == slots => {
                     moved.push(0);
                     continue;
                 }
+                _ => (s.backend.buffer_type(), false),
             };
-            let n = s.saved.n_slots();
-            s.saved = StatePool::new_layers(hp, host, n, s.layers.clone())?;
-            moved.push(s.saved.bytes());
+            s.saved = StatePool::new_layers(hp, buft, slots, s.layers.clone())?;
+            moved.push(if host { s.saved.bytes() } else { 0 });
         }
         Ok(moved)
     }
