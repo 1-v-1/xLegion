@@ -194,10 +194,22 @@ fn pick_takes_the_vector_of_the_models_width() {
         })
     };
     let waiting = vec![table(2560), table(2048)];
-    assert!(pick(&waiting, 2560).is_some_and(|l| l.summary == "2560"), "the 2560 table");
-    assert!(pick(&waiting, 2048).is_some_and(|l| l.summary == "2048"), "the 2048 table");
-    assert!(pick(&waiting, 4096).is_none(), "a model of another width runs stock");
-    assert!(pick(&[], 2048).is_none(), "nothing waits once the first graph has chosen");
+    assert!(
+        pick(&waiting, 2560).is_some_and(|l| l.summary == "2560"),
+        "the 2560 table"
+    );
+    assert!(
+        pick(&waiting, 2048).is_some_and(|l| l.summary == "2048"),
+        "the 2048 table"
+    );
+    assert!(
+        pick(&waiting, 4096).is_none(),
+        "a model of another width runs stock"
+    );
+    assert!(
+        pick(&[], 2048).is_none(),
+        "nothing waits once the first graph has chosen"
+    );
 }
 
 /// The CPU op against the formula, on a graph built the way `project` builds one: streams of
