@@ -333,6 +333,9 @@ pub struct Switches {
     /// the rest. It needs a host tier, an indexed sparse architecture and the cache types the
     /// sparse kernels read in place; the same output bits on and off.
     pub kv_slot_cache_tokens: usize,
+    /// `--kv-slot-cache-auto`: size the window from the previous run's measured hot set,
+    /// the flag's number as the ceiling (docs/kv-streaming-porting-notes.md §4.10.19).
+    pub kv_slot_cache_auto: bool,
     /// The peer's share of a layer's missed experts
     /// ([`crate::model::core::expert_mv::peer::set_share`]).
     pub expert_peer_share: Option<crate::model::core::expert_mv::peer::Share>,

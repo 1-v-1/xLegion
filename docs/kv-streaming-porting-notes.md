@@ -297,6 +297,35 @@ block table、KV 写的 `cells`、`pos` 都是**每步由 host 重新填充的�
 
 
 
+### 4.10.19 四项后续（2026-12-12，`feat/kv-slot-cache-opt`）
+
+真机 A/B（6 卡、7-8 路长会话、`--kv-slot-cache 150000` 对 `0`，其余不变）测出**关窗更快**：
+窗口占设备段 75%、共享池少 15 万 token（池已 96% 满），而面板的 served% 只对"选中的块"
+闭合，窗口强加的系统成本（驻留变少、驱逐变多、每层每步两个图内节点、每步写穿刷新）一个
+都不在里面。据此做了四项，模型侧（`slot_cache.rs`）与 CUDA 体（`kv_slots.cu`）同改：
+
+1. **尾巴块钉死**（pin）：本步写过的块（写穿刷新、或写集块的 claim）其槽记 `pin_epoch`，
+   时钟跳过"本步或上一步写过"的槽——生长中的尾巴块每步都被选中，让时钟在步间花掉它只会
+   换来 re-claim 加 re-copy。宽限一步：块停止生长（写满换块）后一格即恢复普通受害者。
+   模型用例 `a_written_block_stays_pinned_for_one_step_after_it_stops_growing`。
+2. **自动旁路**（auto-bypass）：resolve 每步读环上的 `bypass`（pinned，host 写、无 CUDA
+   调用）。旁路时 drain 与写穿照跑（窗口不会变脏）、walk 与 victim 停（不 claim、时钟不动，
+   `copy_count` 只剩刷新）。host 侧控制器搭在 stats 轮询上（`poll_bypass`）：连续 3 个轮询
+   间隔的 served% 低于 50%（样本 ≥2000）→ 开旁路；每 30 个轮询放行一个"探针间隔"实测，
+   ≥75% 解除、否则重新开启。`LEGION_KV_SLOT_BYPASS=0` 整体关闭，`_LO`/`_HI` 移门槛。
+   判据回到 §4.10.17 自己写的那条：以同工况开/关的 decode 为准——现在由机器自己执行。
+3. **copy 列表按工作集定标**（§4.10.9 的欠账）：`register` 收 `seqs / spec_rows / top_k /
+   prompt_tokens`，上界 = 验证批的行数 × (top_k/64+1)（只有 n_tok≤16 的步会 claim）加一个
+   prompt 步写跨度 × seqs，再加采样校验与 64 的余量，下限仍是 w；`top_k` 未知（非 QSA 检查
+   点）时沿用旧常数。拷贝网格是 `copy_chunks × copy_max`，收窄即省每层的早退 CTA 发射。
+4. **热集自学习**（`--kv-slot-cache-auto`）：resolve 维护每块复用热度（每命中 +1、封顶
+   4095，每 4096 次调用全体减半），高于 HOT_BAR=8 的块数镜像到环上；host 每分钟落盘一个
+   整数（`$XDG_STATE_HOME/legion/kv-slot-heat/<name>.<bytes>.hot`，与 expert-heat 同套路），
+   下次开机 `w = clamp(热集×1.25, 64, 旗标值)`，旗标降级为上限。运行期改 w 不在本轮：
+   窗口在池构建时占住块号，改宽窄要走 `resize_kv` 一整套，留作后续。
+
+验收线不变（§4.10.8）：开/关同文本逐字节一致；pin 与旁路都不改读到的字节，只改谁住窗口。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

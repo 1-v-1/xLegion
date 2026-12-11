@@ -715,6 +715,12 @@ pub struct Executor {
     kv_slots: usize,
     /// The sequence count the slot cache sizes its table-cell mark array for.
     kv_slots_seqs: usize,
+    /// The verify batch's rows and the checkpoint's indexer `top_k`, sizing the claim
+    /// list's cap (§4.10.9); `top_k` 0: the old constant stands. [`Self::set_kv_slots`].
+    kv_slots_spec_rows: usize,
+    kv_slots_top_k: usize,
+    /// The largest per-step prompt token count the window can see: the write spans' bound.
+    kv_slots_prompt_tokens: usize,
     /// Layers whose outputs every step returns ([`Self::capture_hidden`]).
     hidden: Vec<usize>,
     /// A captured-rows vector handed back for the next step's copy ([`Self::recycle_rows`]).
@@ -1071,6 +1077,9 @@ impl Executor {
             max_seq_blocks: kv_blocks.max(1),
             kv_slots: 0,
             kv_slots_seqs: 0,
+            kv_slots_spec_rows: 0,
+            kv_slots_top_k: 0,
+            kv_slots_prompt_tokens: 0,
             hidden: Vec::new(),
             spare_rows: rows_out::Spare::default(),
             mtp_kv: None,
@@ -1483,6 +1492,10 @@ impl Executor {
                     t.hbm_blocks,
                     cell_space,
                     &segs,
+                    self.kv_slots_seqs,
+                    self.kv_slots_spec_rows,
+                    self.kv_slots_top_k,
+                    self.kv_slots_prompt_tokens,
                 );
                 // The drafter's cache runs on the last stage's GPU (`new_tiered(&[n_layer])`
                 // above) and reaches the same hook. Record it as deliberately unwindowed:
@@ -1509,11 +1522,24 @@ impl Executor {
         Ok(())
     }
 
-    /// Turns on the KV slot cache for the next [`Self::resize_kv`]: the window in blocks
-    /// and the sequence count to size for (docs/kv-streaming-porting-notes.md §4.10).
-    pub fn set_kv_slots(&mut self, window_blocks: usize, seqs: usize) {
+    /// Turns on the KV slot cache for the next [`Self::resize_kv`]: the window in blocks,
+    /// the sequence count to size for, and the three numbers bounding the claim list's cap
+    /// (§4.10.9): the verify batch's rows, the checkpoint's indexer `top_k` (0: the old
+    /// constant stands) and the largest per-step prompt token count (docs/kv-streaming-
+    /// porting-notes.md §4.10).
+    pub fn set_kv_slots(
+        &mut self,
+        window_blocks: usize,
+        seqs: usize,
+        spec_rows: usize,
+        top_k: usize,
+        prompt_tokens: usize,
+    ) {
         self.kv_slots = window_blocks;
         self.kv_slots_seqs = seqs;
+        self.kv_slots_spec_rows = spec_rows;
+        self.kv_slots_top_k = top_k;
+        self.kv_slots_prompt_tokens = prompt_tokens;
     }
 
     /// Gives the stages' KV pools host tiers (#352), one entry per stage (`None`: all in its

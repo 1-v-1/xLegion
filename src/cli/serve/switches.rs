@@ -888,6 +888,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// window stays off, saying so at startup.
     #[arg(long, value_name = "TOKENS", help_heading = HEADING)]
     kv_slot_cache: usize,
+    /// Size the `--kv-slot-cache` window from the previous run's measured hot set instead
+    /// of taking that flag's number (§4.10.19): the flag becomes the ceiling, and the
+    /// window is what the last run's reuse heat asked for - the resolve keeps a decaying
+    /// per-block heat and mirrors the count above the bar, saved between runs the way the
+    /// expert cache saves its routing heat. No learned file yet: the flag's number stands,
+    /// and this run's numbers save for the next.
+    #[arg(long, help_heading = HEADING)]
+    kv_slot_cache_auto: bool,
     /// --expert-peer-fetch without --expert-miss-overlap: the idle peer stages TAKE of every
     /// EVERY of a layer's missed experts (in the order of their first use, at most TAKE/EVERY of
     /// 16 a layer), the running GPU reads the rest in place over its own host link. Default 1/2
@@ -1849,6 +1857,7 @@ impl SwitchArgs {
                 self.no_expert_peer_fetch.then_some(false)
             },
             kv_slot_cache_tokens: self.kv_slot_cache,
+            kv_slot_cache_auto: self.kv_slot_cache_auto,
             expert_peer_share: self.expert_peer_share,
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),

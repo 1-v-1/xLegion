@@ -33,7 +33,9 @@
 //!    claims one - a block already in device memory crosses no link, so paging it would spend
 //!    a slot and a full copy on data that was never slow,
 //! 4. pick victims by second-chance clock, never a slot whose copy this step queued or which
-//!    it just handed out,
+//!    it just handed out, nor one whose block this step or the previous one wrote (the pin:
+//!    a growing tail block is selected again by every later step, so the clock spending it
+//!    between steps only buys a re-claim and a re-copy),
 //! 5. return the authority -> slot copies, in order, for the copy kernel - which compares what
 //!    it wrote, because "a slot's bytes equal the authority's" is the single property the whole
 //!    design rests on.
@@ -68,6 +70,13 @@ pub struct SlotState {
     pub slot_ref: Vec<u8>,
     /// The clock hand.
     pub hand: usize,
+    /// This resolve's epoch, one per call (the kernel's `meta[1]`): the pin stamps and the
+    /// victims' "written in this step or the last one" test count with it.
+    pub epoch: u32,
+    /// slot -> the epoch that last wrote the slot's block's bytes *by a write* (the
+    /// write-through refresh, or a claim of a block this step writes). A slot whose pin is
+    /// this epoch or the one before is a growing block's: the clock leaves it alone (§4.10.19).
+    pub pin_epoch: Vec<u32>,
     /// Counters carried on the device `ctl` beside the arrays (hit/miss/evict/protect/
     /// overflow, cumulative; read back by the reporter, the Phase 0 pattern).
     pub ctl: SlotCtl,
@@ -112,6 +121,8 @@ impl SlotState {
             slot_block: vec![0; w],
             slot_ref: vec![0; w],
             hand: 0,
+            epoch: 0,
+            pin_epoch: vec![0; w],
             ctl: SlotCtl::default(),
         }
     }
@@ -149,6 +160,8 @@ impl SlotState {
         let n_seqs = (rows / n_tok.max(1)).max(1);
         let cap = sel_nb1.saturating_sub(1);
         debug_assert_eq!(sel_nb1, cap + 1);
+        self.epoch = self.epoch.wrapping_add(1);
+        let epoch = self.epoch;
         let mut held = vec![false; self.w];
 
         // 1. Mark the blocks this step writes, and refresh the ones already resident - the
@@ -177,6 +190,9 @@ impl SlotState {
                 if r >= 0 {
                     held[r as usize] = true;
                     copies.push((b as u32, r as u32));
+                    // A block this step writes is a growing one: its slot is pinned for
+                    // this step and the next (§4.10.19).
+                    self.pin_epoch[r as usize] = epoch;
                 }
             }
         }
@@ -268,6 +284,14 @@ impl SlotState {
                 if held[v] {
                     continue;
                 }
+                // Pinned (§4.10.19): this slot's block was written in this step or the one
+                // before - a growing tail block, which every later step selects again. The
+                // grace is one step: when the block stops growing, the pin leaves with it.
+                if self.pin_epoch[v] != 0
+                    && self.epoch.wrapping_sub(self.pin_epoch[v]) <= 1
+                {
+                    continue;
+                }
                 if let Some(old) = self.slot_block[v].checked_sub(1) {
                     self.ctl.evictions += 1;
                     // The evicted block falls back to the authority; the bytes stay until the
@@ -286,6 +310,12 @@ impl SlotState {
                     self.slot_block[v] = b as u32 + 1;
                     self.slot_ref[v] = 1;
                     held[v] = true;
+                    if protected[b] {
+                        // The tail block of a sequence: written this step, selected again
+                        // by every later one. Its slot leaves the clock's reach for the
+                        // step and the one after (§4.10.19).
+                        self.pin_epoch[v] = epoch;
+                    }
                     self.ctl.misses += 1;
                     copies.push((b as u32, v as u32));
                 }
@@ -575,6 +605,38 @@ mod tests {
         );
         assert_eq!(s.st.residency[1], 0, "the refreshed slot survived");
         assert_eq!(s.st.residency[2], -1);
+    }
+
+    /// §4.10.19: a block a step writes is pinned - its slot survives the clock for this
+    /// step and the one after, so a growing tail block is never spent between the steps
+    /// that select it again. The grace ends with the growth: one step past the last write
+    /// the slot is an ordinary victim again.
+    #[test]
+    fn a_written_block_stays_pinned_for_one_step_after_it_stops_growing() {
+        let mut s = Sim::new(1);
+        // e1: write block w (position 0) and select it: claimed, and the claim pins it.
+        let copies = s.step_at(0, &[0]);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(s.st.ctl.misses, 1);
+        // e2: the step grows it again: the write-through refreshes it, the pin is e2.
+        let copies = s.step_at(0, &[0]);
+        assert_eq!(copies.iter().filter(|&&(b, _)| b == s.st.w).count(), 1);
+        assert_eq!(s.st.ctl.hits, 1);
+        // e3: the step grows a different block (position 64) and selects only it. The old
+        // tail's slot is inside the pin's grace (written at e2, now e3): the new block
+        // overflows rather than spending it.
+        let copies = s.step_at(64, &[64]);
+        assert!(copies.is_empty(), "the pinned slot survives the grace");
+        // The new block is a written one with no slot to have: the counter for that side.
+        assert_eq!(s.st.ctl.protected_skips, 1);
+        assert_eq!(s.st.residency[s.st.w + 1], -1);
+        // e4: two epochs past the last write: the grace is over, the slot is a victim.
+        let copies = s.step_at(128, &[128]);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].0, s.st.w as u32 + 2);
+        assert_eq!(s.st.ctl.evictions, 1);
+        assert_eq!(s.st.residency[s.st.w], -1, "the old tail left");
+        assert_eq!(s.st.residency[s.st.w + 2], 0);
     }
 
     /// A selection row in the `qsa_attn` format: the count, then the positions.
@@ -876,6 +938,10 @@ fn unknown(base: u64) {
 /// Build device `device`'s slot state for a pool of `n_blocks` blocks whose first `w` are
 /// the reserved window, over `segments` (every tiered attention layer's K and V). Called
 /// where the pool's tier is built; a rebuild replaces the state (the ids moved).
+/// `seqs`, `spec_rows`, `top_k` and `prompt_tokens` size the claim list's cap (§4.10.9):
+/// the steps that page are the paged ones (`n_tok <= 16`), so the claims are bounded by
+/// the verify batch and the refreshes by a prompt step's write spans. `top_k` 0 (not
+/// known): the old constant stands.
 #[cfg(feature = "cuda")]
 pub(crate) fn register(
     device: usize,
@@ -884,7 +950,30 @@ pub(crate) fn register(
     hbm: usize,
     cell_space: usize,
     segments: &[Seg],
+    seqs: usize,
+    spec_rows: usize,
+    top_k: usize,
+    prompt_tokens: usize,
 ) {
+    // The bound §4.10.9 asked for: one list carries the write-through refreshes (bounded
+    // by a prompt step's spans) ahead of the claims (bounded by the verify batch's rows,
+    // each naming at most `top_k / 64 + 1` distinct blocks), plus the sampled verifies.
+    // The floor keeps it above the window, as the old constant did; a too-small cap would
+    // turn claims into overflows, the failure the note warned about.
+    let copy_max = if top_k == 0 {
+        (n_blocks).min(8192).max(w)
+    } else {
+        let claims = seqs
+            .max(1)
+            .saturating_mul(spec_rows.max(1))
+            .saturating_mul(top_k / 64 + 1);
+        let spans = seqs.max(1).saturating_mul(prompt_tokens / 64 + 2);
+        claims
+            .saturating_add(spans)
+            .saturating_add(64)
+            .max(w)
+            .min(n_blocks.max(w))
+    };
     // SAFETY: plain C; `segments` outlives the call.
     let code = unsafe {
         legion_kv_slots_ensure(
@@ -895,7 +984,7 @@ pub(crate) fn register(
             cell_space as i64,
             segments.as_ptr(),
             segments.len() as i32,
-            (n_blocks).min(8192).max(w) as i32,
+            copy_max as i32,
         )
     };
     if code != 0 {
@@ -945,6 +1034,211 @@ pub(crate) fn read_counters() -> SlotCounters {
 
 #[cfg(not(feature = "cuda"))]
 pub(crate) fn report_bad(_: SlotBad) {}
+
+// ---- the window's own stop-loss and its live heat (§4.10.19) ----
+
+/// The auto-bypass's knobs, read once from the environment: `LEGION_KV_SLOT_BYPASS=0`
+/// takes the controller off; `LEGION_KV_SLOT_BYPASS_LO` / `_HI` (percent) move the bars.
+fn bypass_knobs() -> (bool, f64, f64) {
+    use std::sync::OnceLock;
+    static KNOBS: OnceLock<(bool, f64, f64)> = OnceLock::new();
+    *KNOBS.get_or_init(|| {
+        let pct = |k: &str, d: f64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(d)
+                / 100.0
+        };
+        let on = std::env::var("LEGION_KV_SLOT_BYPASS")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        (
+            on,
+            pct("LEGION_KV_SLOT_BYPASS_LO", 50.0),
+            pct("LEGION_KV_SLOT_BYPASS_HI", 75.0),
+        )
+    })
+}
+
+/// The auto-bypass's hysteresis: bypass once poll intervals' selections come in under the
+/// low bar enough of them in a row; probe every `BYPASS_PROBE_EVERY` polls; stay off while
+/// a probe interval serves the high bar or more. An interval with too little traffic to
+/// judge holds the current state.
+const BYPASS_MIN_SAMPLES: u64 = 2000;
+const BYPASS_BAD_POLLS: u32 = 3;
+const BYPASS_PROBE_EVERY: u32 = 30;
+
+struct BypassState {
+    /// The counters of the previous poll (`None` before the first): the deltas this one
+    /// judges come from the pair.
+    last: Option<SlotCounters>,
+    on: bool,
+    bad: u32,
+    probe_in: u32,
+    probing: bool,
+}
+
+/// The controller's state (one worker thread polls; the lock is the formality).
+static BYPASS: std::sync::Mutex<BypassState> = std::sync::Mutex::new(BypassState {
+    last: None,
+    on: false,
+    bad: 0,
+    probe_in: 0,
+    probing: false,
+});
+
+/// Feed one stats poll's summed counters (the status line's pace). Cheap arithmetic.
+pub(crate) fn poll_bypass(c: SlotCounters) {
+    let (enabled, lo, hi) = bypass_knobs();
+    let mut st = BYPASS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(prev) = st.last else {
+        st.last = Some(c);
+        return;
+    };
+    let selected = c.selected().saturating_sub(prev.selected());
+    let hits = c.hits.saturating_sub(prev.hits);
+    st.last = Some(c);
+    if !enabled {
+        if st.on {
+            st.on = false;
+            apply_bypass(false);
+        }
+        return;
+    }
+    let Some(served) = (selected >= BYPASS_MIN_SAMPLES).then(|| hits as f64 / selected as f64)
+    else {
+        return;
+    };
+    if st.on {
+        if st.probing {
+            // This interval ran with the window live: its numbers are the verdict.
+            st.probing = false;
+            if served >= hi {
+                st.on = false;
+                st.bad = 0;
+                tracing::info!(
+                    served = (served * 100.0).round() / 100.0,
+                    "kv slot cache: auto-bypass released (the window earns its keep again)"
+                );
+            } else {
+                st.probe_in = BYPASS_PROBE_EVERY;
+            }
+            return;
+        }
+        st.probe_in = st.probe_in.saturating_sub(1);
+        if st.probe_in == 0 {
+            st.probing = true;
+            st.probe_in = BYPASS_PROBE_EVERY;
+            apply_bypass(false);
+            tracing::info!(
+                "kv slot cache: probing the window (one poll interval with it live)"
+            );
+        }
+        return;
+    }
+    if served < lo {
+        st.bad += 1;
+    } else {
+        st.bad = 0;
+    }
+    if st.bad >= BYPASS_BAD_POLLS {
+        st.on = true;
+        st.bad = 0;
+        st.probe_in = BYPASS_PROBE_EVERY;
+        apply_bypass(true);
+        tracing::info!(
+            served = (served * 100.0).round() / 100.0,
+            "kv slot cache: auto-bypass on (the window was not paying: it keeps, pages nothing)"
+        );
+    }
+}
+
+/// Whether the window is bypassed right now (the log and the panel read it).
+pub(crate) fn bypassed() -> bool {
+    BYPASS.lock().map_or(false, |st| st.on)
+}
+
+#[cfg(feature = "cuda")]
+fn apply_bypass(on: bool) {
+    // SAFETY: plain C; a pinned write the next resolve launch reads.
+    unsafe { legion_kv_slots_set_bypass(i32::from(on)) };
+}
+
+#[cfg(not(feature = "cuda"))]
+fn apply_bypass(_on: bool) {}
+
+/// The live window's hot-block count (§4.10.19): the resolve keeps a decaying per-block
+/// reuse heat and mirrors, every decay period, the number of blocks above the bar. Summed
+/// over the registered devices. 0 with no window running - the auto-sizing's input.
+#[cfg(feature = "cuda")]
+pub(crate) fn hot_set() -> u64 {
+    let mut devs: Vec<usize> = {
+        let regs = pools().lock().unwrap();
+        let mut d: Vec<usize> = regs.iter().map(|&(_, d)| d).collect();
+        d.sort_unstable();
+        d.dedup();
+        d
+    };
+    let mut sum = 0u64;
+    for d in devs {
+        if d == NO_STATE {
+            continue;
+        }
+        // SAFETY: plain C; a pinned read, no CUDA call.
+        sum += unsafe { legion_kv_slots_hot(d as i32) };
+    }
+    sum
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn hot_set() -> u64 {
+    0
+}
+
+/// The running engine's hot-set file (§4.10.19), set at load under `--kv-slot-cache-auto`
+/// and read by the stats poll's periodic save. Process-wide: one engine per process.
+static HOT_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn set_hot_file(path: std::path::PathBuf) {
+    let _ = HOT_FILE.set(path);
+}
+
+/// The previous run's hot-block count: one integer in the file.
+pub(crate) fn load_hot(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// The hot-set file's save pace: the number moves slowly, a minute is plenty.
+const HOT_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+static HOT_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// Save the live hot count on its pace (the stats poll calls it next to [`poll_bypass`]).
+/// A no-op without a path (`--kv-slot-cache-auto` off).
+pub(crate) fn maybe_save_hot() {
+    let Some(path) = HOT_FILE.get() else {
+        return;
+    };
+    {
+        let mut last = HOT_LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.map_or(false, |t| t.elapsed() < HOT_SAVE_EVERY) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let hot = hot_set();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(path, format!("{hot}\n")) {
+        tracing::warn!(
+            error = %e,
+            path = %path.display(),
+            "kv slot cache: cannot save the hot set"
+        );
+    }
+}
 
 /// The engine's release hook: a block the allocator freed loses its slot (§4.10.6). With
 /// the mechanism off this is one relaxed load on the allocator's path.
@@ -1078,4 +1372,11 @@ unsafe extern "C" {
     /// drops (the last counted host-side in the ring), then the first broken invariant
     /// `(kind, a, b)` and padding. Reads pinned memory, no CUDA call. 3: no state.
     fn legion_kv_slots_read(dev: i32, ctl: *mut u64) -> i32;
+    /// The auto-bypass flag (a pinned write every state's ring; the next resolve launch
+    /// reads it): 1 keeps the window - the drain and the write-through run, nothing is
+    /// claimed, the clock stops.
+    fn legion_kv_slots_set_bypass(on: i32);
+    /// A device's live hot-block count (the resolve's decaying per-block heat, the number
+    /// above the bar, mirrored every decay period). Pinned read, no CUDA call.
+    fn legion_kv_slots_hot(dev: i32) -> u64;
 }

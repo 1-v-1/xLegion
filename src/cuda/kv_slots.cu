@@ -52,6 +52,8 @@ struct ReleaseRing {
     volatile unsigned long long ctl_mirror[7]; // = N_CTL, mirrored by the resolve kernel
     volatile unsigned long long drops;         // host-side: a full ring forced a flush
     volatile int flush_all;                    // set by the producer, drained by the resolve
+    volatile int bypass;                       // host-set: the resolve keeps the window, pages nothing
+    volatile unsigned long long hot_mirror;    // the live hot-block count (every DECAY_EVERY calls)
     // The first broken invariant, with the ids, for the reporter to print once. 1: an entry
     // in a selection names a slot nobody claimed (a foreign state rewrote this table). 2: an
     // entry resolves outside the pool. 3: a resident mapping points past the window. 4: a
@@ -72,6 +74,12 @@ struct ReleaseRing {
 enum { C_HITS = 0, C_MISSES = 1, C_PROTECTED = 2, C_EVICTS = 3, C_OVERFLOW = 4, C_DROPS = 5,
        C_PROT_LOCAL = 6 };
 constexpr int N_CTL = 7;
+
+// The reuse heat's period and bar (§4.10.19): one add per served selection, halved every
+// DECAY_EVERY calls; a block above HOT_BAR is "hot", and the count above the bar is what
+// the auto-sizing reads. The numbers are an estimate's furniture, not a correctness one.
+constexpr long long DECAY_EVERY = 4096;
+constexpr int HOT_BAR = 8;
 
 struct Slots {
     int dev = -1;
@@ -94,6 +102,8 @@ struct Slots {
     int32_t* ref_epoch = nullptr;      // (w) the resolve epoch that last read each slot
     int32_t* slot_set = nullptr;       // (w) the resolve epoch that last wrote each slot's bytes
     int32_t* meta = nullptr;           // [0] the clock hand, [1] the epoch: device-persistent
+    int32_t* pin_epoch = nullptr;      // (w) the epoch that last wrote each slot's block's bytes by a write
+    int32_t* heat = nullptr;           // (n_blocks) per-block reuse heat (§4.10.19)
     Seg* segs = nullptr;               // (n_segs) the copy targets
     int n_segs = 0;
     int copy_max = 0;          // the claim list's cap (the caller bounds it per graph)
@@ -121,6 +131,7 @@ void free_state(Slots& s) {
     cudaFree(s.ctl);         cudaFree(s.claim_list); cudaFree(s.copy_list);
     cudaFree(s.copy_count);  cudaFree(s.refresh_count); cudaFree(s.protected_mark);
     cudaFree(s.claimed_mark); cudaFree(s.ref_epoch); cudaFree(s.slot_set);
+    cudaFree(s.pin_epoch);  cudaFree(s.heat);
     cudaFree(s.span_list); cudaFree(s.span_count);
     cudaFree(s.verify_list); cudaFree(s.verify_count);
     cudaFree(s.meta);        cudaFree(s.segs);
@@ -157,12 +168,16 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     __shared__ int sh_epoch;
     __shared__ int sh_flush;
     __shared__ int sh_claims;   // step 3's claim count: copy_count ends up including refreshes
+    __shared__ int sh_bypass;   // the host's auto-bypass flag, read once per call (§4.10.19)
+    __shared__ int sh_decay;    // this call halves the reuse heat and re-mirrors the hot count
+    __shared__ unsigned sh_hot; // the hot-block count being gathered
 
     // 0. Drain the released ids (§4.10.6) and open this call's epoch. One thread; releases
     // are rare and few. The epoch is what makes "a slot this step reads" cheap to stamp:
     // the layers that call this need no array cleared between them (§4.10.5).
     if (tid == 0) {
         sh_flush = s.ring->flush_all;
+        sh_bypass = s.ring->bypass != 0;
         unsigned long long produce = s.ring->produce;
         while (s.ring->consumed < produce) {
             int id = s.ring->ids[(s.ring->consumed++) % ReleaseRing::R];
@@ -173,6 +188,8 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         *s.span_count = 0;
         *s.verify_count = 0;
         sh_epoch = ++s.meta[1];
+        sh_decay = (sh_epoch % DECAY_EVERY) == 0;
+        sh_hot = 0;
     }
     __syncthreads();
     if (sh_flush) {
@@ -183,6 +200,20 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     }
     __syncthreads();
     const int epoch = sh_epoch;
+
+    // Decay the reuse heat and re-mirror the hot-block count every DECAY_EVERY calls
+    // (§4.10.19): a block hit steadily keeps its heat above the bar, one hit long ago
+    // halves away. sh_decay is uniform, so the barriers inside are legal.
+    if (sh_decay) {
+        for (long long i = tid; i < s.n_blocks; i += RT) s.heat[i] >>= 1;
+        __syncthreads();
+        unsigned cnt = 0;
+        for (long long i = tid; i < s.n_blocks; i += RT)
+            cnt += s.heat[i] >= HOT_BAR ? 1u : 0u;
+        if (cnt != 0) atomicAdd(&sh_hot, cnt);
+        __syncthreads();
+        if (tid == 0) s.ring->hot_mirror = sh_hot;
+    }
 
     // 1. Mark the blocks this step's tokens write. A span block already resident has its slot
     // refreshed - the write-through (G4) that keeps a copy from going stale - queued at the
@@ -205,7 +236,11 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         if (r < 0) continue;
         s.ref_epoch[r] = epoch;  // read by this step's attention: off-limits to victims
         int q = atomicAdd(s.refresh_count, 1);
-        if (q < s.copy_max) { s.copy_list[q] = make_int2((int)b, r); s.slot_set[r] = epoch; }
+        if (q < s.copy_max) {
+            s.copy_list[q] = make_int2((int)b, r);
+            s.slot_set[r] = epoch;
+            s.pin_epoch[r] = epoch;  // a growing block: out of the clock's reach (§4.10.19)
+        }
         else s.residency[b] = -1;  // cannot refresh: drop the copy rather than read it
     }
     __syncthreads();
@@ -225,7 +260,10 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // hundreds or thousands in a prompt. Getting the side wrong only means one step is not
     // optimised; nothing here depends on it for correctness.
     constexpr int PROMPT_TOKENS = 16;
-    const long long walk_rows = n_tok > PROMPT_TOKENS ? 0 : (long long)rows;
+    // The auto-bypass (§4.10.19) skips the walk too: the window keeps what it holds, and
+    // the probe intervals - the only ones that run with it live - supply the numbers to
+    // judge by.
+    const long long walk_rows = n_tok > PROMPT_TOKENS || sh_bypass ? 0 : (long long)rows;
     const int cap = (int)sel_nb1 - 1;
     for (int i = tid; i < walk_rows * cap; i += RT) {
         int row = i / cap, slot = i % cap;
@@ -254,6 +292,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
                 // which is part of why the shares added up to nothing interpretable.
                 s.slot_ref[v] = 1;
                 s.ref_epoch[v] = epoch;
+                if (s.heat[b] < 4095) atomicAdd(&s.heat[b], 1);  // reuse heat (§4.10.19)
                 atomicAdd(&s.ctl[C_HITS], 1ULL);
                 continue;  // not sampled: this very call refilled it
             }
@@ -278,6 +317,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
             // away and a slot the next step has to pull again.
             s.slot_ref[v] = 1;
             s.ref_epoch[v] = epoch;
+            if (s.heat[b] < 4095) atomicAdd(&s.heat[b], 1);  // reuse heat (§4.10.19)
             atomicAdd(&s.ctl[C_HITS], 1ULL);
             // Sample a fraction of the hits for the check in the copy kernel. This is the
             // one property the whole design rests on - a slot's bytes are its block's bytes
@@ -319,49 +359,63 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // slot the live table points at, never one this call handed out. The walk's claims are
     // few (a warm step has none), and the first cold step pays one thread over the window.
     if (tid == 0) {
-        int n_claims = min(*s.copy_count, s.copy_max);
         int nr = min(*s.refresh_count, s.copy_max);
-        // Nothing to clear and no table to scan: the walk and the refresh already stamped
-        // every slot this step reads with the epoch. The hand is the device's, so the clock
-        // actually moves between calls.
-        long long hand = s.meta[0];
-        int out = nr;
-        for (int i = 0; i < n_claims; i++) {
-            long long b = s.claim_list[i];
-            long long taken = -1;
-            for (int tries = 0; tries < 2 * (int)s.w; tries++) {
-                long long v = hand;
-                hand = (hand + 1) % max((int)s.w, 1);
-                if (s.slot_ref[v]) {
-                    s.slot_ref[v] = 0;
+        if (sh_bypass) {
+            // Bypassed (§4.10.19): the window keeps what it holds, nothing is claimed and
+            // the clock does not move. The refreshes step 1 queued are the whole copy list.
+            *s.copy_count = nr;
+            sh_claims = 0;
+        } else {
+            int n_claims = min(*s.copy_count, s.copy_max);
+            // Nothing to clear and no table to scan: the walk and the refresh already
+            // stamped every slot this step reads with the epoch. The hand is the device's,
+            // so the clock actually moves between calls.
+            long long hand = s.meta[0];
+            int out = nr;
+            for (int i = 0; i < n_claims; i++) {
+                long long b = s.claim_list[i];
+                long long taken = -1;
+                for (int tries = 0; tries < 2 * (int)s.w; tries++) {
+                    long long v = hand;
+                    hand = (hand + 1) % max((int)s.w, 1);
+                    if (s.slot_ref[v]) {
+                        s.slot_ref[v] = 0;
+                        continue;
+                    }
+                    // Held back on purpose: the walk, the refresh or the live table reads it.
+                    if (s.ref_epoch[v] == epoch) continue;
+                    // Pinned (§4.10.19): this slot's block was written this call or the one
+                    // before - a growing tail block every later step selects again. Unsigned
+                    // arithmetic keeps the epoch's int32 wrap a small difference.
+                    if (s.pin_epoch[v] != 0 && (unsigned)(epoch - s.pin_epoch[v]) <= 1u)
+                        continue;
+                    unsigned long long old = s.slot_block[v];
+                    if (old != 0 && s.residency[old - 1] == (int32_t)v) {
+                        s.residency[old - 1] = -1;
+                        s.ctl[C_EVICTS]++;
+                    }
+                    taken = v;
+                    break;
+                }
+                if (taken < 0 || out >= s.copy_max) {
+                    s.claimed_mark[b] = 0;  // give the mark back: else never cached again
+                    atomicAdd(&s.ctl[s.protected_mark[b] ? C_PROTECTED : C_OVERFLOW], 1ULL);
                     continue;
                 }
-                // Held back on purpose: the walk, the refresh or the live table reads it.
-                if (s.ref_epoch[v] == epoch) continue;
-                unsigned long long old = s.slot_block[v];
-                if (old != 0 && s.residency[old - 1] == (int32_t)v) {
-                    s.residency[old - 1] = -1;
-                    s.ctl[C_EVICTS]++;
-                }
-                taken = v;
-                break;
+                s.residency[b] = (int32_t)taken;
+                s.slot_block[taken] = (uint32_t)(b + 1);
+                s.slot_ref[taken] = 1;
+                s.ref_epoch[taken] = epoch;
+                s.slot_set[taken] = epoch;  // its bytes are being written this call
+                if (s.protected_mark[b])
+                    s.pin_epoch[taken] = epoch;  // a growing block: out of the clock's reach
+                s.copy_list[out++] = make_int2((int)b, (int)taken);
+                atomicAdd(&s.ctl[C_MISSES], 1ULL);
             }
-            if (taken < 0 || out >= s.copy_max) {
-                s.claimed_mark[b] = 0;  // give the mark back: else never cached again
-                atomicAdd(&s.ctl[s.protected_mark[b] ? C_PROTECTED : C_OVERFLOW], 1ULL);
-                continue;
-            }
-            s.residency[b] = (int32_t)taken;
-            s.slot_block[taken] = (uint32_t)(b + 1);
-            s.slot_ref[taken] = 1;
-            s.ref_epoch[taken] = epoch;
-            s.slot_set[taken] = epoch;  // its bytes are being written this call
-            s.copy_list[out++] = make_int2((int)b, (int)taken);
-            atomicAdd(&s.ctl[C_MISSES], 1ULL);
+            s.meta[0] = (int32_t)hand;
+            sh_claims = n_claims;
+            *s.copy_count = out;
         }
-        s.meta[0] = (int32_t)hand;
-        sh_claims = n_claims;
-        *s.copy_count = out;
     }
     __syncthreads();
 
@@ -520,6 +574,8 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
               cudaMalloc((void**)&s.verify_count, 4) == cudaSuccess &&
               cudaMalloc((void**)&s.ref_epoch, w * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.slot_set, w * 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.pin_epoch, w * 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.heat, n_blocks * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.meta, 8) == cudaSuccess &&
               cudaMalloc((void**)&s.segs, n_segs * sizeof(Seg)) == cudaSuccess &&
               cudaHostAlloc((void**)&s.ring, sizeof(ReleaseRing), cudaHostAllocMapped) == cudaSuccess;
@@ -535,10 +591,14 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
          cudaMemset(s.verify_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.ref_epoch, 0, w * 4) == cudaSuccess &&
          cudaMemset(s.slot_set, 0, w * 4) == cudaSuccess &&
+         cudaMemset(s.pin_epoch, 0, w * 4) == cudaSuccess &&
+         cudaMemset(s.heat, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.meta, 0, 8) == cudaSuccess;
     if (ok) {
         s.ring->produce = 0;
         s.ring->consumed = 0;
+        s.ring->bypass = 0;
+        s.ring->hot_mirror = 0;
         cudaMemcpy(s.segs, segs, n_segs * sizeof(Seg), cudaMemcpyHostToDevice);
         std::lock_guard<std::mutex> lock(g_mu);
         Slots& into = g_slots[dev];
@@ -617,6 +677,21 @@ int legion_kv_slots_read(int dev, unsigned long long* ctl) {
     ctl[7] = (unsigned long long)r->bad_kind;  // the first broken invariant, if any
     for (int i = 0; i < 6; i++) ctl[8 + i] = (unsigned long long)r->bad[i];
     return 0;
+}
+
+/// The auto-bypass flag: a pinned write to every state's ring; the next resolve launch
+/// reads it (§4.10.19). No CUDA call, safe on the stats thread.
+void legion_kv_slots_set_bypass(int on) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (auto& kv : g_slots) kv.second.ring->bypass = on ? 1 : 0;
+}
+
+/// A device's live hot-block count (the resolve's decayed per-block heat, mirrored every
+/// decay period). Pinned read, no CUDA call.
+unsigned long long legion_kv_slots_hot(int dev) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const auto it = g_slots.find(dev);
+    return it == g_slots.end() ? 0ull : it->second.ring->hot_mirror;
 }
 
 }  // extern "C"

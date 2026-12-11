@@ -5840,7 +5840,34 @@ impl LmEngine {
             // lend reaching under the window, no tensor parallelism (Phase 1).
             let want = cfg.switches.kv_slot_cache_tokens;
             if want > 0 {
-                let w = want.div_ceil(KV_BLOCK);
+                let mut w = want.div_ceil(KV_BLOCK);
+                // `--kv-slot-cache-auto` (§4.10.19): the flag's number is the ceiling and
+                // the window is what the previous run's measured hot set asks for - the
+                // resolve keeps a decaying per-block reuse heat and mirrors the count above
+                // the bar, and the file carries it across runs the way the expert cache
+                // carries its routing heat. No learned file yet: the flag's number stands,
+                // and this run's numbers save for the next.
+                if cfg.switches.kv_slot_cache_auto {
+                    if let Some(path) = ssd_tier::kv_slot_hot_path(&gguf) {
+                        crate::model::qwen4::slot_cache::set_hot_file(path.clone());
+                        if let Some(hot) =
+                            crate::model::qwen4::slot_cache::load_hot(&path).filter(|h| *h > 0)
+                        {
+                            w = ((hot * 125 / 100).max(64) as usize).min(w);
+                            tracing::info!(
+                                hot_blocks = hot,
+                                window_blocks = w,
+                                cap_blocks = want.div_ceil(KV_BLOCK),
+                                "kv slot cache: auto-sized from the previous run's hot set"
+                            );
+                        } else {
+                            tracing::info!(
+                                path = %path.display(),
+                                "kv slot cache: auto asked for, no learned hot set yet (this run's numbers save for the next)"
+                            );
+                        }
+                    }
+                }
                 // A tail lend is what the window cannot share - not the flag that could ask
                 // for one. `--kv-vmm-keep` is also set on its own by the bounded host tier
                 // (above), which is the configuration the window is for, so asking whether the
@@ -5936,7 +5963,20 @@ impl LmEngine {
                 // The window sits inside the device range `--kv-cache-tokens` opened; the
                 // tier boundary and the host range are untouched, so the only thing it takes
                 // is capacity: sequences share the rest of the pool (§4.10.2).
-                exec.set_kv_slots(kv_slots, max_seqs);
+                // The claim list's cap (§4.10.9): only the paged steps (`n_tok <= 16`)
+                // claim, so the verify batch bounds the claims and a prompt step's write
+                // spans bound the refreshes; `top_k` comes from the checkpoint's indexer.
+                let qsa_top_k = crate::model::qwen4::params(&hp)
+                    .and_then(|p| p.qsa.as_ref())
+                    .map(|q| q.top_k)
+                    .unwrap_or(0);
+                exec.set_kv_slots(
+                    kv_slots,
+                    max_seqs,
+                    cfg.spec.k.saturating_add(1),
+                    qsa_top_k,
+                    cfg.long_prompts.micro.max(cfg.prefill_chunk).max(64),
+                );
                 tracing::info!(
                     window_blocks = kv_slots,
                     window_tokens = kv_slots * KV_BLOCK,
@@ -7823,10 +7863,12 @@ impl Worker {
             // The KV slot cache's counters: the kernel's mirrored copy, plain memory -
             // no CUDA call on this thread, so this one needs no pace of its own.
             let slot_stats = crate::model::qwen4::slot_cache::active().then(|| {
-                (
-                    crate::model::qwen4::slot_cache::window() as u32,
-                    crate::model::qwen4::slot_cache::read_counters(),
-                )
+                let c = crate::model::qwen4::slot_cache::read_counters();
+                // The window's own stop-loss and its hot-set file ride the same poll
+                // (§4.10.19): plain memory, no CUDA call on this thread.
+                crate::model::qwen4::slot_cache::poll_bypass(c);
+                crate::model::qwen4::slot_cache::maybe_save_hot();
+                (crate::model::qwen4::slot_cache::window() as u32, c)
             });
             if expert_stats.is_some() || ngram_stats.is_some() {
                 experts_at = Instant::now();

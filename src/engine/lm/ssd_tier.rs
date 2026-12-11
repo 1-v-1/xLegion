@@ -465,6 +465,45 @@ pub fn host_tier_heat_file(
     )
 }
 
+/// Where a checkpoint's KV slot cache keeps its measured hot set between runs (§4.10.19):
+/// the same state directory and naming scheme as [`host_tier_heat_file`], in its own
+/// subdirectory, so the two never read each other's files. One integer: the number of
+/// blocks the previous run's reuse heat kept above the bar.
+pub fn kv_slot_hot_file(
+    state_home: Option<&str>,
+    home: Option<&str>,
+    model: &std::path::Path,
+    bytes: u64,
+) -> Option<std::path::PathBuf> {
+    let dir = match (state_home.filter(|s| s.starts_with('/')), home) {
+        (Some(s), _) => std::path::PathBuf::from(s),
+        (None, Some(h)) if h.starts_with('/') => std::path::Path::new(h).join(".local/state"),
+        _ => return None,
+    };
+    let name = model.file_name()?.to_string_lossy();
+    Some(
+        dir.join("legion")
+            .join("kv-slot-heat")
+            .join(format!("{name}.{bytes}.hot")),
+    )
+}
+
+/// [`kv_slot_hot_file`] for the loaded checkpoint.
+pub fn kv_slot_hot_path(gguf: &GgufFile) -> Option<std::path::PathBuf> {
+    let mut shards = gguf.shard_paths();
+    let first = shards.next()?.to_path_buf();
+    let mut bytes = std::fs::metadata(&first).ok()?.len();
+    for p in shards {
+        bytes += std::fs::metadata(p).ok()?.len();
+    }
+    kv_slot_hot_file(
+        std::env::var("XDG_STATE_HOME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        &first,
+        bytes,
+    )
+}
+
 /// [`host_tier_heat_file`] for the loaded checkpoint.
 pub fn host_tier_heat_path(gguf: &GgufFile) -> Option<std::path::PathBuf> {
     let mut shards = gguf.shard_paths();
