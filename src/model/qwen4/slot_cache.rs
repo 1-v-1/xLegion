@@ -25,13 +25,17 @@
 //! The per-step contract (`resolve_step`):
 //! 1. drain the released-block queue (radix frees; §4.10.6) - a recycled id must not answer
 //!    with its previous owner's slot,
-//! 2. a resident block the step writes has its slot refreshed from the authority first - that
-//!    write-through is what keeps a copy from going stale (§4.10.1). A written block with no
-//!    slot is not skipped: step 3 claims it, and the copy that fills it is ordered after the
-//!    write (§4.10.17),
-//! 3. walk the selections: a block whose slot holds it is a hit; only a host-backed miss
-//!    claims one - a block already in device memory crosses no link, so paging it would spend
-//!    a slot and a full copy on data that was never slow,
+//! 2. mark the blocks this step writes: each stamps its write epoch (§4.10.20) - the copy
+//!    that refreshes a resident one is queued where the block is read again (step 3), not
+//!    here, so a prompt step's dozens of written blocks cost no copies while they are
+//!    written. A written block with no slot is not skipped: step 4 claims it, and the copy
+//!    that fills it is ordered after the write (§4.10.17),
+//! 3. walk the selections: a block whose slot holds it is a hit - refreshed from the
+//!    authority first when a write has not reached the slot yet (the copy is ordered after
+//!    this step's writes and before the attention, so the slot receives exactly the bytes
+//!    written, §4.10.20); only a host-backed miss claims one - a block already in device
+//!    memory crosses no link, so paging it would spend a slot and a full copy on data that
+//!    was never slow,
 //! 4. pick victims by second-chance clock, never a slot whose copy this step queued or which
 //!    it just handed out, nor one whose block this step or the previous one wrote (the pin:
 //!    a growing tail block is selected again by every later step, so the clock spending it
@@ -77,6 +81,13 @@ pub struct SlotState {
     /// write-through refresh, or a claim of a block this step writes). A slot whose pin is
     /// this epoch or the one before is a growing block's: the clock leaves it alone (§4.10.19).
     pub pin_epoch: Vec<u32>,
+    /// block -> the epoch that last wrote the block's bytes by a step's write (§4.10.20's
+    /// lazy write-through). 0: never written since the state was built.
+    pub written_epoch: Vec<u32>,
+    /// slot -> the epoch the slot's bytes were last copied at (0: never copied). A block
+    /// whose `written_epoch` is newer than its slot's copy is stale: the walk queues the
+    /// refresh where the block is read, not where it is written.
+    pub copied_epoch: Vec<u32>,
     /// Counters carried on the device `ctl` beside the arrays (hit/miss/evict/protect/
     /// overflow, cumulative; read back by the reporter, the Phase 0 pattern).
     pub ctl: SlotCtl,
@@ -123,6 +134,8 @@ impl SlotState {
             hand: 0,
             epoch: 0,
             pin_epoch: vec![0; w],
+            written_epoch: vec![0; n_blocks],
+            copied_epoch: vec![0; w],
             ctl: SlotCtl::default(),
         }
     }
@@ -164,13 +177,11 @@ impl SlotState {
         let epoch = self.epoch;
         let mut held = vec![false; self.w];
 
-        // 1. Mark the blocks this step writes, and refresh the ones already resident - the
-        // write-through that keeps a copy from going stale (G4), taken as a whole-block byte
-        // copy so it matches what the write kernel stored bit for bit. The refresh leads the
-        // copy list and is never dropped for a claim; where the list cannot hold one, the
-        // mapping dies and that read falls back to the authority. A written block that has no
-        // slot is handled in step 2, which claims it like any other miss: the copy that fills
-        // it runs after this step's write, so filling it is safe (§4.10.17).
+        // 1. Mark the blocks this step writes. A written block stamps its write epoch
+        // (§4.10.20): the refresh of a resident one is queued where the block is read again
+        // (step 2), not here - the eager form put a whole-block, all-layer copy on every
+        // written block of every prompt step, on the bandwidth-bound phase. The pin stays
+        // (§4.10.19): a growing tail block's slot is out of the clock's reach while it grows.
         let mut protected = vec![false; self.n_blocks];
         let mut copies: Vec<(u32, u32)> = Vec::new();
         for s in 0..n_seqs {
@@ -186,10 +197,9 @@ impl SlotState {
                 if std::mem::replace(&mut protected[b], true) {
                     continue;
                 }
+                self.written_epoch[b] = epoch;
                 let r = self.residency[b];
                 if r >= 0 {
-                    held[r as usize] = true;
-                    copies.push((b as u32, r as u32));
                     // A block this step writes is a growing one: its slot is pinned for
                     // this step and the next (§4.10.19).
                     self.pin_epoch[r as usize] = epoch;
@@ -198,10 +208,12 @@ impl SlotState {
         }
 
         // 2. The walk: the positions ascend, so one block's cells concentrate on a table entry
-        // and consecutive ones dedupe. A resident block is served from its slot; only a
+        // and consecutive ones dedupe. A resident block is served from its slot - refreshed
+        // from the authority first when a write has not reached it yet (§4.10.20); only a
         // host-backed miss claims one.
         let mut claim: Vec<usize> = Vec::new();
         let mut claiming = vec![false; self.n_blocks];
+        let mut lazy: Vec<(u32, u32)> = Vec::new();
         // A prompt step does not page (see the kernel for the reasoning: it is the
         // bandwidth-bound phase, its selections are consumed inside the prompt, and a
         // 3072-token stride would rewrite the window with rows decode never asks for again).
@@ -231,43 +243,41 @@ impl SlotState {
                 }
                 last_blk = b;
                 let v = self.residency[b];
-                if protected[b] {
-                    if v >= 0 {
-                        // Step 1 queued its refresh from the bytes this step just wrote, so
-                        // the attention reads the slot: a served read, counted as one. It used
-                        // to be left out of the counts altogether, which is part of why the
-                        // panel's shares did not add up to anything interpretable.
-                        held[v as usize] = true;
-                        self.slot_ref[v as usize] = 1;
-                        self.ctl.hits += 1;
-                    } else if b < self.hbm {
-                        self.ctl.protected_local += 1; // in device memory: no link crossed
-                    } else if !claiming[b] {
-                        // No slot and host-backed. This is the read that used to be written
-                        // off as unavoidable - the block a step grows, so it is selected again
-                        // on every later step until it goes cold, and it crossed the link on
-                        // all of them. Claim it: the copy is ordered after this step's writes,
-                        // so the slot receives exactly the bytes this step produced.
-                        claiming[b] = true;
-                        claim.push(b);
-                    }
-                    continue;
-                }
                 if v >= 0 {
+                    // Served from the slot: stale only when a write has not reached it yet
+                    // (§4.10.20). Unsigned arithmetic keeps the epoch wrap a small difference.
+                    let w = self.written_epoch[b];
+                    let d = w.wrapping_sub(self.copied_epoch[v as usize]);
+                    let stale = w != 0 && d != 0 && d < 0x8000_0000;
                     held[v as usize] = true;
                     self.slot_ref[v as usize] = 1;
+                    if stale {
+                        self.copied_epoch[v as usize] = epoch;
+                        lazy.push((b as u32, v as u32));
+                    }
                     self.ctl.hits += 1;
+                    continue;
+                }
+                if protected[b] && b < self.hbm {
+                    self.ctl.protected_local += 1; // in device memory: no link crossed
                     continue;
                 }
                 if b < self.hbm {
                     continue; // already device memory: claiming it would copy bytes never paged
                 }
+                // No slot, host-backed: claim it. A block this step writes is claimed like
+                // any other miss - the copy is ordered after this step's writes, so the slot
+                // receives exactly the bytes this step produced (§4.10.17).
                 if !claiming[b] {
                     claiming[b] = true;
                     claim.push(b);
                 }
             }
         }
+
+        // The lazy refreshes lead the copy list (as the eager ones did): the claims below
+        // can never drop one - a refreshed slot is held by this step's epoch anyway.
+        copies.append(&mut lazy);
 
         // 3. Victims: second chance, never a slot this step reads (its copy is queued, or its
         // attention is about to ask for it) or already handed out. A window with nothing
@@ -310,6 +320,9 @@ impl SlotState {
                     self.slot_block[v] = b as u32 + 1;
                     self.slot_ref[v] = 1;
                     held[v] = true;
+                    // The copy is ordered after this step's writes: the slot receives the
+                    // bytes they produced, so it starts out fresh (§4.10.20).
+                    self.copied_epoch[v as usize] = epoch;
                     if protected[b] {
                         // The tail block of a sequence: written this step, selected again
                         // by every later one. Its slot leaves the clock's reach for the
@@ -639,6 +652,26 @@ mod tests {
         assert_eq!(s.st.residency[s.st.w + 2], 0);
     }
 
+    /// §4.10.20: a block a step writes costs no copy while it is written - the refresh is
+    /// queued where it is read again. This is what took a whole-block, all-layer copy off
+    /// every written block of every prompt step (48 of them at 3072 tokens), on the
+    /// bandwidth-bound phase.
+    #[test]
+    fn a_written_block_is_refreshed_only_when_it_is_read_again() {
+        let mut s = Sim::new(2);
+        // e1: select (and claim) block 3 (position 64).
+        let copies = s.step_at(1024, &[64]);
+        assert_eq!(copies, vec![(3, 0)], "the miss claims");
+        // e2: the step writes block 3 and selects only block 2: the written block costs
+        // no copy now - only the new claim does.
+        let copies = s.step_at(64, &[0]);
+        assert_eq!(copies, vec![(2, 1)], "only the claim, no refresh");
+        // e3: reading block 3 again queues its refresh from the bytes written in e2.
+        let copies = s.step_at(1024, &[64]);
+        assert_eq!(copies, vec![(3, 0)], "the read refreshes it");
+        assert_eq!(s.st.ctl.hits, 1);
+    }
+
     /// A selection row in the `qsa_attn` format: the count, then the positions.
     fn row(cells: &[i32]) -> Vec<i32> {
         let mut r = vec![0i32; 1 + cells.len()];
@@ -938,10 +971,11 @@ fn unknown(base: u64) {
 /// Build device `device`'s slot state for a pool of `n_blocks` blocks whose first `w` are
 /// the reserved window, over `segments` (every tiered attention layer's K and V). Called
 /// where the pool's tier is built; a rebuild replaces the state (the ids moved).
-/// `seqs`, `spec_rows`, `top_k` and `prompt_tokens` size the claim list's cap (§4.10.9):
-/// the steps that page are the paged ones (`n_tok <= 16`), so the claims are bounded by
-/// the verify batch and the refreshes by a prompt step's write spans. `top_k` 0 (not
-/// known): the old constant stands.
+/// `seqs`, `top_k` and `prompt_tokens` size the copy list's cap (§4.10.9): the steps that
+/// page are the paged ones (`n_tok <= 16`), and one walk bound covers both what a paged
+/// step claims and the lazy refreshes it queues (§4.10.20) - a block is one or the other -
+/// plus a prompt step's write spans for the cleanup pass. `top_k` 0 (not known): the old
+/// constant stands.
 #[cfg(feature = "cuda")]
 pub(crate) fn register(
     device: usize,
@@ -951,28 +985,17 @@ pub(crate) fn register(
     cell_space: usize,
     segments: &[Seg],
     seqs: usize,
-    spec_rows: usize,
     top_k: usize,
     prompt_tokens: usize,
 ) {
-    // The bound §4.10.9 asked for: one list carries the write-through refreshes (bounded
-    // by a prompt step's spans) ahead of the claims (bounded by the verify batch's rows,
-    // each naming at most `top_k / 64 + 1` distinct blocks), plus the sampled verifies.
-    // The floor keeps it above the window, as the old constant did; a too-small cap would
-    // turn claims into overflows, the failure the note warned about.
+    // The floor keeps the cap above the window, as the old constant did; a too-small cap
+    // would turn claims into overflows, the failure the note warned about.
     let copy_max = if top_k == 0 {
         (n_blocks).min(8192).max(w)
     } else {
-        let claims = seqs
-            .max(1)
-            .saturating_mul(spec_rows.max(1))
-            .saturating_mul(top_k / 64 + 1);
+        let walk = seqs.max(1).saturating_mul(16).saturating_mul(top_k / 64 + 1);
         let spans = seqs.max(1).saturating_mul(prompt_tokens / 64 + 2);
-        claims
-            .saturating_add(spans)
-            .saturating_add(64)
-            .max(w)
-            .min(n_blocks.max(w))
+        walk.saturating_add(spans).saturating_add(64).max(w).min(n_blocks.max(w))
     };
     // SAFETY: plain C; `segments` outlives the call.
     let code = unsafe {

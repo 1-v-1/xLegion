@@ -715,9 +715,9 @@ pub struct Executor {
     kv_slots: usize,
     /// The sequence count the slot cache sizes its table-cell mark array for.
     kv_slots_seqs: usize,
-    /// The verify batch's rows and the checkpoint's indexer `top_k`, sizing the claim
-    /// list's cap (§4.10.9); `top_k` 0: the old constant stands. [`Self::set_kv_slots`].
-    kv_slots_spec_rows: usize,
+    /// The checkpoint's indexer `top_k` and the largest per-step prompt token count,
+    /// sizing the copy list's cap (§4.10.9, §4.10.20); `top_k` 0: the old constant stands.
+    /// [`Self::set_kv_slots`].
     kv_slots_top_k: usize,
     /// The largest per-step prompt token count the window can see: the write spans' bound.
     kv_slots_prompt_tokens: usize,
@@ -1077,7 +1077,6 @@ impl Executor {
             max_seq_blocks: kv_blocks.max(1),
             kv_slots: 0,
             kv_slots_seqs: 0,
-            kv_slots_spec_rows: 0,
             kv_slots_top_k: 0,
             kv_slots_prompt_tokens: 0,
             hidden: Vec::new(),
@@ -1493,7 +1492,6 @@ impl Executor {
                     cell_space,
                     &segs,
                     self.kv_slots_seqs,
-                    self.kv_slots_spec_rows,
                     self.kv_slots_top_k,
                     self.kv_slots_prompt_tokens,
                 );
@@ -1523,21 +1521,18 @@ impl Executor {
     }
 
     /// Turns on the KV slot cache for the next [`Self::resize_kv`]: the window in blocks,
-    /// the sequence count to size for, and the three numbers bounding the claim list's cap
-    /// (§4.10.9): the verify batch's rows, the checkpoint's indexer `top_k` (0: the old
-    /// constant stands) and the largest per-step prompt token count (docs/kv-streaming-
-    /// porting-notes.md §4.10).
+    /// the sequence count to size for, and the numbers bounding the copy list's cap
+    /// (§4.10.9, §4.10.20): the checkpoint's indexer `top_k` (0: the old constant stands)
+    /// and the largest per-step prompt token count (docs/kv-streaming-porting-notes.md).
     pub fn set_kv_slots(
         &mut self,
         window_blocks: usize,
         seqs: usize,
-        spec_rows: usize,
         top_k: usize,
         prompt_tokens: usize,
     ) {
         self.kv_slots = window_blocks;
         self.kv_slots_seqs = seqs;
-        self.kv_slots_spec_rows = spec_rows;
         self.kv_slots_top_k = top_k;
         self.kv_slots_prompt_tokens = prompt_tokens;
     }

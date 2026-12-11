@@ -103,6 +103,10 @@ struct Slots {
     int32_t* slot_set = nullptr;       // (w) the resolve epoch that last wrote each slot's bytes
     int32_t* meta = nullptr;           // [0] the clock hand, [1] the epoch: device-persistent
     int32_t* pin_epoch = nullptr;      // (w) the epoch that last wrote each slot's block's bytes by a write
+    int32_t* written_epoch = nullptr;  // (n_blocks) the epoch that last wrote each block's bytes (§4.10.20)
+    int32_t* refreshed_mark = nullptr; // (n_blocks) lazy-refresh dedup (int: atomicExch)
+    int2* lazy_list = nullptr;         // (copy_max) this call's lazy refreshes (§4.10.20)
+    int32_t* lazy_count = nullptr;
     int32_t* heat = nullptr;           // (n_blocks) per-block reuse heat (§4.10.19)
     Seg* segs = nullptr;               // (n_segs) the copy targets
     int n_segs = 0;
@@ -132,6 +136,8 @@ void free_state(Slots& s) {
     cudaFree(s.copy_count);  cudaFree(s.refresh_count); cudaFree(s.protected_mark);
     cudaFree(s.claimed_mark); cudaFree(s.ref_epoch); cudaFree(s.slot_set);
     cudaFree(s.pin_epoch);  cudaFree(s.heat);
+    cudaFree(s.written_epoch); cudaFree(s.refreshed_mark);
+    cudaFree(s.lazy_list);  cudaFree(s.lazy_count);
     cudaFree(s.span_list); cudaFree(s.span_count);
     cudaFree(s.verify_list); cudaFree(s.verify_count);
     cudaFree(s.meta);        cudaFree(s.segs);
@@ -215,14 +221,13 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         if (tid == 0) s.ring->hot_mirror = sh_hot;
     }
 
-    // 1. Mark the blocks this step's tokens write. A span block already resident has its slot
-    // refreshed - the write-through (G4) that keeps a copy from going stale - queued at the
-    // front of the copy list and never dropped for a claim: the copy is what makes a slot's
-    // bytes equal the authority's, including for the bytes written this step. Where the list
-    // cannot hold it, the mapping dies and that read falls back to the authority. A span block
-    // with no slot is not skipped here: step 2 claims it, and the copy that fills it is
-    // ordered after this step's writes. The table is never written, so a span entry is a block
-    // id and needs no indirection.
+    // 1. Mark the blocks this step's tokens write: each stamps its write epoch (§4.10.20's
+    // lazy write-through) - the copy that refreshes a resident one is queued where the block
+    // is read again (step 2), not here. The eager form (G4) put a whole-block, all-layer copy
+    // on every written block of every prompt step, on the bandwidth-bound phase; a prompt
+    // step's dozens of written blocks cost nothing now. Bypassed, no walk runs to refresh
+    // them and the attention still reads through the mapping, so the eager refresh stays.
+    // The table is never written, so a span entry is a block id and needs no indirection.
     for (int i = tid; i < n_seqs * nt; i += RT) {
         int p = pos[i / nt] + i % nt;
         if (p < 0 || p / 64 >= tab_nb1) continue;
@@ -232,22 +237,29 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         if (atomicExch(&s.protected_mark[b], 1) != 0) continue;  // the first touch records it
         int at = atomicAdd(s.span_count, 1);
         if (at < s.copy_max) s.span_list[at] = (int32_t)b;
+        s.written_epoch[b] = epoch;
         int r = s.residency[b];
         if (r < 0) continue;
-        s.ref_epoch[r] = epoch;  // read by this step's attention: off-limits to victims
-        int q = atomicAdd(s.refresh_count, 1);
-        if (q < s.copy_max) {
-            s.copy_list[q] = make_int2((int)b, r);
-            s.slot_set[r] = epoch;
-            s.pin_epoch[r] = epoch;  // a growing block: out of the clock's reach (§4.10.19)
+        s.pin_epoch[r] = epoch;  // a growing block: out of the clock's reach (§4.10.19)
+        if (sh_bypass) {
+            s.ref_epoch[r] = epoch;  // read by this step's attention: off-limits to victims
+            int q = atomicAdd(s.refresh_count, 1);
+            if (q < s.copy_max) {
+                s.copy_list[q] = make_int2((int)b, r);
+                s.slot_set[r] = epoch;
+            } else {
+                s.residency[b] = -1;  // cannot refresh: drop the copy rather than read it
+            }
         }
-        else s.residency[b] = -1;  // cannot refresh: drop the copy rather than read it
     }
     __syncthreads();
 
     // 2. Walk the selections: mark hits, claim each miss's block once, and mark the table
     // cells the walk names for re-pointing.
-    if (tid == 0) *s.copy_count = 0;
+    if (tid == 0) {
+        *s.copy_count = 0;
+        *s.lazy_count = 0;
+    }
     __syncthreads();
     // A prompt step does not page. It is the phase that streams weights across the same link
     // the copy would use (`prefill_link_gb_s` is near the whole of it), it selects blocks
@@ -285,38 +297,36 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         }
         int32_t v = s.residency[b];
         if (v >= s.w) bad(s, 3, b, v);
-        if (s.protected_mark[b]) {
-            if (v >= 0) {
-                // Step 1 refreshed this slot from the bytes this step wrote, so the attention
-                // reads the slot: a served read, and counted as one. It was skipped before,
-                // which is part of why the shares added up to nothing interpretable.
-                s.slot_ref[v] = 1;
-                s.ref_epoch[v] = epoch;
-                if (s.heat[b] < 4095) atomicAdd(&s.heat[b], 1);  // reuse heat (§4.10.19)
-                atomicAdd(&s.ctl[C_HITS], 1ULL);
-                continue;  // not sampled: this very call refilled it
-            }
-            if (b < s.hbm) {
-                atomicAdd(&s.ctl[C_PROT_LOCAL], 1ULL);  // device memory: no link crossed
-                continue;
-            }
-            // No slot, host-backed, and this step is writing it. That read crosses the link
-            // now and on every step until the block goes cold, which made it the largest
-            // remaining share of the traffic - so claim it like any other miss. The copy is
-            // ordered after this step's writes on the same stream, so the slot receives
-            // exactly the bytes this step produced, and the attention reads those.
-        } else if (v >= 0) {
-            // Served from the slot. Stamp it like the other two phases do: the second-chance
-            // bit alone is not enough, because the sweep clears it as it passes and the same
-            // slot can come round twice inside one call's `2 * w` tries. Without the epoch it
-            // evicted blocks this very step had just hit - which is why a run reported
-            // thousands of evictions a minute and `age 0` on every stale check: the slot the
-            // sample named had been refilled with someone else's bytes in the same call.
-            // Losing that read is not a wrong read (`residency[b]` clears with the handover,
-            // so the attention falls back to the authority), but it is a link read thrown
-            // away and a slot the next step has to pull again.
+        if (v >= 0) {
+            // Served from the slot - refreshed from the authority first when a write has
+            // not reached it yet (§4.10.20): the copy is queued here, ordered after this
+            // step's writes and before the attention, so the slot receives exactly the
+            // bytes written. Unsigned arithmetic keeps the epoch wrap a small difference.
+            unsigned we = (unsigned)s.written_epoch[b];
+            unsigned d = we - (unsigned)s.slot_set[v];
+            bool stale = we != 0u && d != 0u && d < 0x80000000u;
+            // Stamp it: the second-chance bit alone is not enough, because the sweep clears
+            // it as it passes and the same slot can come round twice inside one call's
+            // `2 * w` tries. Without the epoch it evicted blocks this very step had just
+            // hit - which is why a run reported thousands of evictions a minute and `age 0`
+            // on every stale check: the slot the sample named had been refilled with
+            // someone else's bytes in the same call.
             s.slot_ref[v] = 1;
             s.ref_epoch[v] = epoch;
+            if (stale && atomicExch(&s.refreshed_mark[b], 1) == 0) {
+                int at = atomicAdd(s.lazy_count, 1);
+                if (at < s.copy_max) {
+                    s.lazy_list[at] = make_int2((int)b, (int)v);
+                    s.slot_set[v] = epoch;
+                } else {
+                    // The list cannot hold it: the mapping dies and the read falls back to
+                    // the authority, counted on the side that says why.
+                    s.residency[b] = -1;
+                    s.refreshed_mark[b] = 0;
+                    atomicAdd(&s.ctl[s.protected_mark[b] ? C_PROTECTED : C_OVERFLOW], 1ULL);
+                    continue;
+                }
+            }
             if (s.heat[b] < 4095) atomicAdd(&s.heat[b], 1);  // reuse heat (§4.10.19)
             atomicAdd(&s.ctl[C_HITS], 1ULL);
             // Sample a fraction of the hits for the check in the copy kernel. This is the
@@ -336,6 +346,17 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
                                                   (int)((h >> 10) % (unsigned)s.n_segs));
             }
             continue;
+        }
+        if (s.protected_mark[b]) {
+            if (b < s.hbm) {
+                atomicAdd(&s.ctl[C_PROT_LOCAL], 1ULL);  // device memory: no link crossed
+                continue;
+            }
+            // No slot, host-backed, and this step is writing it. That read crosses the link
+            // now and on every step until the block goes cold, which made it the largest
+            // remaining share of the traffic - so claim it like any other miss. The copy is
+            // ordered after this step's writes on the same stream, so the slot receives
+            // exactly the bytes this step produced, and the attention reads those.
         }
         // Reaching here means no slot: a block below the tier boundary is device memory
         // already, and claiming one spends a window slot and a full copy on bytes that never
@@ -359,7 +380,8 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // slot the live table points at, never one this call handed out. The walk's claims are
     // few (a warm step has none), and the first cold step pays one thread over the window.
     if (tid == 0) {
-        int nr = min(*s.refresh_count, s.copy_max);
+        int nr = min(*s.refresh_count, s.copy_max);  // eager refreshes (bypass only)
+        int nl = min(*s.lazy_count, s.copy_max - nr);  // lazy refreshes (§4.10.20)
         if (sh_bypass) {
             // Bypassed (§4.10.19): the window keeps what it holds, nothing is claimed and
             // the clock does not move. The refreshes step 1 queued are the whole copy list.
@@ -367,11 +389,14 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
             sh_claims = 0;
         } else {
             int n_claims = min(*s.copy_count, s.copy_max);
-            // Nothing to clear and no table to scan: the walk and the refresh already
-            // stamped every slot this step reads with the epoch. The hand is the device's,
-            // so the clock actually moves between calls.
+            // Nothing to clear and no table to scan: the walk already stamped every slot
+            // this step reads with the epoch. The hand is the device's, so the clock
+            // actually moves between calls.
             long long hand = s.meta[0];
-            int out = nr;
+            // The refreshes lead the list (as the eager ones did): a claim can never drop
+            // one - their slots are held by this step's epoch anyway.
+            int out = nr + nl;
+            for (int i = 0; i < nl; i++) s.copy_list[i] = s.lazy_list[i];
             for (int i = 0; i < n_claims; i++) {
                 long long b = s.claim_list[i];
                 long long taken = -1;
@@ -430,6 +455,10 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     for (int i = tid, n = sh_claims; i < n; i++) {
         int b = s.claim_list[i];
         if (b >= 0 && b < s.n_blocks) s.claimed_mark[b] = 0;
+    }
+    for (int i = tid, n = min(*s.lazy_count, s.copy_max); i < n; i++) {
+        int b = s.lazy_list[i].x;
+        if (b >= 0 && b < s.n_blocks) s.refreshed_mark[b] = 0;
     }
     // Mirror the counters for the host's stats poll (see ReleaseRing::ctl_mirror).
     if (tid == 0)
@@ -575,6 +604,10 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
               cudaMalloc((void**)&s.ref_epoch, w * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.slot_set, w * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.pin_epoch, w * 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.written_epoch, n_blocks * 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.refreshed_mark, n_blocks * 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.lazy_list, copy_max * sizeof(int2)) == cudaSuccess &&
+              cudaMalloc((void**)&s.lazy_count, 4) == cudaSuccess &&
               cudaMalloc((void**)&s.heat, n_blocks * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.meta, 8) == cudaSuccess &&
               cudaMalloc((void**)&s.segs, n_segs * sizeof(Seg)) == cudaSuccess &&
@@ -592,6 +625,9 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
          cudaMemset(s.ref_epoch, 0, w * 4) == cudaSuccess &&
          cudaMemset(s.slot_set, 0, w * 4) == cudaSuccess &&
          cudaMemset(s.pin_epoch, 0, w * 4) == cudaSuccess &&
+         cudaMemset(s.written_epoch, 0, n_blocks * 4) == cudaSuccess &&
+         cudaMemset(s.refreshed_mark, 0, n_blocks * 4) == cudaSuccess &&
+         cudaMemset(s.lazy_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.heat, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.meta, 0, 8) == cudaSuccess;
     if (ok) {

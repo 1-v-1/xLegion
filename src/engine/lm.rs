@@ -5973,7 +5973,6 @@ impl LmEngine {
                 exec.set_kv_slots(
                     kv_slots,
                     max_seqs,
-                    cfg.spec.k.saturating_add(1),
                     qsa_top_k,
                     cfg.long_prompts.micro.max(cfg.prefill_chunk).max(64),
                 );
