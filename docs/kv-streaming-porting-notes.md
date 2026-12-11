@@ -354,6 +354,27 @@ walk 命中一个驻留块时比较 `written_epoch[b]` 与 `slot_set[v]`（副�
 验收线不变：开/关同文本逐字节一致；新用例 `a_written_block_is_refreshed_only_when_it_is_read_again`
 （写它不付、读它才付），旧刷新用例因为"写的那一步就选中它"而观察不变。
 
+### 4.10.21 自检与拷贝的竞态（2026-12-12，`feat/kv-slot-cache-opt` 第三轮）
+
+大上下文长跑（180K-350K prompt、`--kv-slot-cache-auto`）报 `kind=6 age=0`，同一对
+(block, slot) 反复（count 7→15→20→24，layer=1 V 与 layer=0 K 各一对）。判定为**测量竞态，
+不是错读**：
+
+- `age=0` 的定义是"槽的字节由本次调用写入"——本次 resolve 刚排了它的懒刷新/claim；
+- 校验 CTA 与拷贝 CTA 同在 copy kernel 里（`vi = blockIdx.y - copy_count`），**同一 kernel
+  的 CTA 之间没有顺序保证**：拷贝 CTA 一个要搬全部 QSA 层 × K/V × stride、走链路，很慢；
+  校验 CTA 可以在它写完之前 dispatched 并跑完比对——比到的是拷贝前的槽字节；
+- 反证"漏盖写章"：若真有写没盖 `written_epoch`，槽的副本应来自更早的调用，`age` 应 >0；
+  `age=0` 恰好说明副本是本次拷的，本次拷的字节与本次比对时的权威字节不一致，只能是比对
+  先于拷贝；
+- 读到的字节没有错：attention 在整个 copy kernel 结束之后才开始（kernel 边界即全局屏障），
+  错位的只是自检这个测量动作。懒写穿放大了它：每层 resolve 都为被选中的旧尾块排刷新，
+  每次调用的拷贝条目与抽样校验都变多，竞态窗口随之变宽（急刷时代结构相同、量少，未响）。
+
+修法：校验拆成独立的 `verify_kernel`，排在 copy kernel 之后同一 stream 上（kernel 边界即
+屏障），每层每步多一次 µs 级发射，无抽样时为空跑。`resolve`/`copy` 不动，模型侧不动。
+验收：同一大上下文长跑，`kind=6` 应回到 0；若仍响且 `age=0`，才需要重查拷贝本身。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

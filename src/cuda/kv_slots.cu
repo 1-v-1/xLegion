@@ -14,8 +14,12 @@
 //     never crossed the link buys nothing), then the second-chance clock picks its victims.
 //   copy_kernel - fixed grid, exits on the device count: each entry copies its block's K and
 //     V rows authority -> slot, per segment (the registered pool bases). Same tiered virtual
-//     range on both sides, so a copy is a plain device copy. It then checks the sampled hits
-//     against their authority and retires any mapping that no longer matches.
+//     range on both sides, so a copy is a plain device copy.
+//   verify_kernel - the sampled hits, compared against their authority and any mapping that
+//     no longer matches retired. Its own launch on purpose: CTAs of one kernel carry no
+//     order between them, and a check that ran beside the copies could compare a slot before
+//     its copy CTA had written it - `kind 6, age 0` on a pair this very call refreshed is
+//     that race, not wrong bytes (§4.10.21). The kernel boundary is the barrier.
 //
 // `residency` (block -> slot, -1: read the authority) is the only truth, and it is read by
 // the attention itself. **The block table is never written**, so no other reader of it -
@@ -329,7 +333,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
             }
             if (s.heat[b] < 4095) atomicAdd(&s.heat[b], 1);  // reuse heat (§4.10.19)
             atomicAdd(&s.ctl[C_HITS], 1ULL);
-            // Sample a fraction of the hits for the check in the copy kernel. This is the
+            // Sample a fraction of the hits for the check in the verify kernel. This is the
             // one property the whole design rests on - a slot's bytes are its block's bytes
             // - and a stale slot is a wrong read that no counter shows. The hash spreads the
             // samples across blocks and across steps, so a write that fails to refresh is
@@ -521,13 +525,17 @@ __global__ void copy_kernel(Slots s) {
         }
         return;
     }
-    // The check a hit asked for: does the slot still hold its block's bytes? One CTA per
-    // pair, on the one segment that hit chose. If it does not, the mapping is retired on the
-    // spot - every later read of that block falls back to the authority - and the first such
-    // pair is reported. So a stale slot costs one wrong read at most, and the run says
-    // whether it happened at all.
-    const int vi = c - nc;
-    if (vi >= *s.verify_count || blockIdx.x != 0) return;
+}
+
+/// The check a hit asked for: does the slot still hold its block's bytes? One CTA per pair,
+/// on the one segment that hit chose. If it does not, the mapping is retired on the spot -
+/// every later read of that block falls back to the authority - and the first such pair is
+/// reported. So a stale slot costs one wrong read at most, and the run says whether it
+/// happened at all. A separate launch after the copy kernel, on the same stream: the check
+/// must not run beside the copies it checks (§4.10.21).
+__global__ void verify_kernel(Slots s) {
+    const int vi = blockIdx.y;
+    if (vi >= *s.verify_count) return;
     int3 p = s.verify_list[vi];
     if (p.z < 0 || p.z >= s.n_segs) return;
     // The sample was taken during the walk. If that mapping is not there any more, the slot
@@ -689,6 +697,9 @@ void legion_kv_slots_graph(const int* sel, long long sel_nb1, int* tab, long lon
         (int32_t*)sel, sel_nb1, tab, tab_nb1, pos, rows, n_tok, seqs, s);
     dim3 grid(s.copy_chunks, s.copy_max);
     copy_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(s);
+    // After the copies, on the same stream: the kernel boundary is the barrier the check
+    // needs (§4.10.21). One extra launch per layer per step, empty when nothing was sampled.
+    verify_kernel<<<dim3(1, s.copy_max), 128, 0, (cudaStream_t)stream>>>(s);
 }
 
 /// The residency map of the pool whose cache tensor is `base` - what a reader maps a block
