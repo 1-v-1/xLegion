@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Features · Legion</title>
+  <meta name="description" content="Legion serves GGUF and safetensors (NVFP4, FP8, BF16 as shipped) in one engine, with host-resident MoE experts, speculative decoding, batching, prefix caching, three APIs, a web UI and a live dashboard.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Features · Legion">
+  <meta property="og:description" content="Legion serves GGUF and safetensors (NVFP4, FP8, BF16 as shipped) in one engine, with host-resident MoE experts, speculative decoding, batching, prefix caching, three APIs, a web UI and a live dashboard.">
+  <link rel="icon" href="assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="./"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="./">Home</a>
+        <a href="features.html" aria-current="page">Features</a>
+        <a href="models.html">Models</a>
+        <a href="dashboard.html">Dashboard</a>
+        <a href="blog/">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <h1>Features</h1>
+    <p class="lede">One binary: point <code>legion serve</code> at a GGUF file or a checkpoint directory. Everything below
+    comes with it. Speed changes keep greedy output byte-identical or come as opt-in flags, with a few documented
+    exceptions in the defaults.</p>
+
+    <h2 id="formats">GGUF and safetensors, one engine</h2>
+    <p>Most engines support one format or the other: llama.cpp runs GGUF, vLLM and SGLang run Hugging Face safetensors.
+    Legion serves both, with the same scheduler, kernels, KV cache and speculative decoding underneath.
+    <code>--model</code> takes a GGUF file or a checkpoint directory and figures out the rest, so a GGUF row and an
+    NVFP4 row of the same model differ only by the weights.</p>
+    <div class="cards">
+      <div class="card">
+        <h3>Safetensors as shipped</h3>
+        <p>NVFP4 (NVIDIA ModelOpt and compressed-tensors), FP8 and BF16 checkpoints load directly as published: no
+        conversion to GGUF and no dequantization to BF16. A vendor's quantized release runs the day it is published, at
+        the precision it was published in.</p>
+      </div>
+      <div class="card">
+        <h3>GGUF quants too</h3>
+        <p>llama.cpp-style GGUF files, read by ggml's GGUF parser: unsloth's dynamic quants, QAT GGUFs and smaller custom
+        quants (like Maya-S for GLM-5.3-Flash) for boxes where the safetensors release does not fit.</p>
+      </div>
+      <div class="card">
+        <h3>Mix them</h3>
+        <p>A safetensors target with a separately released drafter, or a GGUF target with its MTP head from another
+        file: Qwen3.8-27B NVFP4 drafts with z-lab's BF16 DFlash 2 model.</p>
+      </div>
+    </div>
+
+    <h2>Models</h2>
+    <div class="cards">
+      <div class="card">
+        <h3>Images</h3>
+        <p>Qwen3.5 / 3.6, Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B take images through <code>--mmproj</code>,
+        or through the vision tower a checkpoint ships, on all three APIs and in the web UI.</p>
+      </div>
+      <a class="card" href="models.html">
+        <h3>The model list &rarr;</h3>
+        <p>Qwen3.8-Flash-Next, GLM-5.3-Flash, DeepSeek4.1-Flash, Gemma 4, Qwen3.8-27B, Qwen4-35B-A3B, Nemotron-H,
+        Inkling-2-Mini, Muse Glimmer and more, per machine.</p>
+      </a>
+    </div>
+
+    <h2>Memory: experts where they fit</h2>
+    <div class="cards">
+      <div class="card">
+        <h3>Host-resident experts</h3>
+        <p>With <code>--experts cache</code> the routed experts live in host memory; the most used are cached in
+        VRAM by heat and the rest are read in place. On an AC922 that is NVLink 2.0 with ATS at up to 68 GB/s per GPU.</p>
+      </div>
+      <div class="card">
+        <h3>MoE streaming on gaming PCs</h3>
+        <p>A MoE much bigger than VRAM keeps its experts in pinned RAM. The CPU computes a share of the cache misses
+        with the GPU's bits (<code>--cpu-expert-share auto</code>, the default on x86 with one GPU).</p>
+      </div>
+      <div class="card">
+        <h3>Automatic memory plan</h3>
+        <p>Dense weights, KV, the expert cache and big n-gram tables are placed for you, and the load prints the
+        plan. Tables never go to VRAM: RAM where it fits, SSD reads through a RAM row cache where it does not.</p>
+      </div>
+      <div class="card">
+        <h3>Host KV tier</h3>
+        <p>KV past what fits in VRAM goes to host memory, so long contexts and many sequences fit: Gemma 4 31B serves
+        16 sequences of 262,144 tokens on two 16 GB V100s.</p>
+      </div>
+    </div>
+
+    <h2>One user or many</h2>
+    <div class="cards">
+      <div class="card">
+        <h3>Speculative decoding</h3>
+        <p>MTP heads (a checkpoint's own, or a separate GGUF), n-gram, draft models, EAGLE-3 and DFlash 2. The draft
+        depth follows measured step times; <code>--deterministic</code> fixes it so the text repeats run to run.</p>
+      </div>
+      <div class="card">
+        <h3>Continuous batching, paged KV</h3>
+        <p>Requests join and leave every step. Opt-in <code>--kv-admission on-demand</code> admits on the prompt
+        alone and preempts by recompute; <code>--scheduling-policy priority</code> and a per-key fair share reorder the queue.</p>
+      </div>
+      <div class="card">
+        <h3>Prefix caching for hybrid models</h3>
+        <p>A radix tree of cached prompt prefixes, on by default. For Gated DeltaNet and Mamba models Legion also saves
+        the recurrent states, so a repeated 5.8K-token prompt starts in 0.07 s instead of 3.6 s on a DGX Spark.</p>
+      </div>
+      <div class="card">
+        <h3>Fast prefill</h3>
+        <p>Fused expert kernels, sparse attention and pipelined prompt chunks over several GPUs: 8,050 tok/s on a
+        123K-token prompt with Qwen3.8-Flash-Next on four V100s.</p>
+      </div>
+      <div class="card">
+        <h3>Tensor parallel over two Sparks</h3>
+        <p>One QSFP link between two DGX Sparks, the exchange hidden behind compute where it can be. Both boxes'
+        GPUs show up in one dashboard.</p>
+      </div>
+      <div class="card">
+        <h3>Latency targets</h3>
+        <p><code>--itl-target</code> and <code>--ttft-target</code> size each step's prompt budget from an online
+        step-time model, prompts at risk of their deadline first.</p>
+      </div>
+    </div>
+
+    <h2>Serving</h2>
+    <div class="cards">
+      <div class="card">
+        <h3>Three APIs</h3>
+        <p>OpenAI chat completions, completions and responses, and the Anthropic Messages API with token counting.
+        Works with curl, open-webui, the OpenAI and Anthropic SDKs and Claude Code.</p>
+      </div>
+      <div class="card">
+        <h3>Constrained output</h3>
+        <p><code>response_format</code> JSON object and JSON schema, and strict tool calls, by grammar-constrained
+        sampling. Thinking budgets and the model's reasoning split from the answer.</p>
+      </div>
+      <div class="card">
+        <h3>Built-in web UI</h3>
+        <p>Conversations stored only in the browser, markdown with highlighted code, a thinking block, per-reply
+        stats, images, settings, and the same phosphor theme as this site. No third-party JS.</p>
+      </div>
+      <a class="card" href="dashboard.html">
+        <h3>Live dashboard &rarr;</h3>
+        <p><code>legion serve --tui</code> or <code>legion top</code>: requests, throughput, link and memory
+        bandwidth, GPUs, speculative decoding, the KV and expert caches, the step breakdown and the logs.</p>
+      </a>
+      <div class="card">
+        <h3>Auth, TLS, metrics</h3>
+        <p><code>--api-key</code> (Bearer or <code>x-api-key</code>), HTTPS with <code>--tls-cert</code> /
+        <code>--tls-key</code>, a health check and Prometheus metrics.</p>
+      </div>
+      <div class="card">
+        <h3>Output you can reproduce</h3>
+        <p>Nearly every speed change ships with greedy output identical to before it, or behind a flag with a measured quality
+        cost (KL and task scores), like the NVFP4 <a href="blog/2026-12-12-one-night-of-gains.html">fast set</a>.
+        A few defaults do move the bytes: prompts of 64+ tokens on sm_80+ run Legion's fused expert op
+        (<code>--moe-kernel graph</code> gives the earlier MMQ results), and a GB10 takes bigger prompt steps. The
+        <a href="https://github.com/eelgaev/Legion/blob/main/docs/serving.md#deterministic-output">serving guide</a>
+        lists what changes the bytes and how to pin them.</p>
+      </div>
+    </div>
+
+    <h2>Hardware</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Machine</th><th>GPUs</th><th>What Legion does there</th></tr></thead>
+        <tbody>
+          <tr><td>IBM AC922</td><td>2 or 4x V100 SXM2 16 GB, POWER9</td><td>Experts and KV in host memory over NVLink 2.0 + ATS, pipelined prompt chunks over the GPUs, FP16 weight copies, NUMA placement</td></tr>
+          <tr><td>DGX Spark</td><td>GB10, 128 GB unified</td><td>NVFP4 and FP8 tensor cores, W4A4 prompt experts, sparse attention, MTP and DFlash 2 drafting</td></tr>
+          <tr><td>Two DGX Sparks</td><td>2x GB10 over one QSFP link</td><td>Tensor parallel with the exchange overlapped, one dashboard for both</td></tr>
+          <tr><td>Gaming PC</td><td>One RTX card on PCIe (RTX 4090 measured)</td><td>Hot experts cached in VRAM by heat, the rest in RAM, CPU share of misses, MTP drafting</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="muted small">Minimum GPU: sm_70 (Volta). V100 builds need CUDA 12.x (12.2+). Next on the roadmap:
+    RTX 30/40/50 cards with experts streamed from RAM or NVMe, Grace Hopper (GH200), then Grace Blackwell (GB200 / GB300).</p>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Legion: a mixture-of-experts inference engine for unified memory</title>
+  <meta name="description" content="Legion is one inference engine for GGUF and safetensors: NVFP4, FP8 and BF16 checkpoints as shipped and llama.cpp-style GGUF quants, for mixture-of-experts models on IBM AC922, DGX Spark and gaming PCs.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Legion: one engine for GGUF and safetensors">
+  <meta property="og:description" content="A Rust-first MoE inference engine that serves NVFP4, FP8 and BF16 safetensors as shipped and GGUF quants, on IBM AC922, DGX Spark and gaming PCs.">
+  <link rel="icon" href="assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="./"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="./" aria-current="page">Home</a>
+        <a href="features.html">Features</a>
+        <a href="models.html">Models</a>
+        <a href="dashboard.html">Dashboard</a>
+        <a href="blog/">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <img src="assets/legion.png" alt="Legion. For we are many. Many experts. Many users. One engine." width="1774" height="887">
+      <p class="tagline">For we are many.</p>
+      <p class="formats">One engine for GGUF and safetensors: NVFP4, FP8 and BF16 checkpoints as shipped, and llama.cpp-style GGUF quants.</p>
+      <p class="serving"><span class="led" aria-hidden="true"></span>&gt; ready · many experts · many users · one engine</p>
+      <div class="buttons">
+        <a class="button primary" href="https://github.com/eelgaev/Legion">Get it on GitHub</a>
+        <a class="button" href="models.html">Supported models</a>
+        <a class="button" href="blog/">Read the blog</a>
+      </div>
+    </section>
+
+    <p class="lede">Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems,
+    and it runs both kinds of weights: Hugging Face safetensors checkpoints (NVFP4, FP8, BF16) load directly as
+    published, with no conversion and no dequantization, and GGUF files (unsloth's dynamic quants, QAT, custom quants)
+    load through ggml's GGUF reader. It is Rust first: the host side is Rust, kernels are PTX where we can, and C/C++ only where there is no other
+    choice (ggml reads the GGUF files). Apache-2.0.</p>
+
+    <div class="stats">
+      <div class="stat"><b>8,050</b><span>tok/s prefill of a 123K-token prompt, Qwen3.8-Flash-Next on an AC922 (4x V100)</span></div>
+      <div class="stat"><b>79-101</b><span>tok/s for one user, the same model and machine, with MTP</span></div>
+      <div class="stat"><b>265</b><span>tok/s at 16 users, Qwen3.8-Flash-Next NVFP4 on two DGX Sparks</span></div>
+      <div class="stat"><b>176-224</b><span>tok/s for one user, Qwen4-35B-A3B on one RTX 4090, experts from RAM</span></div>
+    </div>
+
+    <div class="cards">
+      <a class="card" href="features.html#formats">
+        <h3><span class="led" aria-hidden="true"></span>GGUF and safetensors</h3>
+        <p>Point <code>--model</code> at a GGUF file or a checkpoint directory. Both run on the same scheduler,
+        KV cache, speculative decoding and kernels, so a GGUF row and an NVFP4 row of one model differ only by the weights.</p>
+      </a>
+      <a class="card" href="features.html">
+        <h3><span class="led" aria-hidden="true"></span>One user or many</h3>
+        <p>MTP, DFlash 2, EAGLE-3, n-gram and draft-model speculative decoding for one user; continuous batching,
+        paged KV and prefix caching (hybrid models too) for many.</p>
+      </a>
+      <a class="card" href="dashboard.html">
+        <h3><span class="led" aria-hidden="true"></span>Live dashboard</h3>
+        <p><code>legion top</code>: requests, throughput, link and memory bandwidth, GPUs, drafting, caches and logs,
+        in a terminal.</p>
+      </a>
+    </div>
+
+    <h2>Built for unified memory</h2>
+    <p>Big MoE models do not fit in VRAM. Legion keeps the hot experts on the GPU and reads the rest where they live:
+    over NVLink 2.0 on the AC922, from the one shared memory on a DGX Spark, from RAM over PCIe on a gaming PC.
+    The memory plan is automatic and printed at load.</p>
+    <div class="cards">
+      <div class="card">
+        <h3><span class="led" aria-hidden="true"></span>IBM AC922</h3>
+        <p>POWER9 with 4x V100 SXM2 16 GB. The GPUs read host memory in place over NVLink 2.0 and ATS, so
+        Qwen3.8-Flash-Next and GLM-5.3-Flash run far beyond 64 GB of VRAM.</p>
+        <a class="more" href="https://github.com/eelgaev/Legion/blob/main/docs/ac922.md">Setup guide &rarr;</a>
+      </div>
+      <div class="card">
+        <h3><span class="led" aria-hidden="true"></span>DGX Spark (GB10)</h3>
+        <p>128 GB of unified LPDDR5X. NVFP4 and FP8 checkpoints load as shipped, with their own MTP heads
+        and DFlash 2 drafters.</p>
+        <a class="more" href="https://github.com/eelgaev/Legion/blob/main/docs/tuning-integrated-gpus.md">Tuning guide &rarr;</a>
+      </div>
+      <div class="card">
+        <h3><span class="led" aria-hidden="true"></span>Two DGX Sparks</h3>
+        <p>Tensor parallel over one QSFP link: Qwen3.8-Flash-Next NVFP4 decodes 265 tok/s at 16 users and
+        prefills 3,590 tok/s at 123K.</p>
+        <a class="more" href="models.html#qwen38-flash-next">Numbers &rarr;</a>
+      </div>
+      <div class="card">
+        <h3><span class="led amber" aria-hidden="true"></span>Gaming PCs</h3>
+        <p>One RTX card on PCIe. Experts that do not fit VRAM stay in RAM, the hot ones cached by heat; the CPU
+        computes a share of the misses.</p>
+        <a class="more" href="models.html#qwen4-35b-a3b">Numbers &rarr;</a>
+      </div>
+    </div>
+
+    <h2>Quick start</h2>
+<pre><code>git clone --recursive https://github.com/eelgaev/Legion.git
+cd Legion
+CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120 = RTX 50, 70 = V100
+
+./target/release/legion serve --model &lt;model.gguf|hf-dir&gt; --port 8090# GGUF file or safetensors checkpoint
+./target/release/legion top                                          # live dashboard of the running server</code></pre>
+    <p class="muted small">Then open <code>http://localhost:8090/</code> for the built-in web UI, or point any
+    OpenAI- or Anthropic-compatible client at it. Build requirements and every flag are in the
+    <a href="https://github.com/eelgaev/Legion#build">README</a> and
+    <a href="https://github.com/eelgaev/Legion/blob/main/docs/serving.md">serving guide</a>.</p>
+
+    <h2>From the blog</h2>
+    <ul class="post-list">
+      <li>
+        <a class="card" href="blog/2026-12-12-one-night-of-gains.html">
+          <p class="post-meta">2026-12-12</p>
+          <h3>A night of gains: 38 &rarr; 62 tok/s for one user on one Spark</h3>
+          <p>FP8 copies of the output head and the hyper-connection mixers, a fast opt-in set for Qwen4-35B-A3B NVFP4,
+          grouped expert matmuls for short prompts on the V100, cheaper draft-depth switches for Gemma 4 31B, and the
+          RTX 4090 at 176-224 tok/s.</p>
+        </a>
+      </li>
+    </ul>
+
+    <section class="contributors" aria-label="Contributors">
+      <p class="label">Contributors</p>
+      <ul>
+        <!-- contributors -->
+      </ul>
+      <a class="more" href="https://github.com/eelgaev/Legion/blob/main/CONTRIBUTING.md">Contribute &rarr;</a>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

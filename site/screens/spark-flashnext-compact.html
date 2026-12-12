@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Legion dashboard, compact layout: one DGX Spark, Qwen3.8-Flash-Next NVFP4</title>
+<style>
+  html, body { margin: 0; background: #08100b; }
+  pre {
+    margin: 0;
+    padding: 0;
+    color: #dce8dd;
+    background: #08100b;
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+    /* One terminal cell is about 0.6em wide: the 100 columns fill the frame's width. */
+    font-size: calc(100vw / 100 / 0.6);
+    line-height: 1.2;
+    white-space: pre;
+    font-variant-ligatures: none;
+  }
+</style>
+</head>
+<body>
+<!-- Legion dashboard, compact layout: one DGX Spark, Qwen3.8-Flash-Next NVFP4: 100 x 30 terminal, converted by site/tools/ansi2html.py -->
+<pre role="img" aria-label="Legion dashboard, compact layout: one DGX Spark, Qwen3.8-Flash-Next NVFP4"><span style="font-weight:700">Qwen3.8-Flash-Next-NVFP4 </span><span style="color:#45c7d4">NVFP4 </span><span style="color:#57d36b">live http://localhost:8090 </span>  up 4m36s
+<span style="color:#7a8a7e">1 GPU 1 stage [CUDA0 NVIDIA GB10]  ctx 262k  seqs 16  spec mtp k default  0.1.0 (33da1d06f, ggml a05</span>
+<span style="color:#57d36b">decode 136.1 tok/s  </span><span style="color:#45c7d4">prefill 2195 tok/s  </span>active 13 queued 0  TTFT p50 410 ms
+<span style="color:#f4fbf5">┌</span><span style="color:#f4fbf5;font-weight:700">Requests (13 active, 0 queued)</span><span style="color:#f4fbf5">──────────────────┐</span><span style="color:#7a8a7e">┌</span><span style="color:#7a8a7e;font-weight:700">Throughput</span><span style="color:#7a8a7e">──────────────────────────────────────┐</span>
+<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">#     state api   promp gen   tok/s TTFT   age  </span><span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span><span style="color:#57d36b">decode  </span>   136.1 tok/s<span style="color:#7a8a7e">  pk 136.1</span>                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>1     <span style="color:#57d36b">decod</span> chat  80    1932  7.2   213 ms 4m28s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span><span style="color:#45c7d4">prefill </span>    2195 tok/s<span style="color:#7a8a7e">  pk 2262</span>                 <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>2     <span style="color:#57d36b">decod</span> chat  80    2161  8.1   306 ms 4m27s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>active 13 (prefill 1, decode 12)  queued 0      <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>3     <span style="color:#57d36b">decod</span> chat  80    2017  7.5   315 ms 4m27s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>4     <span style="color:#57d36b">decod</span> chat  80    2056  7.7   329 ms 4m27s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>5     <span style="color:#57d36b">decod</span> chat  80    2118  7.9   353 ms 4m27s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>6     <span style="color:#57d36b">decod</span> chat  79    2017  7.6   369 ms 4m27s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>7     <span style="color:#57d36b">decod</span> chat  80    2154  8.1   406 ms 4m26s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>8     <span style="color:#57d36b">decod</span> chat  78    2144  8.0   488 ms 4m26s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>9     <span style="color:#57d36b">decod</span> chat  80    2167  8.1   287 ms 4m26s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>10    <span style="color:#57d36b">decod</span> chat  78    1992  7.5   350 ms 4m26s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>11    <span style="color:#57d36b">decod</span> chat  81    2043  7.7   398 ms 4m26s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>12    <span style="color:#57d36b">decod</span> chat  78    2110  7.9   487 ms 4m25s<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span>18    <span style="color:#57d36b">decod</span> chat  39k   1     0.0   18.14  18s  <span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">      free                                      </span><span style="color:#f4fbf5">│</span><span style="color:#7a8a7e">│</span>                                                <span style="color:#7a8a7e">│</span>
+<span style="color:#f4fbf5">└────────────────────────────────────────────────┘</span><span style="color:#7a8a7e">└────────────────────────────────────────────────┘</span>
+<span style="color:#7a8a7e">┌</span><span style="color:#7a8a7e;font-weight:700">Step (engine thread, us/step)</span><span style="color:#7a8a7e">─────────────────────────────────────────────────────────────────────┐</span>
+<span style="color:#7a8a7e">│n/a: no steps timed yet (the engine times them while a dashboard is attached)</span>                     <span style="color:#7a8a7e">│</span>
+<span style="color:#7a8a7e">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span>
+<span style="color:#7a8a7e">┌</span><span style="color:#7a8a7e;font-weight:700">Logs [INFO and up]</span><span style="color:#7a8a7e">────────────────────────────────────────────────────────────────────────────────┐</span>
+<span style="color:#7a8a7e">│15:21:10 </span><span style="color:#57d36b">INFO  </span><span style="color:#7a8a7e">lm: </span>request done prompt_tokens=78 cached_tokens=0 completion_tokens=1965 queue_ms=1<span style="color:#7a8a7e">│</span>
+<span style="color:#7a8a7e">│15:21:12 </span><span style="color:#57d36b">INFO  </span><span style="color:#7a8a7e">fold: </span>hc moe fold: MoE tails made by the next hyper-connection norm, or as one op a<span style="color:#7a8a7e">│</span>
+<span style="color:#7a8a7e">│15:21:36 </span><span style="color:#57d36b">INFO  </span><span style="color:#7a8a7e">request_id: </span>POST /v1/chat/completions 200 23677.917 ms                             <span style="color:#7a8a7e">│</span>
+<span style="color:#7a8a7e">│15:21:36 </span><span style="color:#57d36b">INFO  </span><span style="color:#7a8a7e">lm: </span>request done prompt_tokens=39551 cached_tokens=0 completion_tokens=64 queue_ms=<span style="color:#7a8a7e">│</span>
+<span style="color:#7a8a7e">└──────────────────────────────────────────────────────────────────────────────────────────────────┘</span>
+<span style="color:#7a8a7e">q quit  p pause  r reset max  Tab panel  ? help  1-5 level  / search  l logs</span>  <span style="font-weight:700">[Requests]</span></pre>
+</body>
+</html>
