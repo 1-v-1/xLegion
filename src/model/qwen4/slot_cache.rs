@@ -463,6 +463,19 @@ mod tests {
         );
     }
 
+    /// §4.10.24: with the whole pool host-backed (`hbm = 0`, mode 1's layout), every
+    /// selection is a first touch - nothing is "already device memory", so every block
+    /// the step selects is claimed: the resolve's claim is the only way in.
+    #[test]
+    fn host_canonical_claims_every_block() {
+        let mut s = Sim::new(2);
+        s.st.hbm = 0;
+        let copies = s.step(&[0, 64]);
+        assert_eq!(copies.len(), 2, "both first-touch blocks are claimed");
+        assert_eq!(s.st.ctl.misses, 2);
+        assert_eq!(s.st.ctl.hits, 0);
+    }
+
     #[test]
     fn a_block_this_step_writes_is_claimed_and_read_from_its_slot() {
         // The block a step grows is selected again on every later step until it goes cold, so
@@ -1116,6 +1129,11 @@ static BYPASS: std::sync::Mutex<BypassState> = std::sync::Mutex::new(BypassState
 /// Feed one stats poll's summed counters (the status line's pace). Cheap arithmetic.
 pub(crate) fn poll_bypass(c: SlotCounters) {
     let (enabled, lo, hi) = bypass_knobs();
+    if *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) {
+        // §4.10.25: local-only wins over bypass - while the cache idles, served% carries
+        // no information; the bypass flag keeps whatever it was and nothing is logged.
+        return;
+    }
     let mut st = BYPASS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(prev) = st.last else {
         st.last = Some(c);

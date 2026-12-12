@@ -5925,6 +5925,15 @@ impl LmEngine {
                     }
                 }
             }
+            if cfg.switches.kv_host_canonical && kv_slots > 0 {
+                // §4.10.24: mode 1's layout - every block's home is host memory and the
+                // slot pool carries the VRAM; the resolve's claim is the only way in.
+                hbm_blocks = 0;
+            } else if cfg.switches.kv_host_canonical {
+                tracing::info!(
+                    "kv host canonical: off (no slot pool to carry the VRAM - set --kv-slot-cache)"
+                );
+            }
             // Sequence slots: each slot's first blocks in VRAM.
             let slot_blocks = exec.kv_slot_blocks();
             let slot_hbm = if slot_blocks > 0 {

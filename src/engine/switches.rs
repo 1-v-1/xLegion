@@ -336,6 +336,9 @@ pub struct Switches {
     /// `--kv-slot-cache-auto`: size the window from the previous run's measured hot set,
     /// the flag's number as the ceiling (docs/kv-streaming-porting-notes.md §4.10.19).
     pub kv_slot_cache_auto: bool,
+    /// `--kv-host-canonical`: mode 1's layout - every block's home is host memory and
+    /// the slot pool carries the VRAM (docs/kv-streaming-porting-notes.md §4.10.24).
+    pub kv_host_canonical: bool,
     /// The peer's share of a layer's missed experts
     /// ([`crate::model::core::expert_mv::peer::set_share`]).
     pub expert_peer_share: Option<crate::model::core::expert_mv::peer::Share>,

@@ -424,6 +424,30 @@ not streamed" 的行为版，跑在同一套池子上、不重建图。
 resolve 发射（单 block、读一个 flag 即退）——**零工作，非零发射**。发射税要不要也免，
 留给第四刀的图重建或旁路合并处理。
 
+### 4.10.24 第三刀：host-canonical 布局（`--kv-host-canonical`）（2026-12-13）
+
+Strata 模式 1 的布局：正本全在 pinned + 映射的 host，显存只放槽池。落法是一个定容
+开关，写路径一行不改——写者本来就写数据的家，家搬到 host 之后写自然落 host：
+
+- `--kv-host-canonical` 开且 `--kv-slot-cache > 0` 时，定容把 `hbm_blocks` 置 0：池子
+  整段 host-backed，`--kv-slot-cache` 的槽池是唯一的显存消费者；首触读全部走 resolve
+  的 claim（`b < s.hbm` 永不成立），新鲜度由懒写穿兜（读到的驻留块若比副本新就先刷）。
+- 关或没有槽池时打一条 info 说明为什么关。
+- 模型用例 `host_canonical_claims_every_block`：hbm=0 时选中即 claim。
+
+代价照 Strata 的单子：写不再本地（coherent NVLink 上便宜、PCIe 上疼）、首触要拷。
+与 `--kv-host-canonical` 互斥的检查沿用 Phase 1 的（`--kv-slots` / `--tp`）。
+
+### 4.10.25 第四刀：控制器优先级与 MTP 环的处置（2026-12-13）
+
+- **优先级**：local-only（§4.10.23）压过 auto-bypass（§4.10.19）。local-only 期间缓存
+  整段空转，served% 没有信息量，`poll_bypass` 直接早退，bypass flag 保持原样；两者
+  不会再互相踩。热集定容（`--kv-slot-cache-auto`）继续在加载期给 w 定上限。
+- **MTP 环（Strata 模式 2）查证结果**：`mtp_kv` 是 `KvPool::new_tiered` 建的
+  （exec.rs），即 MTP 的 KV 有自己的 host tier，VRAM 紧时会掉 host。环的收益
+  （静态表、免 resolve）在"它掉 host"时才存在；在拿到"它真的掉 host 且 link 列里有
+  它的份"的实测之前不做——查数命令与判据见 §4.10.22 第四刀的说明。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

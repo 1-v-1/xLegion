@@ -377,6 +377,7 @@ fn flags_set_their_switches() {
             expert_peer_fetch: Some(true),
             kv_slot_cache_tokens: 262144,
             kv_slot_cache_auto: false,
+            kv_host_canonical: false,
             expert_peer_share: Some(Share { take: 3, every: 4 }),
             expert_peer_ctas: Some(48),
             qsa_scores_tc: Some(true),

@@ -888,6 +888,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// window stays off, saying so at startup.
     #[arg(long, value_name = "TOKENS", help_heading = HEADING)]
     kv_slot_cache: usize,
+    /// `--kv-host-canonical`: mode 1's layout - the pool's whole device range becomes
+    /// host-backed (Strata's mode 1: the authoritative K/V in pinned, mapped RAM), and
+    /// the `--kv-slot-cache` slot pool carries the VRAM. Writes then always land in host
+    /// memory - cheap on a coherent-NVLink host, not on PCIe - and first-touch reads
+    /// arrive through the resolve's claim. Needs `--kv-slot-cache`; off otherwise, saying
+    /// so at startup.
+    #[arg(long, help_heading = HEADING)]
+    kv_host_canonical: bool,
     /// Size the `--kv-slot-cache` window from the previous run's measured hot set instead
     /// of taking that flag's number (§4.10.19): the flag becomes the ceiling, and the
     /// window is what the last run's reuse heat asked for - the resolve keeps a decaying
@@ -1857,6 +1865,7 @@ impl SwitchArgs {
                 self.no_expert_peer_fetch.then_some(false)
             },
             kv_slot_cache_tokens: self.kv_slot_cache,
+            kv_host_canonical: self.kv_host_canonical,
             kv_slot_cache_auto: self.kv_slot_cache_auto,
             expert_peer_share: self.expert_peer_share,
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
