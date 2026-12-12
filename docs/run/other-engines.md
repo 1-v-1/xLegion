@@ -291,7 +291,7 @@ Legion: [4x V100](ac922/glm-53-flash-ud-q4-k-xl-4x.md).
 llama.cpp, 4x V100: the 16-sequence 2x V100 command above (environment and CPU flags) with the 4-GPU split of the
 4x V100 command and no `numactl` binding (the 4 GPUs span both sockets).
 `-sm tensor` stops at load (`LLAMA_SPLIT_MODE_TENSOR not implemented for architecture 'glm5-next'`), so the
-layers are split (`-sm layer`). The MTP layer is inside the GGUF. The 141 GB of weights run from unified memory
+layers are split (`-sm layer`). The MTP layer is inside the GGUF. The 200 GB of weights run from unified memory
 past the GPUs' 64 GB. C=1, C=4 and prefill each in a 20-minute session of their own (load about 6.5 minutes): C=1 3.6 per request, C=4
 3.4 total, prefill 8K 25 tok/s; the 32K request was half done when the session ended (25 tok/s throughout):
 
