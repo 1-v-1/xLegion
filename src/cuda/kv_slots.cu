@@ -14,7 +14,9 @@
 //     never crossed the link buys nothing), then the second-chance clock picks its victims.
 //   copy_kernel - fixed grid, exits on the device count: each entry copies its block's K and
 //     V rows authority -> slot, per segment (the registered pool bases). Same tiered virtual
-//     range on both sides, so a copy is a plain device copy.
+//     range on both sides, so a copy is a plain device copy. The destination is the slot pool,
+//     a separate allocation (§4.10.22): no pool id is reserved for the cache, so every id
+//     stays a canonical block's.
 //   verify_kernel - the sampled hits, compared against their authority and any mapping that
 //     no longer matches retired. Its own launch on purpose: CTAs of one kernel carry no
 //     order between them, and a check that ran beside the copies could compare a slot before
@@ -113,6 +115,8 @@ struct Slots {
     int32_t* lazy_count = nullptr;
     int32_t* heat = nullptr;           // (n_blocks) per-block reuse heat (§4.10.19)
     Seg* segs = nullptr;               // (n_segs) the copy targets
+    Seg* slot_segs = nullptr;          // (n_segs) the slot pool's destination bases (§4.10.22)
+    uintptr_t slot_pool = 0;           // the one device allocation the slot pool lives in
     int n_segs = 0;
     int copy_max = 0;          // the claim list's cap (the caller bounds it per graph)
     long long copy_stride = 0; // bytes one copy CTA moves per segment
@@ -140,6 +144,7 @@ void free_state(Slots& s) {
     cudaFree(s.copy_count);  cudaFree(s.refresh_count); cudaFree(s.protected_mark);
     cudaFree(s.claimed_mark); cudaFree(s.ref_epoch); cudaFree(s.slot_set);
     cudaFree(s.pin_epoch);  cudaFree(s.heat);
+    cudaFree(s.slot_segs);  cudaFree(s.slot_pool);
     cudaFree(s.written_epoch); cudaFree(s.refreshed_mark);
     cudaFree(s.lazy_list);  cudaFree(s.lazy_count);
     cudaFree(s.span_list); cudaFree(s.span_count);
@@ -503,10 +508,11 @@ __global__ void copy_kernel(Slots s) {
         long long off = (long long)blockIdx.x * s.copy_stride;
         for (int g = 0; g < s.n_segs; g++) {
             const Seg& sg = s.segs[g];
+            const Seg& sd = s.slot_segs[g];
             if (off >= sg.bytes) continue;
             long long n = min(s.copy_stride, sg.bytes - off);
             const uint4* src = (const uint4*)(sg.base + (long long)w.x * sg.bytes + off);
-            uint4* dst = (uint4*)(sg.base + (long long)w.y * sg.bytes + off);
+            uint4* dst = (uint4*)(sd.base + (long long)w.y * sd.bytes + off);
             for (long long i = threadIdx.x; i * 16 < n; i += blockDim.x) {
                 const uint4 v = src[i];
                 dst[i] = v;
@@ -643,6 +649,22 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
         s.ring->consumed = 0;
         s.ring->bypass = 0;
         s.ring->hot_mirror = 0;
+        // §4.10.22: the slot pool is a separate allocation - one contiguous device range
+        // holding w blocks of every segment, with per-segment bases - so the pool's ids
+        // stay canonical blocks and nothing is reserved for the cache.
+        unsigned long long total = 0;
+        for (int i = 0; i < n_segs; i++) total += (unsigned long long) w * segs[i].bytes;
+        cudaMalloc((void**)&s.slot_pool, total);
+        std::vector<Seg> sd(n_segs);
+        unsigned long long off = 0;
+        for (int i = 0; i < n_segs; i++) {
+            sd[i].base = s.slot_pool + off;
+            sd[i].bytes = segs[i].bytes;
+            off += (unsigned long long) w * segs[i].bytes;
+        }
+        cudaMalloc((void**)&s.slot_segs, n_segs * sizeof(Seg));
+        cudaMemcpy(s.slot_segs, sd.data(), n_segs * sizeof(Seg), cudaMemcpyHostToDevice);
+        ok = s.slot_pool != 0 && s.slot_segs != nullptr;
         cudaMemcpy(s.segs, segs, n_segs * sizeof(Seg), cudaMemcpyHostToDevice);
         std::lock_guard<std::mutex> lock(g_mu);
         Slots& into = g_slots[dev];

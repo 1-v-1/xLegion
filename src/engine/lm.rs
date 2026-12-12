@@ -5875,11 +5875,9 @@ impl LmEngine {
                 // the pool giving the VRAM under it to the expert cache: a slot row would stop
                 // being device memory. Hence the lend's own boundary - the blocks past `keep` -
                 // against the window's `0..w`.
-                let lent_tail = kv_vmm_all
-                    && kv_keep.is_some_and(|tokens| {
-                        crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks) < w
-                    });
-                let conflicts = exec.kv_slot_blocks() > 0 || lent_tail || cfg.tp > 1;
+                // §4.10.22: the slot pool is a separate allocation, so a tail lend can
+                // no longer reach under it - the old window/lend conflict is gone with it.
+                let conflicts = exec.kv_slot_blocks() > 0 || cfg.tp > 1;
                 let usable = hbm_blocks + host_blocks;
                 // One context, whatever else the pool has to hold: sequences can only be
                 // admitted inside what the window leaves over.
@@ -5897,37 +5895,33 @@ impl LmEngine {
                 } else if conflicts {
                     tracing::info!(
                         slots = exec.kv_slot_blocks() > 0,
-                        // The window would reach past the blocks a tail lend keeps.
-                        lent_tail,
                         tp = cfg.tp > 1,
-                        "kv slot cache: off (out of Phase 1 scope: --kv-slots / a KV tail lend \
-                         under the window / --tp)"
+                        "kv slot cache: off (out of Phase 1 scope: --kv-slots / --tp)"
                     );
                 } else {
-                    // The slots have to be device memory, so the window cannot exceed the
-                    // device range - but asking for more is a rounding difference, not a
-                    // reason to do nothing: take what there is and say what that costs.
-                    let w = if w > hbm_blocks {
+                    // §4.10.22: the slot pool is a separate allocation, so the canonical
+                    // device range gives up the ids and the VRAM the pool takes with them -
+                    // the same split as before, two allocations instead of reserved ids.
+                    let take = w.min(hbm_blocks);
+                    if take < w {
                         tracing::info!(
                             asked_blocks = w,
-                            window_blocks = hbm_blocks,
+                            slot_blocks = take,
                             device_blocks = hbm_blocks,
-                            "kv slot cache: the window takes the whole device range - sequences keep no local block, every KV write crosses the link"
+                            "kv slot cache: the slot pool takes the whole device range - sequences keep no local block, every KV write crosses the link"
                         );
-                        hbm_blocks
-                    } else {
-                        w
-                    };
-                    if w >= room {
+                    }
+                    if take >= room {
                         tracing::info!(
-                            window_blocks = w,
-                            window_max_blocks = room.saturating_sub(1),
+                            slot_blocks = take,
+                            slot_max_blocks = room.saturating_sub(1),
                             device_blocks = hbm_blocks,
                             host_blocks,
-                            "kv slot cache: off (the window would leave no room for one context)"
+                            "kv slot cache: off (the slot pool would leave no room for one context)"
                         );
                     } else {
-                        kv_slots = w;
+                        hbm_blocks -= take;
+                        kv_slots = take;
                     }
                 }
             }
@@ -5977,11 +5971,11 @@ impl LmEngine {
                     cfg.long_prompts.micro.max(cfg.prefill_chunk).max(64),
                 );
                 tracing::info!(
-                    window_blocks = kv_slots,
-                    window_tokens = kv_slots * KV_BLOCK,
-                    kv_usable_tokens = (n_blocks - kv_slots) * KV_BLOCK,
+                    slot_blocks = kv_slots,
+                    slot_tokens = kv_slots * KV_BLOCK,
+                    kv_usable_tokens = n_blocks * KV_BLOCK,
                     kv_pool_tokens = n_blocks * KV_BLOCK,
-                    "kv slot cache: window inside the device range"
+                    "kv slot cache: slot pool is a separate allocation (the canonical range keeps every id)"
                 );
             }
             if auto_tier && host_blocks > 0 {
@@ -6813,11 +6807,8 @@ impl LmEngine {
                     .as_ref()
                     .map_or(hbm_blocks, |l| l.keep.min(hbm_blocks));
                 let mut pool = BlockPool::with_fast(n_blocks as u32, KV_BLOCK as u32, fast as u32);
-                if kv_slots > 0 {
-                    // The slot window: the pool's first ids are the cache's, never
-                    // allocated; every sequence's block is a host-backed id (§4.10.2).
-                    pool.reserve(kv_slots as u32);
-                }
+                // §4.10.22: nothing is reserved for the slot cache any more - its pool is
+                // a separate allocation and every id here is a canonical block's.
                 // None of them is handed out before it has memory (#37).
                 if let Some(l) = &kv_lend {
                     pool.set_slow_limit(l.mapped as u32);

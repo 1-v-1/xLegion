@@ -375,6 +375,35 @@ walk 命中一个驻留块时比较 `written_epoch[b]` 与 `slot_set[v]`（副�
 屏障），每层每步多一次 µs 级发射，无抽样时为空跑。`resolve`/`copy` 不动，模型侧不动。
 验收：同一大上下文长跑，`kind=6` 应回到 0；若仍响且 `age=0`，才需要重查拷贝本身。
 
+### 4.10.22 完全对齐 Strata：计划与第一刀（de-carve）（2026-12-13）
+
+用户定案"完全对齐 Strata"：模式 0/1 加自动切换、模式 1 正本在 RAM、槽池独立分配。
+四刀的施工顺序与第一刀如下。
+
+**第一刀（本提交）：de-carve——槽池改为独立分配。** 原先窗口占住池子前 w 个块号
+（`BlockPool::reserve`），正本区因此少 w 个块号、窗口与尾 lend 还要做冲突检查。现在
+`legion_kv_slots_ensure` 自己 `cudaMalloc` 一块连续设备区（w × 每段字节），`slot_segs`
+给 copy kernel 当目的地；池子的块号全部回到正本。定容改为：`hbm_blocks -= w`（正本区
+缩小）、`kv_slots = w`（独立池），总显存划分不变，少的是被占住的块号与那条冲突检查。
+模型侧 `resolve_step` 的语义一字未动（residency/slot_block 两套索引本来就不认识池子
+id 空间），测试的块号整体从 `w + cell` 平移回 `cell`。
+
+**第二刀：模式 0 自动化。** `Σctx ≤ 设备段` 时 w=0（不建 resolve/copy/verify 节点、
+零图内税），即 Strata "a context of N cells or fewer is not streamed" 的行为版；规则用
+观测的 blocks-in-use 而不是人手填的常数。
+
+**第三刀：模式 1 的正本进 RAM。** 溢出块的正本放 pinned + 映射的 host（已有 host 层的
+物理形态），写路径改成"恒写 host + 驻留时镜像"（Strata 的一致性构造：槽永不脏、无需
+失效协议），取代现在的 written_epoch/copied_epoch 懒写穿那套；首触读从"拷进槽"变成
+resolve 的 claim（已有内核）。
+
+**第四刀：选择与弹性。** 加载期按 `--kv-resident`-式定容选模式；运行期控制器在模式与
+热集定容之间翻（blocks% / served% / link 三信号，滞回）；MTP 环（Strata 模式 2）挂在
+最后当可选项，先查 MTP 池是否掉 host 再定。
+
+代价照单全收（用户已确认）：模式 1 的写不再本地（coherent NVLink 上便宜）、首触要拷、
+切换要搬数据（第二刀起逐刀缓解）。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

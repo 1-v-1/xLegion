@@ -51,6 +51,12 @@
 //! back through `slot_block`, all to keep a tensor other code reads coherent; and it was a
 //! performance problem on its own at a million-token context (§4.10.12).
 
+/// The slot cache's pool is a separate allocation (§4.10.22, Strata's slot pool): the
+/// CUDA side device-allocates `w` blocks per segment and points the copy kernel's
+/// destinations at it, so no pool id is reserved for the cache - every id in the KV pool
+/// stays a canonical block's, and the canonical device range is sized around the pool
+/// instead of losing ids to it.
+///
 /// One pool's cache state. The arrays are the device-side arrays, element for element:
 /// `residency` is indexed by block id (the whole pool; host-backed ids only ever appear in
 /// tables), `-1` for "not resident", else the slot. `slot_block` is indexed by slot and
@@ -368,7 +374,7 @@ mod tests {
             // One sequence. Identity ids start at `w`: the pool's first `w` ids are the
             // reserved window and never appear in a table (§ BlockPool::reserve) — that is
             // what makes an entry below `w` unambiguously a slot.
-            let table = (w as i32..(w + 4) as i32).collect();
+            let table = (0..4 as i32).collect();
             Self {
                 st: SlotState::new(w, NB),
                 table,
@@ -402,7 +408,7 @@ mod tests {
             positions
                 .iter()
                 .map(|&p| {
-                    let b = self.st.w + p as usize / 64;
+                    let b = p as usize / 64;
                     let v = self.st.residency[b];
                     if v < 0 {
                         b
@@ -417,19 +423,19 @@ mod tests {
     #[test]
     fn claims_then_serves_from_slots() {
         // Three slots: the three blocks of the walk all fit, so step three is fully warm.
-        // Identity ids start at w=3: positions 0/64/128 name blocks 3/4/5.
+        // Positions 0/64/128 name blocks 0/1/2; the three slots cover them all.
         let mut s = Sim::new(3);
         let copies = s.step(&[0, 128]);
         assert_eq!(copies.len(), 2, "two cold blocks, two copies");
         assert_eq!(
             s.reads(&[0, 128]),
-            vec![3, 5],
+            vec![0, 2],
             "bytes name the right blocks"
         );
         assert_eq!(s.st.ctl.misses, 2);
-        let copies = s.step(&[0, 64, 128]); // block 4 cold (a free slot), 3 and 5 hit
+        let copies = s.step(&[0, 64, 128]); // block 1 cold (a free slot), 0 and 2 hit
         assert_eq!(copies.len(), 1, "only the new block copies");
-        assert_eq!(copies[0].0, 4);
+        assert_eq!(copies[0].0, 1);
         assert_eq!(s.st.ctl.misses, 3);
         assert_eq!(s.st.ctl.evictions, 0, "the third slot was free");
         assert_eq!(s.st.ctl.hits, 2, "the two hits of the second step");
@@ -446,17 +452,13 @@ mod tests {
     #[test]
     fn device_resident_blocks_are_never_paged() {
         let mut s = Sim::new(W);
-        s.st.hbm = W as i32 as usize + 3; // only the block past that is host-backed
-        // Positions 0 and 192 name table cells 0 and 3: block w and block w+3, the last of
-        // which is the only one past `hbm`.
+        s.st.hbm = 3; // only the block past that is host-backed
+        // Positions 0 and 192 name blocks 0 and 3: block 0 is device memory, block 3 the
+        // only one past `hbm`.
         let copies = s.step(&[0, 192]);
+        assert_eq!(copies, vec![(3, 0)], "only the host-backed block is paged");
         assert_eq!(
-            copies,
-            vec![(W as u32 + 3, 0)],
-            "only the host-backed block is paged"
-        );
-        assert_eq!(
-            s.st.residency[W], -1,
+            s.st.residency[0], -1,
             "the device-backed block keeps its own rows"
         );
     }
@@ -468,20 +470,20 @@ mod tests {
         // claimed now: the copy is ordered after this step's writes, so the slot receives the
         // bytes this step just produced, and the read still names the block asked for.
         let mut s = Sim::new(W);
-        let copies = s.step_at(0, &[0, 1, 128]); // writes block 2, selects blocks 2 and 4
+        let copies = s.step_at(0, &[0, 1, 128]); // writes block 0, selects blocks 0 and 2
         assert!(
-            copies.iter().any(|&(b, _)| b == 2),
+            copies.iter().any(|&(b, _)| b == 0),
             "a written block is claimed"
         );
         assert!(
-            copies.iter().any(|&(b, _)| b == 4),
+            copies.iter().any(|&(b, _)| b == 2),
             "an ordinary miss still is"
         );
-        assert!(s.st.residency[2] >= 0, "and it stays resident");
+        assert!(s.st.residency[0] >= 0, "and it stays resident");
         assert_eq!(
             s.reads(&[0, 1]),
-            vec![2, 2],
-            "and answers as block 2, not its neighbour"
+            vec![0, 0],
+            "and answers as block 0, not its neighbour"
         );
         assert_eq!(s.st.ctl.misses, 2);
         assert_eq!(s.st.ctl.protected_skips, 0, "nothing was refused: both fit");
@@ -492,7 +494,7 @@ mod tests {
     #[test]
     fn written_blocks_are_counted_by_where_their_bytes_actually_come_from() {
         let mut s = Sim::new(W);
-        s.st.hbm = W + 1; // block 2 is device memory; block 4 is host-backed
+        s.st.hbm = 2; // block 0 is device memory; block 2 is host-backed
         // Warm block 4 first: being host-backed, that is a claim.
         assert_eq!(s.step_at(1024, &[128]).len(), 1);
         // The step now writes that same block. It is resident, so its slot is refreshed from
@@ -500,7 +502,7 @@ mod tests {
         // and left out of the denominator.
         let copies = s.step_at(128, &[128]);
         assert!(
-            copies.iter().any(|&(b, _)| b == 4),
+            copies.iter().any(|&(b, _)| b == 2),
             "refreshed into its slot"
         );
         assert_eq!(
@@ -540,40 +542,40 @@ mod tests {
 
     #[test]
     fn second_chance_spares_a_referenced_slot_and_overflows_when_none_are_left() {
-        // One slot: claiming block 3 right after block 2 in the same step must not evict
-        // block 2 (its entry is being read this very step): the miss overflows instead.
+        // One slot: claiming block 2 right after block 1 in the same step must not evict
+        // block 1 (its entry is being read this very step): the miss overflows instead.
         let mut s = Sim::new(1);
         let copies = s.step(&[64, 128]); // blocks 2 and 3, one slot
         assert_eq!(copies.len(), 1, "the second miss finds no victim");
         assert_eq!(s.st.ctl.overflow, 1);
         let kept = copies[0].0 as usize;
         assert!(s.st.residency[kept] == 0);
-        assert_eq!(s.st.residency[if kept == 2 { 3 } else { 2 }], -1);
+        assert_eq!(s.st.residency[if kept == 1 { 2 } else { 1 }], -1);
     }
 
     #[test]
     fn evicts_an_unreferenced_slot_after_clearing_its_clock_bit() {
         let mut s = Sim::new(1);
-        s.step(&[0]); // block 1 into the slot, ref set
-        let copies = s.step(&[64]); // block 2: block 1 is no longer referenced
-        assert_eq!(copies, vec![(2, 0)]);
+        s.step(&[0]); // block 0 into the slot, ref set
+        let copies = s.step(&[64]); // block 1: block 0 is no longer referenced
+        assert_eq!(copies, vec![(1, 0)]);
         assert_eq!(s.st.ctl.evictions, 1);
-        assert_eq!(s.st.residency[1], -1);
-        assert_eq!(s.st.residency[2], 0);
+        assert_eq!(s.st.residency[0], -1);
+        assert_eq!(s.st.residency[1], 0);
     }
 
     #[test]
     fn a_released_block_loses_its_slot_and_reclaims_on_touch() {
         let mut s = Sim::new(W);
-        let copies = s.step(&[0]); // block 2
-        assert_eq!(copies[0].0, 2);
-        s.st.drain_released(&[2]);
-        assert_eq!(s.st.residency[2], -1);
+        let copies = s.step(&[0]); // block 0
+        assert_eq!(copies[0].0, 0);
+        s.st.drain_released(&[0]);
+        assert_eq!(s.st.residency[0], -1);
         let copies = s.step(&[0]);
         assert_eq!(copies.len(), 1, "the id re-allocates: re-claim, re-copy");
-        assert_eq!(copies[0].0, 2);
+        assert_eq!(copies[0].0, 0);
         assert!(copies[0].1 < W as u32);
-        assert!(s.reads(&[0]) == vec![2]);
+        assert!(s.reads(&[0]) == vec![0]);
     }
 
     /// A resident block the step writes is refreshed from the authority and stays readable
@@ -581,19 +583,19 @@ mod tests {
     #[test]
     fn a_resident_block_the_step_writes_is_refreshed_and_read_from_its_slot() {
         let mut s = Sim::new(W);
-        // Warm it up: block 2 into a slot, with the step's write elsewhere.
+        // Warm it up: block 0 into a slot, with the step's write elsewhere.
         let copies = s.step(&[0]);
         assert_eq!(copies.len(), 1);
         let slot = copies[0].1;
-        // Now the step writes block 2 *and* selects it: no claim, but the slot is refreshed
+        // Now the step writes block 0 *and* selects it: no claim, but the slot is refreshed
         // and the entry points at it.
         let copies = s.step_at(0, &[0]);
         assert!(
-            copies.contains(&(2, slot)),
+            copies.contains(&(0, slot)),
             "the resident span block's copy is in this step's work list"
         );
-        assert_eq!(s.st.residency[2], slot as i32, "still resident, same slot");
-        assert_eq!(s.reads(&[0]), vec![2], "read through the refreshed slot");
+        assert_eq!(s.st.residency[0], slot as i32, "still resident, same slot");
+        assert_eq!(s.reads(&[0]), vec![0], "read through the refreshed slot");
         assert_eq!(s.st.ctl.overflow, 0);
     }
 
@@ -602,22 +604,22 @@ mod tests {
     #[test]
     fn a_refreshed_slot_is_never_a_victim_in_the_same_step() {
         let mut s = Sim::new(1);
-        let copies = s.step(&[0]); // block 1 owns the only slot
+        let copies = s.step(&[0]); // block 0 owns the only slot
         assert_eq!(copies.len(), 1);
-        // The step writes block 1 (refresh) and misses on block 2: the one slot is taken by
-        // the refresh, so block 2 overflows rather than evicting it.
+        // The step writes block 0 (refresh) and misses on block 1: the one slot is taken by
+        // the refresh, so block 1 overflows rather than evicting it.
         let copies = s.step_at(0, &[0, 64]);
         assert_eq!(
-            copies.iter().filter(|&&(b, _)| b == 1).count(),
+            copies.iter().filter(|&&(b, _)| b == 0).count(),
             1,
-            "block 1 refreshed"
+            "block 0 refreshed"
         );
         assert!(
-            copies.iter().all(|&(b, _)| b != 2),
-            "block 2 claims nothing"
+            copies.iter().all(|&(b, _)| b != 1),
+            "block 1 claims nothing"
         );
-        assert_eq!(s.st.residency[1], 0, "the refreshed slot survived");
-        assert_eq!(s.st.residency[2], -1);
+        assert_eq!(s.st.residency[0], 0, "the refreshed slot survived");
+        assert_eq!(s.st.residency[1], -1);
     }
 
     /// §4.10.19: a block a step writes is pinned - its slot survives the clock for this
@@ -633,7 +635,7 @@ mod tests {
         assert_eq!(s.st.ctl.misses, 1);
         // e2: the step grows it again: the write-through refreshes it, the pin is e2.
         let copies = s.step_at(0, &[0]);
-        assert_eq!(copies.iter().filter(|&&(b, _)| b == s.st.w).count(), 1);
+        assert_eq!(copies.iter().filter(|&&(b, _)| b == 0).count(), 1);
         assert_eq!(s.st.ctl.hits, 1);
         // e3: the step grows a different block (position 64) and selects only it. The old
         // tail's slot is inside the pin's grace (written at e2, now e3): the new block
@@ -642,14 +644,14 @@ mod tests {
         assert!(copies.is_empty(), "the pinned slot survives the grace");
         // The new block is a written one with no slot to have: the counter for that side.
         assert_eq!(s.st.ctl.protected_skips, 1);
-        assert_eq!(s.st.residency[s.st.w + 1], -1);
+        assert_eq!(s.st.residency[1], -1);
         // e4: two epochs past the last write: the grace is over, the slot is a victim.
         let copies = s.step_at(128, &[128]);
         assert_eq!(copies.len(), 1);
-        assert_eq!(copies[0].0, s.st.w as u32 + 2);
+        assert_eq!(copies[0].0, 2);
         assert_eq!(s.st.ctl.evictions, 1);
-        assert_eq!(s.st.residency[s.st.w], -1, "the old tail left");
-        assert_eq!(s.st.residency[s.st.w + 2], 0);
+        assert_eq!(s.st.residency[0], -1, "the old tail left");
+        assert_eq!(s.st.residency[2], 0);
     }
 
     /// §4.10.20: a block a step writes costs no copy while it is written - the refresh is
@@ -661,14 +663,14 @@ mod tests {
         let mut s = Sim::new(2);
         // e1: select (and claim) block 3 (position 64).
         let copies = s.step_at(1024, &[64]);
-        assert_eq!(copies, vec![(3, 0)], "the miss claims");
-        // e2: the step writes block 3 and selects only block 2: the written block costs
+        assert_eq!(copies, vec![(1, 0)], "the miss claims");
+        // e2: the step writes block 1 and selects only block 0: the written block costs
         // no copy now - only the new claim does.
         let copies = s.step_at(64, &[0]);
-        assert_eq!(copies, vec![(2, 1)], "only the claim, no refresh");
-        // e3: reading block 3 again queues its refresh from the bytes written in e2.
+        assert_eq!(copies, vec![(0, 1)], "only the claim, no refresh");
+        // e3: reading block 1 again queues its refresh from the bytes written in e2.
         let copies = s.step_at(1024, &[64]);
-        assert_eq!(copies, vec![(3, 0)], "the read refreshes it");
+        assert_eq!(copies, vec![(1, 0)], "the read refreshes it");
         assert_eq!(s.st.ctl.hits, 1);
     }
 
@@ -711,7 +713,7 @@ mod tests {
                 s.reads(&positions),
                 positions
                     .iter()
-                    .map(|&p| s.st.w + (p / 64) as usize)
+                    .map(|&p| (p / 64) as usize)
                     .collect::<Vec<_>>(),
                 "a read named the wrong block"
             );
@@ -729,7 +731,7 @@ mod tests {
             for v in 0..4 {
                 if s.st.slot_block[v] != 0 {
                     let b = s.st.slot_block[v] as usize - 1;
-                    assert!(b >= W && b < NB, "a slot names a reserved or foreign id");
+                    assert!(b < NB, "a slot names a foreign id");
                 }
             }
         }
