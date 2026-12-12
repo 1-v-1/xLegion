@@ -185,7 +185,7 @@ pub struct Switches {
     /// The W8A8 FP8 prompt GEMMs' staggered first wave on the wide tile
     /// ([`crate::model::fp8::set_wide_stagger`]; on by default).
     pub fp8_wide_stagger: Option<bool>,
-    /// W8A8 FP8 prompt matmuls on the Hopper wgmma GEMM, untested on hardware
+    /// W8A8 FP8 and dense BF16 prompt matmuls on the Hopper wgmma GEMM, untested on hardware
     /// ([`crate::model::wgmma_gemm::set_enabled`]).
     pub hopper_gemm: Option<bool>,
     /// Paged attention prefill on the Hopper wgmma kernel, untested on hardware

@@ -309,3 +309,205 @@ fn cuda_bf16_matches_f64() {
         check(Kind::Bf16, k, m, n, &w, &x, val, 1e-5, 6);
     }
 }
+
+/// The tensor maps' fields within the TMA's rules for the 128-byte swizzle: the box's inner
+/// extent is one 128-byte K step (the swizzle span, its limit), at most 256 rows, a row stride
+/// that is a multiple of 16 bytes; K first, then rows.
+#[test]
+fn tensor_map_fields() {
+    let f = map_fields(Kind::Bf16, 5120, 25600, BM);
+    assert_eq!(f.dtype, 9, "CU_TENSOR_MAP_DATA_TYPE_BFLOAT16");
+    assert_eq!(f.dims, [5120, 25600]);
+    assert_eq!(f.row_bytes, 10240);
+    assert_eq!(f.box_dim, [64, 128]);
+    let f = map_fields(Kind::Bf16, 5120, 4097, Kind::Bf16.bn());
+    assert_eq!((f.dims, f.box_dim), ([5120, 4097], [64, 256]));
+    let f = map_fields(Kind::E4m3, 7168, 300, Kind::E4m3.bn());
+    assert_eq!(f.dtype, 0, "CU_TENSOR_MAP_DATA_TYPE_UINT8");
+    assert_eq!((f.row_bytes, f.box_dim), (7168, [128, 128]));
+    for kind in [Kind::Bf16, Kind::E4m3] {
+        for box_rows in [BM, kind.bn()] {
+            let f = map_fields(kind, 4096, 1000, box_rows);
+            assert_eq!(
+                f.box_dim[0] as i64 * kind.elem_bytes(),
+                ROW_BYTES,
+                "{kind:?}"
+            );
+            assert!(f.box_dim[1] <= 256, "{kind:?}: TMA box rows");
+            assert_eq!(f.row_bytes % 16, 0, "{kind:?}");
+            // One box per operand per stage: the stage holds both boxes, back to back.
+            let bytes = |rows: i64| rows as usize * ROW_BYTES as usize;
+            assert_eq!(bytes(BM) + bytes(kind.bn()), kind.stage_bytes());
+        }
+    }
+}
+
+#[test]
+fn bf16_prompt_shapes() {
+    let ctx = Context::new(64, 0);
+    let w = ctx.new_tensor(types::BF16, &[5120, 25600]);
+    let x = |n: i64| ctx.new_tensor(types::F32, &[5120, n]);
+    assert!(bf16_fits(w, x(65)));
+    assert!(bf16_fits(w, x(4096)));
+    assert!(!bf16_fits(w, x(BF16_MIN_N)), "decode and verify steps stay");
+    assert!(!bf16_fits(w, x(16)));
+    // K in whole 64-value steps.
+    let w96 = ctx.new_tensor(types::BF16, &[96, 256]);
+    assert!(!bf16_fits(w96, ctx.new_tensor(types::F32, &[96, 128])));
+    // Other weight types, BF16 activations, stacks, mismatched K.
+    let wq = ctx.new_tensor(types::Q8_0, &[5120, 256]);
+    assert!(!bf16_fits(wq, x(128)));
+    assert!(!bf16_fits(w, ctx.new_tensor(types::BF16, &[5120, 128])));
+    let stack = ctx.new_tensor(types::BF16, &[5120, 256, 4]);
+    assert!(!bf16_fits(stack, x(128)));
+    assert!(!bf16_fits(w, ctx.new_tensor(types::F32, &[4096, 128])));
+    // A non-contiguous x (a transposed view).
+    let xt = ctx.transpose(ctx.new_tensor(types::F32, &[128, 5120]));
+    assert!(!bf16_fits(w, xt));
+    // Off (the default) the graph never asks the device.
+    if !enabled() {
+        assert!(!takes_bf16(w, x(128)));
+    }
+}
+
+/// BF16 bytes of `n` noise values (truncated F32s, so ggml's cast of their F32 values keeps
+/// them), and the values.
+fn bf16_noise(n: usize, seed: u64) -> (Vec<u8>, Vec<f32>) {
+    let vals: Vec<f32> = noise_cpu(n, seed)
+        .iter()
+        .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
+        .collect();
+    let bytes = vals
+        .iter()
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+        .collect();
+    (bytes, vals)
+}
+
+/// Deterministic values in [-1, 1) (the CUDA tests' `noise`, on every build).
+fn noise_cpu(n: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+        })
+        .collect()
+}
+
+/// [`mul_mat_bf16`] of `k` x `m` x `n` on `backend` and the F64 sums with their absolute sums:
+/// `(got, want, abs)`.
+fn bf16_op_case(
+    backend: &mut crate::ggml::Backend,
+    k: i64,
+    m: i64,
+    n: i64,
+) -> (Vec<f32>, Vec<f64>, Vec<f64>) {
+    use crate::ggml::ComputeAllocator;
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+    let w = ctx.new_tensor(types::BF16, &[k, m]).as_input();
+    let out = mul_mat_bf16(&ctx, w, x).as_output();
+    let mut graph = ctx.new_graph(32);
+    graph.expand(out);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let (_, xv) = bf16_noise((k * n) as usize, 11);
+    let (wb, wv) = bf16_noise((k * m) as usize, 12);
+    x.set_f32(&xv);
+    w.set_bytes(&wb);
+    backend.compute(&graph).unwrap();
+    let (k, m, n) = (k as usize, m as usize, n as usize);
+    let mut want = vec![0f64; m * n];
+    let mut abs = vec![0f64; m * n];
+    for t in 0..n {
+        for r in 0..m {
+            for c in 0..k {
+                let p = f64::from(wv[r * k + c]) * f64::from(xv[t * k + c]);
+                want[t * m + r] += p;
+                abs[t * m + r] += p.abs();
+            }
+        }
+    }
+    (out.to_f32(), want, abs)
+}
+
+/// Each output of [`bf16_op_case`] within F32 rounding of its F64 sum.
+fn assert_close((got, want, abs): (Vec<f32>, Vec<f64>, Vec<f64>), case: &str) {
+    for (i, ((&g, &w), &a)) in got.iter().zip(&want).zip(&abs).enumerate() {
+        let g = f64::from(g);
+        assert!(
+            (g - w).abs() <= 1e-5 * a + 1e-6,
+            "{case} at {i}: {g} vs {w}"
+        );
+    }
+}
+
+/// The op's CPU reference (the BF16 cast of `x`, F32 sums) against F64 sums.
+#[test]
+fn cpu_bf16_op_matches_f64() {
+    let mut backend = crate::ggml::Backend::cpu().unwrap();
+    backend.set_threads(4);
+    for (k, m, n) in [(64, 32, 65), (192, 100, 70)] {
+        let case = bf16_op_case(&mut backend, k, m, n);
+        assert_close(case, &format!("{k} x {m} x {n}"));
+    }
+}
+
+/// The op through a ggml CUDA graph (the shared BF16 cast of F32 activations, then the
+/// kernel) against F64 sums: edge tiles in rows and tokens, several trips around the ring.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a Hopper GPU"]
+fn cuda_bf16_op_matches_f64() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    if !hopper() {
+        return;
+    }
+    for (k, m, n) in [(64, 128, 65), (640, 200, 300), (2560, 384, 513)] {
+        let case = bf16_op_case(&mut gpu, k, m, n);
+        assert_close(case, &format!("{k} x {m} x {n}"));
+    }
+}
+
+/// The BF16 route asks the weight's own GPU (a pipeline builds every stage's graph on one
+/// thread, whose current device may be another stage's), and only when the flag is on and the
+/// shape fits.
+#[test]
+fn bf16_gate_asks_the_weights_device() {
+    use std::cell::Cell;
+    let asked = Cell::new(None);
+    let hopper_is_1 = |dev: usize| {
+        asked.set(Some(dev));
+        dev == 1
+    };
+    assert!(bf16_gate(true, || true, Some(1), hopper_is_1));
+    assert_eq!(asked.get(), Some(1));
+    asked.set(None);
+    assert!(!bf16_gate(true, || true, Some(0), hopper_is_1));
+    assert_eq!(
+        asked.get(),
+        Some(0),
+        "device 0 is asked, not the current one"
+    );
+    // Not on a GPU, flag off, shape refused: no device is asked.
+    for (on, fits, dev) in [
+        (true, true, None),
+        (false, true, Some(1)),
+        (true, false, Some(1)),
+    ] {
+        asked.set(None);
+        assert!(!bf16_gate(on, || fits, dev, hopper_is_1));
+        assert_eq!(asked.get(), None, "{on} {fits} {dev:?}");
+    }
+    // No CUDA device in a CPU-only context: never taken.
+    let ctx = Context::new(8, 0);
+    let w = ctx.new_tensor(types::BF16, &[5120, 256]);
+    assert_eq!(w.cuda_device(), None);
+}

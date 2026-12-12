@@ -490,7 +490,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// CUDA, compute capability 9.0 only (H100, H200, GH200) with a binary built for sm_90a
     /// (CMAKE_CUDA_ARCHITECTURES=90a): W8A8 FP8 prompt matmuls (more than 64 tokens) on the
     /// Hopper GEMM (warpgroup MMA fed by the TMA, a warp-specialized pipeline of 128 x 128 tiles,
-    /// each 128-deep FP8 sum promoted to F32) instead of the mma.sync GEMM. UNTESTED ON HARDWARE:
+    /// each 128-deep FP8 sum promoted to F32) instead of the mma.sync GEMM, and dense BF16
+    /// prompt matmuls (more than 64 tokens) on its BF16 kernel (128 x 256 tiles) instead of
+    /// cuBLAS. UNTESTED ON HARDWARE:
     /// written and compiled without a Hopper GPU, never run or measured. The sums round in
     /// another order, so greedy text can differ from the default's. Elsewhere (other GPUs, a
     /// binary without sm_90a) it does nothing. Off by default.

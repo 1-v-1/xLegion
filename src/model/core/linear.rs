@@ -470,6 +470,10 @@ impl Linear {
             // Q4_0 prompt steps on a GB10 (Gemma 4 QAT): ggml's MMQ bits from a pipelined
             // int8-MMA tile loop without its I2F conversions.
             crate::model::q40_mm::mul_mat(ctx, w, x)
+        } else if crate::model::wgmma_gemm::takes_bf16(w, x) {
+            // BF16 weights in prompt steps on an H100/H200/GH200, opt-in (--hopper-gemm,
+            // untested on hardware): the wgmma GEMM instead of cuBLAS (#1215).
+            crate::model::wgmma_gemm::mul_mat_bf16(ctx, w, x)
         } else {
             let x = bf16_cast_joined(ctx, w, x).unwrap_or(x);
             let res = ctx.mul_mat(w, x);
