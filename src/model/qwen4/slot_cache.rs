@@ -1214,12 +1214,17 @@ static LOCAL: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 /// Feed one stats poll's blocks-in-use and the device range's blocks. Cheap arithmetic;
 /// a transition writes the pinned flag and says so once.
 pub(crate) fn poll_local(used: u64, cap: u64) {
-    if cap == 0 {
+    if cap == 0 || !active() {
+        // No device range, or no slot state at all (the cache off): nothing to idle.
         return;
     }
     let on = *LOCAL.lock().unwrap_or_else(|e| e.into_inner());
     let want = if on {
-        used * LOCAL_EXIT.1 >= cap * LOCAL_EXIT.0
+        // Stay on until the load grows past the exit mark; between the two marks the
+        // state holds. (The first cut asked the on-side the wrong question - "is the
+        // load above the exit mark" - which read a 60% load as both "turn on" and
+        // "turn off" and flipped every poll.)
+        used * LOCAL_EXIT.1 < cap * LOCAL_EXIT.0
     } else {
         used * LOCAL_ENTER.1 <= cap * LOCAL_ENTER.0
     };
