@@ -59,6 +59,7 @@ struct ReleaseRing {
     volatile unsigned long long drops;         // host-side: a full ring forced a flush
     volatile int flush_all;                    // set by the producer, drained by the resolve
     volatile int bypass;                       // host-set: the resolve keeps the window, pages nothing
+    volatile int local_only;                   // host-set: every block in use fits the device range (§4.10.23)
     volatile unsigned long long hot_mirror;    // the live hot-block count (every DECAY_EVERY calls)
     // The first broken invariant, with the ids, for the reporter to print once. 1: an entry
     // in a selection names a slot nobody claimed (a foreign state rewrote this table). 2: an
@@ -184,6 +185,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     __shared__ int sh_flush;
     __shared__ int sh_claims;   // step 3's claim count: copy_count ends up including refreshes
     __shared__ int sh_bypass;   // the host's auto-bypass flag, read once per call (§4.10.19)
+    __shared__ int sh_local;    // local-only: every block in use fits the device range (§4.10.23)
     __shared__ int sh_decay;    // this call halves the reuse heat and re-mirrors the hot count
     __shared__ unsigned sh_hot; // the hot-block count being gathered
 
@@ -193,6 +195,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     if (tid == 0) {
         sh_flush = s.ring->flush_all;
         sh_bypass = s.ring->bypass != 0;
+        sh_local = s.ring->local_only != 0;
         unsigned long long produce = s.ring->produce;
         while (s.ring->consumed < produce) {
             int id = s.ring->ids[(s.ring->consumed++) % ReleaseRing::R];
@@ -213,6 +216,15 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         for (long long i = tid; i < s.n_blocks; i += RT) s.residency[i] = -1;
         if (tid == 0) s.ring->flush_all = 0;
     }
+    __syncthreads();
+    // §4.10.23: local-only mode - every block in use lives in the device range, so the
+    // cache has nothing to claim and the walk, the marks and the clock all idle. The
+    // first call of the mode retires the stale mappings: a slot copy of a block that is
+    // device-backed now would otherwise answer with the bytes of an earlier write.
+    if (sh_local && s.meta[2] == 0) {
+        for (long long i = tid; i < s.n_blocks; i += RT) s.residency[i] = -1;
+    }
+    if (tid == 0) s.meta[2] = sh_local ? 1 : 0;
     __syncthreads();
     const int epoch = sh_epoch;
 
@@ -237,7 +249,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // step's dozens of written blocks cost nothing now. Bypassed, no walk runs to refresh
     // them and the attention still reads through the mapping, so the eager refresh stays.
     // The table is never written, so a span entry is a block id and needs no indirection.
-    for (int i = tid; i < n_seqs * nt; i += RT) {
+    for (int i = tid; i < (sh_local ? 0 : n_seqs * nt); i += RT) {
         int p = pos[i / nt] + i % nt;
         if (p < 0 || p / 64 >= tab_nb1) continue;
         long long cell = (long long)(i / nt) * tab_nb1 + p / 64;
@@ -284,7 +296,8 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // The auto-bypass (§4.10.19) skips the walk too: the window keeps what it holds, and
     // the probe intervals - the only ones that run with it live - supply the numbers to
     // judge by.
-    const long long walk_rows = n_tok > PROMPT_TOKENS || sh_bypass ? 0 : (long long)rows;
+    const long long walk_rows =
+        n_tok > PROMPT_TOKENS || sh_bypass || sh_local ? 0 : (long long)rows;
     const int cap = (int)sel_nb1 - 1;
     for (int i = tid; i < walk_rows * cap; i += RT) {
         int row = i / cap, slot = i % cap;
@@ -388,7 +401,7 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // 3. Victims and re-pointing targets, one thread's clock (the model's step 4): never a
     // slot the live table points at, never one this call handed out. The walk's claims are
     // few (a warm step has none), and the first cold step pays one thread over the window.
-    if (tid == 0) {
+    if (tid == 0 && !sh_local) {
         int nr = min(*s.refresh_count, s.copy_max);  // eager refreshes (bypass only)
         int nl = min(*s.lazy_count, s.copy_max - nr);  // lazy refreshes (§4.10.20)
         if (sh_bypass) {
@@ -623,7 +636,7 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
               cudaMalloc((void**)&s.lazy_list, copy_max * sizeof(int2)) == cudaSuccess &&
               cudaMalloc((void**)&s.lazy_count, 4) == cudaSuccess &&
               cudaMalloc((void**)&s.heat, n_blocks * 4) == cudaSuccess &&
-              cudaMalloc((void**)&s.meta, 8) == cudaSuccess &&
+              cudaMalloc((void**)&s.meta, 12) == cudaSuccess &&
               cudaMalloc((void**)&s.segs, n_segs * sizeof(Seg)) == cudaSuccess &&
               cudaHostAlloc((void**)&s.ring, sizeof(ReleaseRing), cudaHostAllocMapped) == cudaSuccess;
     ok = ok && cudaMemset(s.residency, 0xff, n_blocks * 4) == cudaSuccess &&
@@ -643,7 +656,7 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
          cudaMemset(s.refreshed_mark, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.lazy_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.heat, 0, n_blocks * 4) == cudaSuccess &&
-         cudaMemset(s.meta, 0, 8) == cudaSuccess;
+         cudaMemset(s.meta, 0, 12) == cudaSuccess;
     if (ok) {
         s.ring->produce = 0;
         s.ring->consumed = 0;
@@ -753,6 +766,13 @@ int legion_kv_slots_read(int dev, unsigned long long* ctl) {
 void legion_kv_slots_set_bypass(int on) {
     std::lock_guard<std::mutex> lock(g_mu);
     for (auto& kv : g_slots) kv.second.ring->bypass = on ? 1 : 0;
+}
+
+/// Local-only mode (§4.10.23): a pinned write to every state's ring; the next resolve
+/// launch reads it and idles the walk, the marks and the clock while it holds.
+void legion_kv_slots_set_local_only(int on) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (auto& kv : g_slots) kv.second.ring->local_only = on ? 1 : 0;
 }
 
 /// A device's live hot-block count (the resolve's decayed per-block heat, mirrored every

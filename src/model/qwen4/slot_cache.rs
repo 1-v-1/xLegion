@@ -1184,6 +1184,49 @@ pub(crate) fn bypassed() -> bool {
     BYPASS.lock().map_or(false, |st| st.on)
 }
 
+/// §4.10.23: local-only mode - the slot cache idles while every block in use fits the
+/// device range (the mode-0 shape on the same pool: the attention reads canonical blocks
+/// locally and the cache has nothing to claim). Hysteresis so a load hovering at the
+/// boundary flips once, not every poll: enter at 90% of the device blocks, leave at 95%.
+const LOCAL_ENTER: (u64, u64) = (9, 10);
+const LOCAL_EXIT: (u64, u64) = (19, 20);
+
+static LOCAL: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Feed one stats poll's blocks-in-use and the device range's blocks. Cheap arithmetic;
+/// a transition writes the pinned flag and says so once.
+pub(crate) fn poll_local(used: u64, cap: u64) {
+    if cap == 0 {
+        return;
+    }
+    let on = *LOCAL.lock().unwrap_or_else(|e| e.into_inner());
+    let want = if on {
+        used * LOCAL_EXIT.1 >= cap * LOCAL_EXIT.0
+    } else {
+        used * LOCAL_ENTER.1 <= cap * LOCAL_ENTER.0
+    };
+    if want == on {
+        return;
+    }
+    *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = want;
+    set_local_only(want);
+    tracing::info!(
+        blocks_in_use = used,
+        device_blocks = cap,
+        local_only = want,
+        "kv slot cache: local-only mode (the slot cache idles while every block fits the device range)"
+    );
+}
+
+#[cfg(feature = "cuda")]
+fn set_local_only(on: bool) {
+    // SAFETY: plain C; a pinned write the next resolve launch reads.
+    unsafe { legion_kv_slots_set_local_only(i32::from(on)) };
+}
+
+#[cfg(not(feature = "cuda"))]
+fn set_local_only(_on: bool) {}
+
 #[cfg(feature = "cuda")]
 fn apply_bypass(on: bool) {
     // SAFETY: plain C; a pinned write the next resolve launch reads.
@@ -1401,6 +1444,9 @@ unsafe extern "C" {
     /// reads it): 1 keeps the window - the drain and the write-through run, nothing is
     /// claimed, the clock stops.
     fn legion_kv_slots_set_bypass(on: i32);
+    /// Local-only mode (§4.10.23): a pinned write every state's ring; the next resolve
+    /// launch reads it and idles the walk, the marks and the clock while it holds.
+    fn legion_kv_slots_set_local_only(on: i32);
     /// A device's live hot-block count (the resolve's decaying per-block heat, the number
     /// above the bar, mirrored every decay period). Pinned read, no CUDA call.
     fn legion_kv_slots_hot(dev: i32) -> u64;

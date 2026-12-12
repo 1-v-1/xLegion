@@ -7872,6 +7872,12 @@ impl Worker {
                 s.waiting_classes = waiting.classes();
                 s.waiting_keys = waiting.waiting_keys();
                 s.kv_blocks_used = s.kv_blocks_total - self.pool.free_blocks();
+                // §4.10.23: the local-only controller - while every block in use fits the
+                // device range, the slot cache idles (the mode-0 shape on the same pool).
+                crate::model::qwen4::slot_cache::poll_local(
+                    s.kv_blocks_used as u64,
+                    self.exec.kv_device_blocks() as u64,
+                );
                 if let Some((w, c)) = slot_stats {
                     s.kv_slot_window = w;
                     s.kv_slot_hits = c.hits;

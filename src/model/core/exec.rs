@@ -721,6 +721,9 @@ pub struct Executor {
     kv_slots_top_k: usize,
     /// The largest per-step prompt token count the window can see: the write spans' bound.
     kv_slots_prompt_tokens: usize,
+    /// The narrowest stage's device-range blocks (§4.10.23): what the local-only
+    /// controller compares the blocks-in-use against. [`Self::kv_device_blocks`].
+    kv_device_blocks: usize,
     /// Layers whose outputs every step returns ([`Self::capture_hidden`]).
     hidden: Vec<usize>,
     /// A captured-rows vector handed back for the next step's copy ([`Self::recycle_rows`]).
@@ -1079,6 +1082,7 @@ impl Executor {
             kv_slots_seqs: 0,
             kv_slots_top_k: 0,
             kv_slots_prompt_tokens: 0,
+            kv_device_blocks: 0,
             hidden: Vec::new(),
             spare_rows: rows_out::Spare::default(),
             mtp_kv: None,
@@ -1542,7 +1546,17 @@ impl Executor {
     pub fn set_kv_tiers(&mut self, tiers: Vec<Option<KvTier>>) {
         let stage = tiers.iter().flatten().map(|t| t.stage_blocks).max();
         self.model.set_kv_stage_blocks(stage.unwrap_or(0));
+        // §4.10.23: the local-only controller compares the blocks-in-use against the
+        // narrowest stage's device range - the one every stage must fit under.
+        self.kv_device_blocks =
+            tiers.iter().flatten().map(|t| t.hbm_blocks).min().unwrap_or(0);
         self.kv_tiers = tiers;
+    }
+
+    /// The narrowest stage's device-range blocks (§4.10.23), for the local-only
+    /// controller's hysteresis. 0 without tiers: the controller idles then.
+    pub fn kv_device_blocks(&self) -> usize {
+        self.kv_device_blocks
     }
 
     /// Puts the stages' KV pools (the MTP head's own with the last stage's) in the buffer

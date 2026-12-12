@@ -404,6 +404,26 @@ resolve 的 claim（已有内核）。
 代价照单全收（用户已确认）：模式 1 的写不再本地（coherent NVLink 上便宜）、首触要拷、
 切换要搬数据（第二刀起逐刀缓解）。
 
+### 4.10.23 第二刀：local-only 模式（2026-12-13）
+
+§4.10.22 的第二刀：装得下时缓存整段空转，即 Strata "a context of N cells or fewer is
+not streamed" 的行为版，跑在同一套池子上、不重建图。
+
+- 内核（`kv_slots.cu`）：环上新增 `local_only`（host 写、pinned）。resolve 的 phase 0
+  读它存进 `sh_local`；`meta[2]` 记上一帧的 flag 做边沿检测——**进入的那一帧**先把
+  `residency` 全清 -1（旧槽复印件作废，读回落到本地正本；不清的话一个"现在在显存、
+  之前进过槽"的块会读到旧字节），此后写标记、walk、时钟全部空转（phase 1 循环 0 次、
+  `walk_rows = 0`、phase 3 加 `!sh_local` 守卫），copy/verify 因计数 0 自然早退。
+  退出帧只清 `meta[2]`：槽已是空的，下一步直接恢复正常 claim。
+- host（`slot_cache.rs`）：`poll_local(used, cap)` 搭在 stats 轮询上，滞回进 90% /
+  出 95%（blocks-in-use 对设备段块数），转换时写 pinned flag 并打一条 info。
+- 接线（`exec.rs`）：`kv_device_blocks` = 各 stage 设备段块数的最小值（每个 stage 都
+  要满足的那条线），`set_kv_tiers` 时更新；`lm.rs` 在 kv_blocks_used 更新后喂控制器。
+
+代价：进入模式的那一帧一次全清（w 级 memset，一次）；模式期间每层每步仍有一次
+resolve 发射（单 block、读一个 flag 即退）——**零工作，非零发射**。发射税要不要也免，
+留给第四刀的图重建或旁路合并处理。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，
