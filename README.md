@@ -404,7 +404,8 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 ## Build
 
 ```sh
-git submodule update --init third_party/ggml
+git clone --recursive https://github.com/eelgaev/Legion.git
+cd Legion
 cargo build --release                          # CPU ggml
 CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda  # GB10; 120 = RTX 50, 70 = V100
 ```
