@@ -1,4 +1,7 @@
-use super::{FOLD_MIN_TOKENS, fold_min, grid_take, grid_take_folded, router_miss};
+use super::{
+    BIG_STEP, FOLD_MIN_TOKENS, big_steps_default, first_take, fold_min, grid_take,
+    grid_take_folded, next_chunk_len, router_miss,
+};
 
 /// The chunk ends of a `prompt`-token prompt in steps of `step` tokens on `grid`, folding last
 /// parts of `fold` tokens or more.
@@ -187,4 +190,126 @@ fn every_rank_must_take_the_router_kernel() {
         fold(None, &[(1, None), (2, None), (3, None)]),
         (FOLD_MIN_TOKENS, None)
     );
+}
+
+#[test]
+fn big_steps_default_only_for_a_qwen4exp_moe_alone_on_an_integrated_gpu() {
+    let q = Some("qwen4exp");
+    assert!(big_steps_default(q, 256, true, 1, 1, false));
+    // A discrete GPU, a dense model, another architecture.
+    assert!(!big_steps_default(q, 256, false, 1, 1, false));
+    assert!(!big_steps_default(q, 0, true, 1, 1, false));
+    assert!(!big_steps_default(
+        Some("qwen35moe"),
+        256,
+        true,
+        1,
+        1,
+        false
+    ));
+    assert!(!big_steps_default(None, 256, true, 1, 1, false));
+    // Split over GPUs or machines.
+    assert!(!big_steps_default(q, 256, true, 2, 1, false));
+    assert!(!big_steps_default(q, 256, true, 1, 2, false));
+    assert!(!big_steps_default(q, 256, true, 1, 1, true));
+}
+
+#[test]
+fn big_steps_cut_prompts_where_the_default_steps_do() {
+    // 32,730 tokens: 4,096 x 7 + 4,058 in default steps; 16,384 + 16,346 on the grid with the
+    // fold (12,288 cells + a 4,058 last part).
+    let grid = crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED;
+    assert_eq!(
+        grid_take_folded(BIG_STEP, grid, FOLD_MIN_TOKENS, false),
+        BIG_STEP
+    );
+    assert_eq!(
+        grid_take_folded(16_346, grid, FOLD_MIN_TOKENS, true),
+        16_346
+    );
+    // 8,253: 8,192, then the 61 alone, as 4,096 + 4,096 + 61.
+    assert_eq!(grid_take_folded(8_253, grid, FOLD_MIN_TOKENS, true), 8_192);
+}
+
+/// [`ends_folded`] with the first-cell cap: the first chunk takes at most `first` tokens.
+fn ends_first(prompt: usize, step: usize, grid: usize, fold: usize, first: usize) -> Vec<usize> {
+    let (mut at, mut out) = (0, Vec::new());
+    while at < prompt {
+        let len = first_take(step, first, at > 0).min(prompt - at);
+        at += grid_take_folded(len, grid, fold, at + len == prompt);
+        out.push(at);
+    }
+    out
+}
+
+#[test]
+fn first_take_caps_only_a_prompts_first_chunk() {
+    assert_eq!(first_take(BIG_STEP, 4096, false), 4096);
+    assert_eq!(first_take(BIG_STEP, 4096, true), BIG_STEP);
+    assert_eq!(first_take(1000, 4096, false), 1000);
+    // Off: the room as it is.
+    assert_eq!(first_take(BIG_STEP, 0, false), BIG_STEP);
+}
+
+#[test]
+fn first_cell_cuts_stay_on_the_default_steps_cuts() {
+    let (grid, fold) = (
+        crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED,
+        FOLD_MIN_TOKENS,
+    );
+    // 8,253 tokens: as the 4,096-token steps cut it.
+    assert_eq!(
+        ends_first(8_253, BIG_STEP, grid, fold, grid),
+        ends(8_253, grid, grid)
+    );
+    assert_eq!(
+        ends_first(8_253, BIG_STEP, grid, fold, grid),
+        vec![4_096, 8_192, 8_253]
+    );
+    // 32,730: one cell, then 16,384, then the rest with its 4,058-token last part.
+    assert_eq!(
+        ends_first(32_730, BIG_STEP, grid, fold, grid),
+        vec![4_096, 20_480, 32_730]
+    );
+    // Every end is a default step's end, or the prompt's end.
+    for prompt in [1_972, 4_096, 12_000, 32_730, 122_217] {
+        let def = ends(prompt, grid, grid);
+        for end in ends_first(prompt, BIG_STEP, grid, fold, grid) {
+            assert!(end % grid == 0 || end == prompt || def.contains(&end));
+        }
+    }
+}
+
+#[test]
+fn next_chunk_reads_ahead_a_whole_step_after_the_first_cell() {
+    assert_eq!(next_chunk_len(4096, BIG_STEP, 4096), BIG_STEP);
+    assert_eq!(next_chunk_len(BIG_STEP, BIG_STEP, 4096), BIG_STEP);
+    // Without the cap: the chunk's own length, as before.
+    assert_eq!(next_chunk_len(4096, BIG_STEP, 0), 4096);
+    assert_eq!(next_chunk_len(1024, 4096, 0), 1024);
+}
+
+#[test]
+fn ranks_must_share_the_router_cell() {
+    use super::same_router_cell;
+    assert!(same_router_cell(1, 0, 0).is_ok());
+    assert!(same_router_cell(1, 4096, 4096).is_ok());
+    let e = same_router_cell(2, 8192, 4096).unwrap_err();
+    assert!(e.contains("rank 2") && e.contains("8192") && e.contains("4096"));
+    assert!(same_router_cell(1, 0, 4096).is_err());
+}
+
+#[test]
+fn shared_steps_keep_the_default_step() {
+    use super::shared_step_cap;
+    let cell = crate::engine::lm::MAX_BATCH_TOKENS_INTEGRATED;
+    // A prompt alone: the big step.
+    assert_eq!(shared_step_cap(BIG_STEP, cell, false), BIG_STEP);
+    // Beside decoding rows or other prompts: one cell, as the default steps; 8 decoding rows
+    // then leave a prompt 4,088 tokens, as before.
+    assert_eq!(shared_step_cap(BIG_STEP, cell, true), cell);
+    assert_eq!(shared_step_cap(BIG_STEP, cell, true) - 8, 4_088);
+    assert_eq!(shared_step_cap(usize::MAX, cell, true), cell);
+    // Without the big steps' default: as it is.
+    assert_eq!(shared_step_cap(BIG_STEP, 0, true), BIG_STEP);
 }

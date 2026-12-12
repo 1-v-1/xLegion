@@ -478,7 +478,14 @@ pub(super) fn lead(
         Ok(Reply::Hello {
             n_blocks,
             router_miss,
+            router_cell,
         }) => {
+            super::grid::same_router_cell(
+                to,
+                router_cell,
+                crate::model::core::router_cells::cell(),
+            )
+            .map_err(device)?;
             *blocks = (*blocks).min(n_blocks as usize);
             misses.push((to, router_miss));
             Ok(())
@@ -921,7 +928,8 @@ fn handle(
             // routers take Legion's kernel (#1183).
             Reply::Hello {
                 n_blocks: n as u32,
-                router_miss: exec.model().legion_router_miss(),
+                router_miss: exec.model().grid_router_miss(),
+                router_cell: crate::model::core::router_cells::cell() as u32,
             }
         }
         Request::TpStep {

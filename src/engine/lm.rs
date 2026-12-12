@@ -1459,6 +1459,14 @@ pub struct LmConfig {
     /// part past them runs alone, as in steps of this size (`--prompt-step-grid`, [`grid`]); 0
     /// for none (the default).
     pub prompt_grid: usize,
+    /// None of `max_batch_tokens`, `prefill_chunk` and `prompt_grid` was given (the serve
+    /// defaults): the loader may take [`grid::BIG_STEP`]-token steps on a
+    /// [`MAX_BATCH_TOKENS_INTEGRATED`] grid where they keep the default steps' bits
+    /// ([`grid::big_steps_default`], #1375).
+    pub prompt_steps_auto: bool,
+    /// A prompt's first chunk takes at most this many tokens ([`grid::first_take`]; 0: no
+    /// cap). Set by [`grid::big_steps_default`]: one grid cell.
+    pub prompt_first_cell: usize,
     /// With sliding-window rings: the most prompt tokens a sequence takes per step (its rings
     /// hold the window plus one step). `None`: `max_batch_tokens` on a GPU sharing memory with
     /// the host (GB10: room for the bigger rings, and whole steps prefill faster), else
@@ -1924,6 +1932,8 @@ impl LmConfig {
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
             prompt_grid: 0,
+            prompt_steps_auto: false,
+            prompt_first_cell: 0,
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
@@ -4486,6 +4496,31 @@ impl LmEngine {
             None => None,
         };
         let id = model_id(&cfg, &gguf);
+        // Bigger prompt steps on the default steps' grid where they keep those steps' bits
+        // (#1375): `--max-batch-tokens`, `--prefill-chunk` or `--prompt-step-grid` keep theirs.
+        if cfg.prompt_steps_auto
+            && grid::big_steps_default(
+                gguf.architecture().as_deref(),
+                crate::model::core::Hparams::from_gguf(&gguf)?.n_expert,
+                matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu(),
+                cfg.gpus,
+                cfg.tp,
+                cfg.node.is_some() || cfg.tp_net.is_some() || cfg.tp_pair.is_some(),
+            )
+        {
+            cfg.max_batch_tokens = grid::BIG_STEP;
+            cfg.prefill_chunk = grid::BIG_STEP;
+            cfg.prompt_grid = MAX_BATCH_TOKENS_INTEGRATED;
+            cfg.prompt_first_cell = MAX_BATCH_TOKENS_INTEGRATED;
+            crate::model::core::set_router_cell(cfg.prompt_grid);
+            tracing::info!(
+                max_batch_tokens = cfg.max_batch_tokens,
+                grid = cfg.prompt_grid,
+                first_chunk = cfg.prompt_first_cell,
+                "prompt steps: bigger steps on the default steps' grid, the same output \
+                 (--max-batch-tokens / --prompt-step-grid choose)"
+            );
+        }
 
         let layout = layout::Layout::plan(&cfg, &gguf)?;
         // A GPU this binary has no code of its architecture for fails here, before any weight
@@ -6522,7 +6557,14 @@ impl LmEngine {
                 Ok(crate::node::Reply::Hello {
                     n_blocks,
                     router_miss,
+                    router_cell,
                 }) => {
+                    grid::same_router_cell(
+                        1,
+                        router_cell,
+                        crate::model::core::router_cells::cell(),
+                    )
+                    .map_err(LoadError::Device)?;
                     peer_router_miss.push((1, router_miss));
                     n_blocks as usize
                 }
@@ -6783,10 +6825,11 @@ impl LmEngine {
         };
         exec.set_tier_passes(tier_step.is_some());
         // The grid's fold (#1183) only where every MoE router's prompt-step logits come from
-        // Legion's kernel (`--legion-router`): the cuBLAS ones depend on the step's size. Over
-        // machines, the other ranks' routers too (their hellos said).
+        // Legion's kernel (`--legion-router`) or from cuBLAS per grid cell (#1375): one cuBLAS
+        // matmul over a whole step depends on the step's size. Over machines, the other ranks'
+        // routers too (their hellos said).
         let router_miss = (cfg.prompt_grid > 0)
-            .then(|| grid::router_miss(exec.model().legion_router_miss(), &peer_router_miss))
+            .then(|| grid::router_miss(exec.model().grid_router_miss(), &peer_router_miss))
             .flatten();
         let prompt_grid_fold = grid::fold_min(cfg.prompt_grid > 0 && router_miss.is_none());
         if prompt_grid_fold > 0 {
@@ -6794,7 +6837,8 @@ impl LmEngine {
                 grid = cfg.prompt_grid,
                 fold = prompt_grid_fold,
                 "prompt steps: a prompt's last part of `fold` tokens or more past the grid's \
-                 cells runs in their step (Legion's router kernel on every main-pass MoE layer)"
+                 cells runs in their step (every main-pass MoE router gives a token the same bits in \
+                 any step)"
             );
         } else if let Some(why) = router_miss.filter(|_| crate::model::core::legion_router_on()) {
             tracing::info!(
@@ -6882,6 +6926,7 @@ impl LmEngine {
             prefill_even: cfg.prefill_even,
             prompt_grid: cfg.prompt_grid,
             prompt_grid_fold,
+            prompt_first_cell: cfg.prompt_first_cell,
             ring_step,
             image_step,
             max_ctx: cfg.ctx_size,
@@ -7352,6 +7397,8 @@ struct Worker {
     /// On [`Self::prompt_grid`]: a prompt's last part of at least this many tokens past the
     /// whole cells runs in their step ([`grid::fold_min`]; 0: never).
     prompt_grid_fold: usize,
+    /// [`LmConfig::prompt_first_cell`].
+    prompt_first_cell: usize,
     /// With rings: the most prompt tokens a sequence takes per step ([`LmConfig::ring_step`]).
     ring_step: usize,
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
@@ -7556,6 +7603,8 @@ struct Seq<'t> {
     resuming: bool,
     /// A prompt chunk the MTP head has yet to take in ([`DeferredTakeIn`]).
     take_in: Option<DeferredTakeIn>,
+    /// A step took a chunk of its prompt ([`grid::first_take`]).
+    stepped: bool,
 }
 
 impl Seq<'_> {
@@ -8010,6 +8059,7 @@ impl Worker {
             need,
             resuming: false,
             take_in: None,
+            stepped: false,
             prompt: job.prompt,
             media: job.media,
         };
@@ -9136,10 +9186,19 @@ impl Worker {
         // A prompt's next chunk: its n-gram table rows are read (from the SSD with
         // `--ngram-io direct`) while this step computes; this step's fill does not wait for
         // them (#1183).
+        // After a first chunk of one cell ([`grid::first_take`]): a whole step's.
+        // Steps shared with decoding rows or other prompts stay one cell
+        // ([`grid::shared_step_cap`]).
+        let next_chunk = grid::shared_step_cap(
+            self.max_batch_tokens.min(self.prefill_chunk),
+            self.prompt_first_cell,
+            !(decoding.is_empty() && prefilling.len() == 1),
+        );
         for &(i, len) in &plan.chunks {
             let s = &prefilling[i];
             let end = s.n_past + len;
-            let next = &s.prompt[end..(end + len).min(s.prompt.len())];
+            let ahead = grid::next_chunk_len(len, next_chunk, self.prompt_first_cell);
+            let next = &s.prompt[end..(end + ahead).min(s.prompt.len())];
             if !next.is_empty() {
                 self.exec
                     .model()
@@ -9155,7 +9214,8 @@ impl Worker {
             [(i, len)] if decoding.is_empty() => {
                 let s = &prefilling[i];
                 let end = s.n_past + len;
-                let tokens = len.min(s.prompt.len() - end);
+                let tokens = grid::next_chunk_len(len, next_chunk, self.prompt_first_cell)
+                    .min(s.prompt.len() - end);
                 // `--prompt-step-grid` cuts it as the step will (`plan_step`).
                 let grid = if self.prefill_even {
                     0
@@ -9470,6 +9530,11 @@ impl Worker {
         } else {
             self.max_batch_tokens
         };
+        // The big steps' default (#1375) is for a prompt alone in its step: a step with
+        // decoding rows or other prompts keeps the default step's size (one grid cell), so it
+        // cuts its prompts where the default steps do.
+        let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
+        let max_batch = grid::shared_step_cap(max_batch, self.prompt_first_cell, shared_step);
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -9521,6 +9586,7 @@ impl Worker {
         } else {
             self.prefill_chunk
         };
+        let chunk = grid::shared_step_cap(chunk, self.prompt_first_cell, shared_step);
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
         if self.slo.is_some() {
             budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
@@ -9542,6 +9608,8 @@ impl Worker {
             }
             // The most this step can hold of the prompt (the batch, rings and riders allow it).
             let room = take;
+            // A prompt's first chunk: one grid cell under the big steps' default (#1375).
+            let take = grid::first_take(take, self.prompt_first_cell, seq.stepped);
             let take = if self.prefill_even || tier_pass {
                 even::even_take(
                     seq.prompt.len() - seq.n_past,
@@ -9575,6 +9643,7 @@ impl Worker {
                 continue;
             }
             self.grow(seq, end)?;
+            seq.stepped = true;
             budget = budget.saturating_sub(len);
             // A lead of at most a micro-chunk runs in one graph with the riders: they share it.
             if !chunks.is_empty() || len <= micro {

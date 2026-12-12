@@ -109,7 +109,9 @@ pub mod route_rec;
 pub use legion_router::{on as legion_router_on, set_legion_router};
 pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
+pub mod router_cells;
 pub(crate) mod router_mv;
+pub use router_cells::set_router_cell;
 pub use router_mv::set_router_mv;
 pub(crate) mod mmvq_glu;
 pub use mmvq_glu::set_mmvq_glu;
@@ -2542,6 +2544,44 @@ impl Model {
             };
             legion_router::weight_miss(b).map(|why| format!("layer {il}: {why}"))
         })
+    }
+
+    /// Why a main-pass MoE router's prompt-step logits can depend on the step's size, which
+    /// keeps `--prompt-step-grid`'s fold off; `None` where none can: every router takes
+    /// Legion's kernel ([`Self::legion_router_miss`]), or a grid is set
+    /// ([`router_cells::set_router_cell`]) and every router is a plain F32 or BF16 weight,
+    /// whose cuBLAS matmuls then run per grid cell (#1375; a last part past the cells as a
+    /// step of its own tokens would).
+    pub fn grid_router_miss(&self) -> Option<String> {
+        let why = self.legion_router_miss()?;
+        if router_cells::cell() == 0 {
+            return Some(why);
+        }
+        let layers: Vec<usize> = self
+            .weights
+            .tensors()
+            .filter_map(|t| {
+                let name = t.name();
+                let il = name
+                    .strip_prefix("blk.")?
+                    .strip_suffix(router_bf16::ROUTER)?;
+                il.parse().ok()
+            })
+            .filter(|&il| il < self.hp.n_layer)
+            .collect();
+        if layers.is_empty() {
+            return Some(why);
+        }
+        let cells_miss =
+            layers
+                .into_iter()
+                .find_map(|il| match self.plain_weight(il, "ffn_gate_inp.weight") {
+                    Some(w) if w.ty() == types::F32 || w.ty() == types::BF16 => None,
+                    _ => Some(format!(
+                        "layer {il}: the router is not a plain F32 or BF16 weight"
+                    )),
+                });
+        cells_miss.map(|c| format!("{why}; {c}"))
     }
 
     /// The routers' BF16 copies ([`Self::router_bf16`]), made on first use.
@@ -5565,7 +5605,21 @@ impl Model {
                         .filter(|&b| legion_router::takes(b, h))
                     {
                         Some(b) => (legion_router::mul_mat(ctx, b, h), None),
-                        None => (self.lmm_q(ctx, il, "ffn_gate_inp.weight", h, hq)?, None),
+                        // On a `--prompt-step-grid`, once per grid cell (#1375): a cell's
+                        // logits then have a grid-sized step's bits.
+                        None => {
+                            let name = "ffn_gate_inp.weight";
+                            let q8 = hq.is_some_and(|q| {
+                                self.plain_weight(il, name).is_some_and(|w| q.takes(w))
+                            });
+                            if q8 {
+                                (self.lmm_q(ctx, il, name, h, hq)?, None)
+                            } else {
+                                let l =
+                                    router_cells::mul_mat(ctx, h, |x| self.lmm(ctx, il, name, x))?;
+                                (l, None)
+                            }
+                        }
                     },
                 },
             },
