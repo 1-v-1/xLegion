@@ -118,7 +118,7 @@ struct Slots {
     int32_t* heat = nullptr;           // (n_blocks) per-block reuse heat (§4.10.19)
     Seg* segs = nullptr;               // (n_segs) the copy targets
     Seg* slot_segs = nullptr;          // (n_segs) the slot pool's destination bases (§4.10.22)
-    uintptr_t slot_pool = 0;           // the one device allocation the slot pool lives in
+    void* slot_pool = nullptr;         // the one device allocation the slot pool lives in
     int n_segs = 0;
     int copy_max = 0;          // the claim list's cap (the caller bounds it per graph)
     long long copy_stride = 0; // bytes one copy CTA moves per segment
@@ -668,17 +668,17 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
         // stay canonical blocks and nothing is reserved for the cache.
         unsigned long long total = 0;
         for (int i = 0; i < n_segs; i++) total += (unsigned long long) w * segs[i].bytes;
-        cudaMalloc((void**)&s.slot_pool, total);
+        cudaMalloc(&s.slot_pool, total);
         std::vector<Seg> sd(n_segs);
         unsigned long long off = 0;
         for (int i = 0; i < n_segs; i++) {
-            sd[i].base = s.slot_pool + off;
+            sd[i].base = (uintptr_t)s.slot_pool + off;
             sd[i].bytes = segs[i].bytes;
             off += (unsigned long long) w * segs[i].bytes;
         }
         cudaMalloc((void**)&s.slot_segs, n_segs * sizeof(Seg));
         cudaMemcpy(s.slot_segs, sd.data(), n_segs * sizeof(Seg), cudaMemcpyHostToDevice);
-        ok = s.slot_pool != 0 && s.slot_segs != nullptr;
+        ok = s.slot_pool != nullptr && s.slot_segs != nullptr;
         cudaMemcpy(s.segs, segs, n_segs * sizeof(Seg), cudaMemcpyHostToDevice);
         std::lock_guard<std::mutex> lock(g_mu);
         Slots& into = g_slots[dev];
