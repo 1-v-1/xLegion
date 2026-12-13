@@ -358,6 +358,9 @@ pub(super) struct MtpDrafter {
     /// The head confidence below which a sequence stops drafting (`--spec-p-min`, or what the
     /// depth policy lowers it to, [`Self::set_p_min`]).
     p_min: f32,
+    /// [`Self::p_min`] for a sequence's first draft of a round drafted here, pass by pass
+    /// ([`Self::set_first_p_min`]; the chained and remote rounds keep `p_min`).
+    first_p_min: f32,
     /// Per sequence: the target's residual at its last position taken in.
     pending: HashMap<SeqId, Vec<f32>>,
     /// The sequences with images: the head embeds their image rows and places every position
@@ -372,14 +375,22 @@ impl MtpDrafter {
     pub(super) fn new(p_min: f32) -> Self {
         Self {
             p_min,
+            first_p_min: p_min,
             pending: HashMap::new(),
             media: HashMap::new(),
             verify_rows: 0,
         }
     }
 
+    /// Sets the floor of every draft, the first included ([`Self::set_first_p_min`]).
     pub(super) fn set_p_min(&mut self, p_min: f32) {
         self.p_min = p_min;
+        self.first_p_min = p_min;
+    }
+
+    /// The floor of a sequence's first draft (after [`Self::set_p_min`]).
+    pub(super) fn set_first_p_min(&mut self, p_min: f32) {
+        self.first_p_min = p_min;
     }
 
     /// The rows a sequence feeds the verify step after the next round (its bonus token, its
@@ -663,7 +674,7 @@ impl MtpDrafter {
                 continue;
             }
             let k = out_row[i];
-            if out.pmax[k] >= self.p_min {
+            if out.pmax[k] >= self.first_p_min {
                 r.out.tokens.push(out.argmax[k]);
                 r.out.confidence.push(out.pmax[k]);
                 Self::prefetch_rows(exec, r);

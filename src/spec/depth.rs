@@ -67,7 +67,9 @@
 //! read their own experts (an RTX 4090 with Qwen4-35B-A3B: 6.3 ms for one row, +1.2-1.5 ms per
 //! row), drafting on at low confidence cost more than it gained (#1371).
 
+use crate::spec::SeqId;
 use crate::spec::adaptive::MAX_GAIN_DEPTH;
+use std::time::Instant;
 
 /// Relative weight of a new sample in the step and pass averages.
 const EWMA: f64 = 0.2;
@@ -82,6 +84,9 @@ pub const HYSTERESIS: f64 = 1.02;
 const BLOCK_CLIMB: f64 = 1.01;
 /// Depth before anything is measured.
 const FIRST_DEPTH: usize = 2;
+/// A MTP head's first depth for a batch of several sequences it has not chosen for yet
+/// ([`DepthModel::choose`]).
+const BATCH_FIRST_DEPTH: usize = 1;
 /// Most a sample counts above the mean (see [`Mean::add`]).
 const SPIKE: f64 = 1.25;
 /// Lowest head confidence [`DepthModel::confidence_floor`] lets a draft through at.
@@ -179,6 +184,105 @@ impl DraftLength {
             sum += p;
         }
         sum
+    }
+}
+
+/// Per chain judged under a cap of at least `j`, the weight [`FullChains`] keeps of what it knew.
+const FULL_DECAY: f32 = 0.95;
+/// Chains (decayed) judged under a cap of at least the current depth before a MTP head's depth
+/// may climb past it ([`DepthModel::climb_pays`]).
+const CLIMB_MIN_CHAINS: f32 = 4.0;
+/// What a sequence drafting alone keeps of the chains of the sequence that drafted alone
+/// before it ([`DepthModel::one_sequence`]).
+const NEW_SEQUENCE_KEEP: f32 = 0.25;
+/// Weight of a new chain in one sequence's averages per cap ([`SoloCap`]): about its last 8.
+const SOLO_EWMA: f32 = 0.125;
+/// Chains (decayed) one sequence ran under a cap before their measured price may take its depth
+/// below that cap ([`DepthModel::held`]).
+const HOLD_MIN_CHAINS: f32 = 8.0;
+/// Chains (decayed) one sequence ran under its current cap before a climb from it is priced
+/// from them ([`DepthModel::climb_pays`]); fewer: no climb yet.
+const SOLO_MIN_CHAINS: f32 = 4.0;
+/// Choices a batch of several sequences runs at a depth before it probes the depth above, while
+/// its chains under a cap that allows the further draft are not measured yet
+/// ([`DepthModel::choose`]).
+const EARLY_PROBE: usize = 4;
+
+/// How often the head's chain was accepted through draft `j` (index `j`, 1 up), over the chains
+/// judged under a cap of at least `j`: the share of steps that a cap of `j` would have filled,
+/// and so the most a cap of `j + 1` could add per sequence. Measured only, no prior.
+#[derive(Debug, Clone, Default)]
+struct FullChains {
+    hits: [f32; MAX_GAIN_DEPTH + 1],
+    tries: [f32; MAX_GAIN_DEPTH + 1],
+    /// Of the chains in `tries[j]`, those accepted through draft `j - 1` (the ones draft `j`
+    /// was judged in).
+    reach: [f32; MAX_GAIN_DEPTH + 1],
+    /// Whether any chain was judged.
+    any: bool,
+}
+
+impl FullChains {
+    fn record(&mut self, cap: usize, accepted: usize) {
+        self.any |= cap > 0;
+        for j in 1..=cap.min(MAX_GAIN_DEPTH) {
+            self.hits[j] = FULL_DECAY * self.hits[j] + f32::from(u8::from(accepted >= j));
+            self.reach[j] = FULL_DECAY * self.reach[j] + f32::from(u8::from(accepted + 1 >= j));
+            self.tries[j] = FULL_DECAY * self.tries[j] + 1.0;
+        }
+    }
+
+    /// Keeps `keep` of every count: older chains weigh less than the ones that come next.
+    fn scale(&mut self, keep: f32) {
+        for counts in [&mut self.hits, &mut self.reach, &mut self.tries] {
+            for c in counts.iter_mut() {
+                *c *= keep;
+            }
+        }
+    }
+
+    /// The share of chains accepted through draft `j`, once [`CLIMB_MIN_CHAINS`] were judged.
+    fn share(&self, j: usize) -> Option<f32> {
+        let j = j.min(MAX_GAIN_DEPTH);
+        (self.tries[j] >= CLIMB_MIN_CHAINS).then(|| self.hits[j] / self.tries[j])
+    }
+
+    /// How often draft `j` was accepted where every draft before it was, once
+    /// [`CLIMB_MIN_CHAINS`] chains were judged under a cap of at least `j` (1 where none of
+    /// them reached it).
+    fn next_rate(&self, j: usize) -> Option<f32> {
+        let j = j.min(MAX_GAIN_DEPTH);
+        (self.tries[j] >= CLIMB_MIN_CHAINS).then(|| {
+            if self.reach[j] > 0.0 {
+                self.hits[j] / self.reach[j]
+            } else {
+                1.0
+            }
+        })
+    }
+}
+
+/// One sequence's chains judged under one cap `k`: their count (decayed as [`FullChains`]), and
+/// over about the last 8 ([`SOLO_EWMA`]) the tokens a step gained, what it would have gained
+/// under a cap of `k - 1` (the same chains cut a draft shorter), and the share accepted
+/// through all `k` drafts.
+#[derive(Debug, Clone, Copy, Default)]
+struct SoloCap {
+    n: f32,
+    tokens: f32,
+    less: f32,
+    full: f32,
+}
+
+impl SoloCap {
+    fn record(&mut self, cap: usize, accepted: usize) {
+        self.n = FULL_DECAY * self.n + 1.0;
+        let w = (1.0 / self.n).max(SOLO_EWMA);
+        let gained = (1 + accepted) as f32;
+        let less = (1 + accepted.min(cap - 1)) as f32;
+        self.tokens += w * (gained - self.tokens);
+        self.less += w * (less - self.less);
+        self.full += w * (f32::from(u8::from(accepted >= cap)) - self.full);
     }
 }
 
@@ -307,6 +411,9 @@ pub struct DepthModel {
     active: usize,
     /// The last depth chosen by throughput (not a probe).
     current: Option<usize>,
+    /// A MTP head's last depth chosen by throughput per batch size (index: sequences), which
+    /// [`Self::choose`] starts from when the batch changes size.
+    by_batch: Vec<Option<usize>>,
     /// The first depth or the depth just climbed to, and the verify shape (rows) it was chosen
     /// for: if that shape's only timing is the step just taken (which built its graph), it is
     /// chosen once more. For a block drafter, also a probe (the third field: always once more),
@@ -318,10 +425,51 @@ pub struct DepthModel {
     switched: bool,
     choices: usize,
     calibration: Calibration,
+    /// [`Calibration`] of the head's first drafts alone ([`Self::first_floor`]).
+    first: Calibration,
     /// Verify steps run only as many rows as their longest draft (`--spec-pad-longest`): a
     /// further draft is priced as a whole row of the step ([`Self::pad_longest`]).
     pad_longest: bool,
     length: DraftLength,
+    /// The head's chains accepted through each draft ([`Self::climb_pays`]): in steps of one
+    /// sequence, and in steps of several.
+    full: FullChains,
+    full_batch: FullChains,
+    /// The chains of the sequence drafting alone by the cap they ran under (index: cap), which
+    /// price its depth ([`Self::climb_pays`], [`Self::held`]).
+    solo: [SoloCap; MAX_GAIN_DEPTH + 1],
+    /// The chains the sequence drafting alone judged itself under a cap of at least `j` (index
+    /// `j`, not decayed): the rate of a further draft ([`FullChains::next_rate`]) prices its
+    /// climbs once [`SOLO_MIN_CHAINS`] are in.
+    own: [f32; MAX_GAIN_DEPTH + 1],
+    /// Of the chains in `own[j]`, those accepted through draft `j` and those accepted through
+    /// draft `j - 1` (not decayed): the sequence's own rate of a further draft
+    /// ([`Self::own_rate`]).
+    own_hits: [f32; MAX_GAIN_DEPTH + 1],
+    own_reach: [f32; MAX_GAIN_DEPTH + 1],
+    /// The sequences of the last [`Self::choose`]: the batch the drafts recorded next were
+    /// made for.
+    batch: usize,
+    /// The sequence that last drafted alone ([`Self::one_sequence`]): `full` holds its chains.
+    single: Option<SeqId>,
+    /// Choices since a batch of several sequences last changed size or depth or probed up
+    /// ([`Self::choose`]).
+    since_up: usize,
+    /// A MTP head's last choice for one sequence (its depth), whose cycle the next
+    /// [`Self::record_cycle`] times, and the rows of the target step since then.
+    cycle_of: Option<usize>,
+    stepped: Option<usize>,
+    /// The depth of the last choice for one sequence drafting alone.
+    solo_last: Option<usize>,
+    /// Whether the step before the last [`Self::record_cycle`] was a decode or verify step
+    /// alone ([`Self::record_step`]): a cycle is armed only after one, so it does not start
+    /// with a prompt chunk's work (its take-in runs after the choice).
+    pure: bool,
+    /// When [`Self::tick`] last ran.
+    ticked: Option<Instant>,
+    /// What one sequence's whole cycle, from one choice to the next, took more than its
+    /// modelled step cost ([`Self::record_cycle`]).
+    host: Mean,
 }
 
 impl DepthModel {
@@ -333,13 +481,51 @@ impl DepthModel {
             buckets: vec![Costs::default()],
             active: 0,
             current: None,
+            by_batch: Vec::new(),
             retime: None,
             last_rows: None,
             switched: false,
             choices: 0,
             calibration: Calibration::default(),
+            first: Calibration::default(),
             length: DraftLength::default(),
             pad_longest: false,
+            full: FullChains::default(),
+            full_batch: FullChains::default(),
+            solo: [SoloCap::default(); MAX_GAIN_DEPTH + 1],
+            own: [0.0; MAX_GAIN_DEPTH + 1],
+            batch: 0,
+            single: None,
+            since_up: 0,
+            own_hits: [0.0; MAX_GAIN_DEPTH + 1],
+            own_reach: [0.0; MAX_GAIN_DEPTH + 1],
+            cycle_of: None,
+            stepped: None,
+            solo_last: None,
+            pure: false,
+            host: Mean::default(),
+            ticked: None,
+        }
+    }
+
+    /// The next [`Self::choose`] is for sequence `id` drafting alone. A sequence other than the
+    /// last one alone weighs the chains before it at [`NEW_SEQUENCE_KEEP`] (one sequence's depth
+    /// is priced from its own chains, [`Self::climb_pays`] and [`Self::held`]): a reply that
+    /// copies its prompt accepts most second drafts, a chat about one in four (#1371), so its
+    /// own chains soon outweigh the last reply's. They are not dropped: started from nothing,
+    /// each request ran some 5 steps at its first depth before it could climb, and as many at
+    /// each depth it climbed to (a GB10 with Qwen4-35B-A3B NVFP4, where deep steps pay: chats
+    /// 2% behind main).
+    pub fn one_sequence(&mut self, id: SeqId) {
+        if self.single != Some(id) {
+            self.single = Some(id);
+            self.full.scale(NEW_SEQUENCE_KEEP);
+            for s in &mut self.solo {
+                s.n *= NEW_SEQUENCE_KEEP;
+            }
+            self.own = [0.0; MAX_GAIN_DEPTH + 1];
+            self.own_hits = [0.0; MAX_GAIN_DEPTH + 1];
+            self.own_reach = [0.0; MAX_GAIN_DEPTH + 1];
         }
     }
 
@@ -411,8 +597,26 @@ impl DepthModel {
         accepted: usize,
     ) {
         self.length.record(cap, drafted);
+        let full = if self.batch > 1 {
+            &mut self.full_batch
+        } else {
+            &mut self.full
+        };
+        full.record(cap, accepted.min(drafted));
+        if self.batch <= 1 && (1..=MAX_GAIN_DEPTH).contains(&cap) {
+            self.solo[cap].record(cap, accepted.min(drafted));
+            let accepted = accepted.min(drafted);
+            for j in 1..=cap {
+                self.own[j] += 1.0;
+                self.own_hits[j] += f32::from(u8::from(accepted >= j));
+                self.own_reach[j] += f32::from(u8::from(accepted + 1 >= j));
+            }
+        }
         for (i, &c) in confidence.iter().enumerate().take(accepted + 1) {
             self.calibration.record(c, i < accepted);
+        }
+        if let Some(&c) = confidence.first() {
+            self.first.record(c, accepted > 0);
         }
     }
 
@@ -441,6 +645,7 @@ impl DepthModel {
         if rows == 0 || !ms.is_finite() {
             return;
         }
+        self.stepped = Some(rows);
         self.switched = self.last_rows != Some(rows);
         self.last_rows = Some(rows);
         let costs = &mut self.buckets[self.active];
@@ -638,6 +843,25 @@ impl DepthModel {
     /// time per token (acceptance by confidence: [`Self::record_drafts`]). At most `ceiling`
     /// (`--spec-p-min`), at least [`MIN_CONFIDENCE`].
     pub fn confidence_floor(&self, gains: &[Vec<f32>], k: usize, ceiling: f32) -> f32 {
+        self.floor_by(&self.calibration, gains, k, ceiling)
+    }
+
+    /// [`Self::confidence_floor`] for the head's first draft, from how its first drafts alone
+    /// were accepted by confidence: a further draft at a given confidence is accepted less often
+    /// than a first one, and calibrated on all of them, the floor declined first drafts a
+    /// depth-1 cap (whose drafts are all first ones) made (on a GB10 with Qwen4-35B-A3B, 13% of
+    /// one user's steps decoded without a draft against 8% at `--spec-k 1`, #1371).
+    pub fn first_floor(&self, gains: &[Vec<f32>], k: usize, ceiling: f32) -> f32 {
+        self.floor_by(&self.first, gains, k, ceiling)
+    }
+
+    fn floor_by(
+        &self,
+        calibration: &Calibration,
+        gains: &[Vec<f32>],
+        k: usize,
+        ceiling: f32,
+    ) -> f32 {
         let b = gains.len().max(1);
         let floor = match (self.pass_ms(b), self.throughput(gains, k)) {
             // Per sequence: its share of the pass, and its own row, in the batch's time.
@@ -648,8 +872,7 @@ impl DepthModel {
                     self.row_ms(b * (1 + k))
                 }
                 .unwrap_or(0.0);
-                self.calibration
-                    .floor((pass * tokens_per_ms / b as f64 + row * tokens_per_ms) as f32)
+                calibration.floor((pass * tokens_per_ms / b as f64 + row * tokens_per_ms) as f32)
             }
             _ => ceiling,
         };
@@ -664,12 +887,94 @@ impl DepthModel {
     /// confidence floor prices each further draft as the row it adds. (Choosing between depths
     /// by the rows' step times misreads them there: a deep shape the drafts rarely reach is
     /// timed on its rebuilds and looks dear, so the depth sank to 1 and stayed.)
+    ///
+    /// A MTP head keeps its depth per batch size: a batch of a size it has not chosen for
+    /// starts at [`FIRST_DEPTH`] for one sequence, [`BATCH_FIRST_DEPTH`] for more. A depth
+    /// carried over from another batch size held where the new sequences' gain priors (which
+    /// fade over some 30 steps) kept it: on a GB10 with Qwen4-35B-A3B, 4 users that joined
+    /// after one user's long chain ran 30 steps of 3- and 4-row shapes at 57-64 ms where
+    /// 2-row steps took 46 ms (#1371).
     pub fn choose(&mut self, gains: &[Vec<f32>], k_max: usize) -> usize {
         let k = self.choose_depth(gains, k_max);
-        if self.pad_longest && gains.len() == 1 && k > 0 {
+        let k = if self.pad_longest && gains.len() == 1 && k > 0 {
             k_max
         } else {
             k
+        };
+        // Timed only where the step before ran the same depth: a switch step re-plans its graph
+        // (far more under `--meta-co-init`), and a depth timed only on its probes looked dear.
+        let solo = !self.block && gains.len() == 1;
+        let same = solo && self.pure && self.solo_last == Some(k);
+        self.cycle_of = same.then_some(k);
+        self.solo_last = solo.then_some(k);
+        k
+    }
+
+    /// The time since the last call, [`Self::record_cycle`]: called once per step, before the
+    /// depth for the next one is chosen.
+    pub fn tick(&mut self, now: Instant) {
+        if let Some(t) = self.ticked.replace(now) {
+            self.record_cycle(now.duration_since(t).as_secs_f64() * 1e3);
+        } else {
+            self.cycle_of = None;
+            self.stepped = None;
+            self.pure = false;
+        }
+    }
+
+    /// `ms` passed since the last [`Self::choose`] (which arms a cycle only after a step without
+    /// a prompt chunk, [`Self::pure`]): for one sequence drafting alone under a MTP
+    /// head, the whole cycle of the depth chosen there (its draft passes, the verify step, and
+    /// the host work around them), if a verify step of that depth's shape alone ran in between
+    /// ([`Self::record_step`]; a step with a prompt chunk is not timed) and ran the shape of the
+    /// step before it (a switch re-plans the graph: with `--spec-pad-longest` a cap repeated
+    /// over a 2-row and then a 4-row step is not one). What it took more than
+    /// the modelled cost of that depth ([`Self::step_cost`]; at least 0, at most that cost) is
+    /// averaged as the host's share of a step ([`Self::solo_cost`]).
+    pub fn record_cycle(&mut self, ms: f64) {
+        let stepped = self.stepped.take();
+        self.pure = stepped.is_some();
+        let Some(k) = self.cycle_of.take() else {
+            return;
+        };
+        if stepped != Some(1 + k) || self.switched || !ms.is_finite() {
+            return;
+        }
+        if let Some(model) = self.step_cost(1, k) {
+            self.host.follow((ms - model).clamp(0.0, model));
+        }
+    }
+
+    /// What one sequence's step at depth `k` costs: its modelled cost ([`Self::step_cost`])
+    /// and, for a MTP head, the host's share of a step measured on its whole cycles
+    /// ([`Self::record_cycle`]). The model leaves that share out, and it is about the same at
+    /// every depth, so the model prices a shallow step too cheap next to a deep one: on an
+    /// AC922 with 2 GPUs and Qwen4-35B-A3B Q4_K_M, one user's random-prompt steps were modelled
+    /// at 18.9 ms (depth 2) against 16.0 (depth 1), a 1.18 ratio, and ran 19.4 against 16.9
+    /// (1.15), where depth 2 gained 1.19 times the tokens of depth 1 on the same chains; priced
+    /// on the model, the depth sank to 1 on half the steps (main: a fifth), 3.6% slower (#1371).
+    fn solo_cost(&self, k: usize) -> Option<f64> {
+        let host = if self.block || self.host.n == 0 {
+            0.0
+        } else {
+            self.host.ms
+        };
+        Some(self.step_cost(1, k)? + host)
+    }
+
+    /// [`Self::solo_cost`] of depths `deep` and `less`.
+    fn solo_costs(&self, deep: usize, less: usize) -> Option<(f64, f64)> {
+        Some((self.solo_cost(deep)?, self.solo_cost(less)?))
+    }
+
+    /// How often draft `j` of the sequence drafting alone was accepted where every draft
+    /// before it was, over all its chains under a cap of at least `j` (1 where none reached it).
+    fn own_rate(&self, j: usize) -> f32 {
+        let j = j.min(MAX_GAIN_DEPTH);
+        if self.own_reach[j] > 0.0 {
+            self.own_hits[j] / self.own_reach[j]
+        } else {
+            1.0
         }
     }
 
@@ -678,6 +983,10 @@ impl DepthModel {
             return 0;
         }
         let b = gains.len();
+        if self.batch != b {
+            self.since_up = 0;
+        }
+        self.batch = b;
         // The last depth's shape timed once (its graph build): once more, then compare.
         if let Some((k, rows, always)) = self.retime.take()
             && k <= k_max
@@ -686,23 +995,41 @@ impl DepthModel {
         {
             return k;
         }
-        let Some(cur) = self.current.map(|c| c.min(k_max)) else {
-            // Nothing measured yet: a moderate depth, measured from the next step on.
-            let k = FIRST_DEPTH.min(k_max);
-            self.current = Some(k);
+        let known = if self.block {
+            self.current
+        } else {
+            self.by_batch.get(b).copied().flatten()
+        };
+        let Some(cur) = known.map(|c| c.min(k_max)) else {
+            // Nothing measured yet: a moderate depth, measured from the next step on. A MTP
+            // head starts a batch of several sequences shallower (see [`Self::choose`]).
+            let first = if self.block || b == 1 {
+                FIRST_DEPTH
+            } else {
+                BATCH_FIRST_DEPTH
+            };
+            let k = first.min(k_max);
+            self.set_current(b, k);
             self.retime = Some((k, b * (1 + k), false));
             return k;
         };
         // A block drafter pays a shape's switch cost once per depth change: spread over the
         // steps until the next probe, it is charged to every depth but the current one.
+        // One sequence under a MTP head: each depth also pays the host's share of a step
+        // ([`Self::solo_cost`]).
         let score = |k: usize| {
-            if !self.steady || k == cur {
-                return self.throughput(gains, k).unwrap_or(0.0);
-            }
             let tokens: f64 = gains.iter().map(|g| g[k] as f64).sum();
-            let charge = self.switch_ms(b * (1 + k)) / PROBE_EVERY as f64;
-            self.step_cost(b, k)
-                .map_or(0.0, |ms| tokens / (ms + charge))
+            let cost = if b == 1 {
+                self.solo_cost(k)
+            } else {
+                self.step_cost(b, k)
+            };
+            let charge = if !self.steady || k == cur {
+                0.0
+            } else {
+                self.switch_ms(b * (1 + k)) / PROBE_EVERY as f64
+            };
+            cost.map_or(0.0, |ms| tokens / (ms + charge))
         };
         let top = (0..=k_max)
             .max_by(|&x, &y| score(x).total_cmp(&score(y)))
@@ -717,16 +1044,41 @@ impl DepthModel {
         let best = if score(top) <= score(cur) * margin {
             cur
         } else if top > cur {
-            cur + 1
+            if self.climb_pays(gains, cur, false) {
+                cur + 1
+            } else {
+                cur
+            }
         } else {
             top
         };
-        self.current = Some(best);
+        if best > cur {
+            self.remeasure(b, best);
+        }
+        let best = self.held(gains, best);
+        self.set_current(b, best);
         self.choices += 1;
-        let k = if self.choices.is_multiple_of(PROBE_EVERY) {
-            // A neighbour, alternating up and down, so both sides stay measured.
+        let k = if best == cur && self.early_probe(gains, best, k_max) {
+            best + 1
+        } else if self.choices.is_multiple_of(PROBE_EVERY) {
+            // A neighbour, alternating up and down, so both sides stay measured. A MTP head
+            // skips a probe up that could not pay even if every chain were accepted
+            // ([`Self::climb_pays`]): on a GB10 with Qwen4-35B-A3B, 4 sequences' 3- and 4-row
+            // steps took ~10 ms more right after another shape (#1371). One sequence does not
+            // skip it where the shape above is priced on fewer than two of its own timings
+            // ([`Self::settled`]): priced at its first steps it could never pay, so it was
+            // never probed again (Gemma 4 31B under `--meta-co-init` on an AC922 with 2 GPUs:
+            // one user stayed at depth 2, its 4-row shape priced at 51.6 ms where it runs 23.7
+            // against 21.8 at 3 rows, #1371).
             let up = (self.choices / PROBE_EVERY) % 2 == 1;
             match (up, best) {
+                (true, d)
+                    if d < k_max
+                        && (b > 1 || self.settled(2 + d))
+                        && !self.climb_pays(gains, d, true) =>
+                {
+                    d
+                }
                 (true, d) if d < k_max => d + 1,
                 (_, d) if d > 0 => d - 1,
                 (_, d) => d + 1,
@@ -734,17 +1086,208 @@ impl DepthModel {
         } else {
             best
         };
-        // Only a climb's new depth: a MTP head's probe keeps its single step (a neighbour
-        // priced at its build stays dear until the next probe of it, which the policy relies on
-        // at 8 users, where re-timed probes led it into deeper steps that did not pay). A block
-        // drafter prices a shape from its steady steps only, so its probe runs two steps: the
-        // first measures the switch, the second the shape.
+        if k > best {
+            self.remeasure(b, k);
+        }
+        // Only a climb's new depth and a batch's probe up: a MTP head's probe down, and one
+        // sequence's probe up, keep their single step (a neighbour priced at its build stays
+        // dear until the next probe of it; at 8 users re-timed probes once led the policy into
+        // deeper steps that did not pay, before a batch climbed only on measured chains). A
+        // batch's probe up of a shape not timed yet runs two steps ([`Self::early_probe`]). A
+        // block drafter prices a shape from its steady steps only, so its probe runs two steps:
+        // the first measures the switch, the second the shape.
         if best > cur && k == best {
             self.retime = Some((k, b * (1 + k), false));
         } else if self.steady && k != best {
             self.retime = Some((k, b * (1 + k), true));
+        } else if b > 1 && k > best {
+            self.retime = Some((k, b * (1 + k), false));
+        }
+        self.since_up = if best != cur || k > best {
+            0
+        } else {
+            self.since_up + 1
+        };
+        k
+    }
+
+    /// Whether a MTP head's batch of several sequences at depth `best` probes `best + 1` now,
+    /// out of the [`PROBE_EVERY`] turn: after [`EARLY_PROBE`] choices at its size and depth,
+    /// while its chains under a cap of `best + 1` are not measured, if a climb could pay with
+    /// every chain accepted ([`Self::climb_pays`]). A batch climbs only on that measure, and
+    /// its probes up came every `2 PROBE_EVERY` choices with `b` chains each, so a batch needed
+    /// two of them, ~64 steps, per depth: on a GB10 with Qwen4-35B-A3B NVFP4, 4 users ran their
+    /// ~130 steps at 4 x 2 rows (43.9 ms) where main climbed to 4 x 4 and 4 x 5 (49.2 / 54.3 ms),
+    /// 4.6% behind (#1371). Such a probe of a shape not timed yet runs two steps (its first
+    /// builds the graph, and priced at it the shape kept every later probe out), so it measures
+    /// `2 b` chains at once.
+    fn early_probe(&self, gains: &[Vec<f32>], best: usize, k_max: usize) -> bool {
+        let b = gains.len();
+        !self.block
+            && b > 1
+            && best < k_max
+            && self.since_up + 1 >= EARLY_PROBE
+            && self.full_batch.share(best + 1).is_none()
+            && self.climb_pays(gains, best, true)
+    }
+
+    /// Whether a MTP head's depth may climb from `cur` to `cur + 1`: only on measured
+    /// acceptance. A further draft gains a token only where the chain was accepted through all
+    /// `cur` drafts ([`FullChains`]), so at best the batch gains that share of a token per
+    /// sequence; the climb must pay at that best case. The gain estimates start from a prior
+    /// that fades over some 30 steps, so without this a server's first chat climbed to depth 3
+    /// while its head mostly drafted one or two (4-row steps padded, +7 ms each on a GB10 with
+    /// Qwen4-35B-A3B, #1371). Block drafters, a climb from depth 0, and a model that has judged
+    /// no chain yet climb as before.
+    ///
+    /// With several sequences, a climb (not a `probe`) is priced at what the further draft was
+    /// measured to add once chains ran under a cap that allowed it: the share accepted through
+    /// draft `cur + 1`. Each new sequence's gain estimate takes an unseen position at the rate
+    /// of the one before, so 16 users that had drafted one each climbed to two and stayed ~70
+    /// steps at 111 ms (16 x 3 rows) where 16 x 2 took 89 ms for nearly as many tokens (GB10,
+    /// Qwen4-35B-A3B, #1371). A probe keeps the best case, so that share is measured again,
+    /// and until it is, a batch does not climb. A batch's chains are kept apart from one
+    /// sequence's ([`Self::record_drafts`]): 4 users after one user's copy-heavy reply climbed
+    /// on its chains to 4 x 4 rows (80 ms against 46 at 4 x 2) before their own came in.
+    ///
+    /// One sequence's climb is priced from the tokens its own last chains under the current cap
+    /// gained a step ([`SoloCap`]), against the measured step costs of both depths: the further
+    /// draft adds the share of those chains accepted through every draft, times how often a
+    /// draft past such a chain was accepted ([`FullChains::next_rate`]; 1, the best case, for a
+    /// `probe` and until the sequence judged [`SOLO_MIN_CHAINS`] chains of its own under a cap
+    /// that allowed the draft, which a climb then measures: a recall reply after chats priced
+    /// on the chats' rate stayed at depth 1 on a GB10 with Q5_K_M, #1371). Fewer than
+    /// [`SOLO_MIN_CHAINS`] chains under the current cap: no climb yet. [`Self::held`] takes
+    /// the depth back down where the deeper cap's own chains do not pay.
+    fn climb_pays(&self, gains: &[Vec<f32>], cur: usize, probe: bool) -> bool {
+        if self.block || cur == 0 || !(self.full.any || self.full_batch.any) {
+            return true;
+        }
+        let b = gains.len();
+        if b == 1 {
+            return self.solo_climb_pays(cur, probe);
+        }
+        let full = &self.full_batch;
+        let Some(share) = full.share(cur) else {
+            return false;
+        };
+        let next = match (probe, full.share(cur + 1)) {
+            (true, _) => share,
+            (false, Some(next)) => next,
+            (false, None) => return false,
+        };
+        match self.further_draft(gains, cur, next) {
+            Some((deeper, at_cur)) => deeper > at_cur * HYSTERESIS,
+            None => true,
+        }
+    }
+
+    /// Tokens per millisecond at depth `cur + 1` if the further draft gains `share` of a token
+    /// per sequence (at most what the gain estimates say), and at depth `cur`.
+    fn further_draft(&self, gains: &[Vec<f32>], cur: usize, share: f32) -> Option<(f64, f64)> {
+        let b = gains.len();
+        let now: f64 = gains.iter().map(|g| g[cur] as f64).sum();
+        let deeper: f64 = gains.iter().map(|g| g[cur + 1] as f64).sum();
+        let tokens = (now + b as f64 * share as f64).min(deeper);
+        Some((
+            tokens / self.step_cost(b, cur + 1)?,
+            self.throughput(gains, cur)?,
+        ))
+    }
+
+    /// [`Self::climb_pays`] for one sequence at depth `cur`.
+    fn solo_climb_pays(&self, cur: usize, probe: bool) -> bool {
+        let s = self.solo[cur.min(MAX_GAIN_DEPTH)];
+        if s.n < SOLO_MIN_CHAINS {
+            return false;
+        }
+        let own = self.own[(cur + 1).min(MAX_GAIN_DEPTH)] >= SOLO_MIN_CHAINS;
+        // The recent rate, or the sequence's own over all its chains where that is higher: the
+        // depth drops ([`Self::held`]) where the last chains did poorly, which the recent rate
+        // then keeps at the drop. On an AC922 with 2 GPUs and Qwen4-35B-A3B, one user's
+        // random-prompt reply priced its climb back at that rate and stayed at depth 1 (#1371).
+        let next = match (probe, own) {
+            (false, true) => {
+                let recent = self.full.next_rate(cur + 1).unwrap_or(1.0);
+                recent.max(self.own_rate(cur + 1))
+            }
+            _ => 1.0,
+        };
+        match self.solo_costs(cur + 1, cur) {
+            Some((deep, at)) => {
+                f64::from(s.tokens + s.full * next) / deep > f64::from(s.tokens) / at * HYSTERESIS
+            }
+            _ => true,
+        }
+    }
+
+    /// A MTP head's depth `k` for one sequence, taken down while the sequence's own last chains
+    /// under the cap ([`SoloCap`], at least [`HOLD_MIN_CHAINS`]) gained fewer tokens per
+    /// millisecond, at the measured cost of their step, than they would have one draft shorter
+    /// at the cost of the step below (both their whole cycles once timed, [`Self::solo_costs`]).
+    /// On a GB10 with Qwen4-35B-A3B Q5_K_M, one user's chats
+    /// drafted a second draft in ~19% of the steps: 1 x 3 rows took 31.6 ms a step (drafts
+    /// included) against 25.5 at 1 x 2 for 2.04 tokens against 1.78, as only 27% of the chains
+    /// were accepted through the second draft (the gain estimates price an unreached position at
+    /// the rate of the one before, 78%), so the chats ran 1.7-2.7% behind `--spec-k 1`. With
+    /// NVFP4 a 1 x 4 step costs only ~9% more than 1 x 3, and a code reply's stretches whose
+    /// chains fill depth 2 pay for a third draft: priced on a long average of its chains, the
+    /// reply stayed at depth 2 and ran 2% behind main, whose gain estimates follow such
+    /// stretches (#1371). The last ~8 chains follow them too, and a reply that copies its
+    /// prompt keeps its depth.
+    fn held(&self, gains: &[Vec<f32>], mut k: usize) -> usize {
+        if self.block || gains.len() != 1 {
+            return k;
+        }
+        while k >= 2 {
+            let s = self.solo[k.min(MAX_GAIN_DEPTH)];
+            if s.n < HOLD_MIN_CHAINS {
+                break;
+            }
+            match self.solo_costs(k, k - 1) {
+                Some((deep, less)) if f64::from(s.tokens) / deep <= f64::from(s.less) / less => {
+                    k -= 1
+                }
+                _ => break,
+            }
         }
         k
+    }
+
+    /// One sequence's climb or probe up to depth `k`: the chains under caps `k` and deeper ran
+    /// before it, in other stretches of the reply, and the depth is priced on its new ones, so
+    /// their count is cut to half of [`HOLD_MIN_CHAINS`] ([`Self::held`] waits for the rest).
+    fn remeasure(&mut self, b: usize, k: usize) {
+        if self.block || b != 1 {
+            return;
+        }
+        for s in self.solo.iter_mut().skip(k) {
+            s.n = s.n.min(HOLD_MIN_CHAINS / 2.0);
+        }
+    }
+
+    /// `k` is the depth chosen by throughput, for a batch of `b` sequences.
+    fn set_current(&mut self, b: usize, k: usize) {
+        self.current = Some(k);
+        if !self.block {
+            if self.by_batch.len() <= b {
+                self.by_batch.resize(b + 1, None);
+            }
+            self.by_batch[b] = Some(k);
+        }
+    }
+
+    /// Whether a step of `rows` rows is priced on at least two of its own timings in the active
+    /// bucket (steady ones where shapes are priced from those, [`Self::shape_ms`]): the
+    /// second replaces a higher first one ([`Mean::add`]).
+    fn settled(&self, rows: usize) -> bool {
+        let costs = &self.buckets[self.active];
+        let m = if self.steady {
+            &costs.steady
+        } else {
+            &costs.step
+        };
+        m.get(rows).is_some_and(|m| m.n >= 2)
     }
 
     /// Whether a step of `rows` rows still needs a timing in the active bucket: a MTP head's

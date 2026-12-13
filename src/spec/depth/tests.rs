@@ -812,3 +812,506 @@ fn a_co_initialized_head_prices_shapes_from_steady_steps() {
     assert!(tail(&plain) < PROBE_EVERY / 2, "{plain:?}");
     assert!((m.step_ms(4).unwrap() - 22.5).abs() < 1e-9);
 }
+
+/// A MTP head's depth climbs only where its chains were accepted through every draft of the
+/// current depth often enough for one more draft to pay (#1371): flat verify steps and cheap
+/// passes make depth 3 look best on the gain prior, but a head whose chains end at the first
+/// draft stays at 2, and one whose chains fill the cap climbs.
+#[test]
+fn a_heads_depth_climbs_only_on_measured_acceptance() {
+    let flat = |m: &mut DepthModel| {
+        for r in 1..=9 {
+            steady(m, r, 26.0);
+        }
+        m.record_passes(1, 1, 1.0);
+    };
+    let gains = geo(0.7, 8);
+    let mut short = DepthModel::new(true);
+    flat(&mut short);
+    assert_eq!(short.choose(&gains, 8), FIRST_DEPTH);
+    // No chain judged yet at depth 2: no climb.
+    short.record_drafts(1, 1, &[], 1);
+    assert_eq!(short.choose(&gains, 8), FIRST_DEPTH);
+    for _ in 0..10 {
+        short.record_drafts(2, 1, &[], 1);
+    }
+    assert_eq!(short.full.share(2), Some(0.0));
+    // Measured: no second draft is accepted, so one sequence is held at depth 1.
+    assert_eq!(short.choose(&gains, 8), 1);
+    let mut long = DepthModel::new(true);
+    flat(&mut long);
+    assert_eq!(long.choose(&gains, 8), FIRST_DEPTH);
+    for _ in 0..10 {
+        long.record_drafts(2, 2, &[], 2);
+    }
+    assert_eq!(long.choose(&gains, 8), FIRST_DEPTH + 1);
+    // Without any judged chain (and for block drafters) the climb is as before.
+    let mut fresh = DepthModel::new(true);
+    flat(&mut fresh);
+    fresh.choose(&gains, 8);
+    assert_eq!(fresh.choose(&gains, 8), FIRST_DEPTH + 1);
+}
+
+/// A MTP head keeps its depth per batch size (#1371): 4 sequences joining after one user's
+/// long chains start at [`BATCH_FIRST_DEPTH`] and climb from there, and the one user's depth
+/// is still there when the batch is back to one sequence.
+#[test]
+fn a_heads_depth_is_kept_per_batch_size() {
+    let mut m = DepthModel::new(true);
+    for r in 1..=40 {
+        steady(&mut m, r, 30.0);
+    }
+    m.record_passes(1, 1, 0.5);
+    let one = geo(0.9, 8);
+    let picks: Vec<usize> = (0..8).map(|_| m.choose(&one, 8)).collect();
+    assert_eq!(picks, [2, 3, 4, 5, 6, 7, 8, 8]);
+    let four = [geo(0.9, 8), geo(0.9, 8), geo(0.9, 8), geo(0.9, 8)].concat();
+    assert_eq!(m.choose(&four, 8), BATCH_FIRST_DEPTH);
+    assert_eq!(m.choose(&one, 8), 8);
+    assert_eq!(m.choose(&four, 8), BATCH_FIRST_DEPTH + 1);
+}
+
+/// The first draft's floor comes from first drafts alone (#1371): a head whose first drafts
+/// at 0.2-0.5 are all accepted and whose further drafts there mostly are not keeps drafting
+/// its first ones down to 0.2, while further drafts stop below 0.5.
+#[test]
+fn first_drafts_have_their_own_floor() {
+    let mut m = DepthModel::new(true);
+    for r in 1..=3 {
+        steady(&mut m, r, 20.0);
+    }
+    m.record_passes(1, 1, 8.0);
+    for _ in 0..30 {
+        for c in [0.25, 0.35, 0.45] {
+            m.record_drafts(1, 1, &[c], 1);
+            for _ in 0..3 {
+                m.record_drafts(2, 2, &[0.95, c], 1);
+            }
+        }
+    }
+    // A pass (8 ms) at 2.19 tokens per 36 ms: drafts accepted at least 49% of the time pay.
+    let gains = geo(0.7, 2);
+    assert_eq!(m.confidence_floor(&gains, 2, 0.9), 0.5);
+    assert_eq!(m.first_floor(&gains, 2, 0.9), 0.2);
+    // Nothing judged: both from the same prior.
+    let fresh = DepthModel::new(true);
+    assert_eq!(
+        fresh.first_floor(&gains, 2, 0.9),
+        fresh.confidence_floor(&gains, 2, 0.9)
+    );
+}
+
+/// A MTP head skips a probe up that could not pay even with every chain accepted (#1371: a
+/// 4-sequence step of a deeper shape costs ~10 ms more right after another shape on a GB10),
+/// and still probes down; without judged chains it probes up as before.
+#[test]
+fn a_heads_probe_up_is_skipped_where_a_climb_cannot_pay() {
+    let costs = |m: &mut DepthModel| {
+        steady(m, 1, 20.0);
+        steady(m, 2, 22.0);
+        steady(m, 3, 40.0);
+        m.record_passes(1, 1, 3.0);
+    };
+    let gains = geo(0.7, 2);
+    let mut judged = DepthModel::new(true);
+    costs(&mut judged);
+    for i in 0..10 {
+        judged.record_drafts(1, 1, &[], usize::from(i % 3 != 0));
+    }
+    let picks: Vec<usize> = (0..2 * PROBE_EVERY + 1)
+        .map(|_| judged.choose(&gains, 2))
+        .collect();
+    assert_eq!(picks[0], FIRST_DEPTH);
+    assert!(
+        picks[1..2 * PROBE_EVERY].iter().all(|&k| k == 1),
+        "{picks:?}"
+    );
+    assert_eq!(picks[2 * PROBE_EVERY], 0, "{picks:?}");
+    let mut fresh = DepthModel::new(true);
+    costs(&mut fresh);
+    let picks: Vec<usize> = (0..PROBE_EVERY + 1)
+        .map(|_| fresh.choose(&gains, 2))
+        .collect();
+    assert_eq!(picks[PROBE_EVERY], 2, "{picks:?}");
+}
+
+/// With several sequences, a MTP head's climb is priced at the measured share of chains
+/// accepted through the further draft (#1371): chains that always end at draft 3 keep a batch
+/// at depth 2 (one sequence stays there too: it climbs only on its own chains under its current
+/// cap, and has none under cap 2). A batch's chains are its own: one sequence's do not let a
+/// batch climb.
+#[test]
+fn a_batchs_climb_is_priced_at_the_measured_share_of_the_next_draft() {
+    let setup = |seqs: usize| {
+        let mut m = DepthModel::new(true);
+        for r in 1..=8 {
+            steady(&mut m, r, 30.0);
+        }
+        m.record_passes(1, 1, 1.0);
+        m.batch = seqs;
+        for _ in 0..10 {
+            m.record_drafts(3, 3, &[], 2);
+        }
+        m
+    };
+    let mut one = setup(1);
+    let gains = geo(0.9, 3);
+    let picks: Vec<usize> = (0..3).map(|_| one.choose(&gains, 3)).collect();
+    assert_eq!(picks, [2, 2, 2]);
+    let two = [geo(0.9, 3), geo(0.9, 3)].concat();
+    let mut batch = setup(2);
+    let picks: Vec<usize> = (0..4).map(|_| batch.choose(&two, 3)).collect();
+    assert_eq!(picks, [1, 2, 2, 2]);
+    let mut after_one = setup(1);
+    let picks: Vec<usize> = (0..4).map(|_| after_one.choose(&two, 3)).collect();
+    assert_eq!(picks, [1, 1, 1, 1]);
+}
+
+/// One sequence's depth is held at 1 where its own chains say the second draft does not pay at
+/// the measured step costs (#1371: a GB10 with Qwen4-35B-A3B, 1 x 3 rows 31.6 ms a step against
+/// 25.5 at 1 x 2, 27% of the chains accepted through the second draft), though its gain
+/// estimate (the second draft at the first one's rate) prices depth 2 higher. The next
+/// sequence measures its own chains: one that copies its prompt climbs.
+#[test]
+fn one_sequences_depth_is_held_where_its_second_drafts_do_not_pay() {
+    let mut m = DepthModel::new(true);
+    for (rows, ms) in [(1, 20.0), (2, 22.4), (3, 25.6), (4, 30.8)] {
+        steady(&mut m, rows, ms);
+    }
+    m.record_passes(1, 1, 3.1);
+    let chat = geo(0.78, 3);
+    m.one_sequence(1);
+    assert_eq!(m.choose(&chat, 3), FIRST_DEPTH);
+    for i in 0..20 {
+        m.record_drafts(2, 2, &[], [2, 1, 1, 0][i % 4]);
+    }
+    let picks: Vec<usize> = (0..4).map(|_| m.choose(&chat, 3)).collect();
+    assert_eq!(picks, [1, 1, 1, 1]);
+    // The same sequence again keeps its chains.
+    m.one_sequence(1);
+    assert_eq!(m.choose(&chat, 3), 1);
+    // A sequence that copies its prompt: depth 1 until its first drafts are measured, then a
+    // climb on the best case, held where its second drafts are accepted.
+    m.one_sequence(2);
+    let copy = geo(0.95, 3);
+    assert_eq!(m.choose(&copy, 3), 1);
+    for _ in 0..5 {
+        m.record_drafts(1, 1, &[], 1);
+    }
+    assert_eq!(m.choose(&copy, 3), 2);
+    for _ in 0..5 {
+        m.record_drafts(2, 2, &[], 2);
+    }
+    assert!(m.choose(&copy, 3) >= 2);
+}
+
+/// A batch of several sequences probes the depth above after [`EARLY_PROBE`] choices while its
+/// chains under that cap are not measured (#1371: 4 users on a GB10 waited ~64 steps per depth
+/// for two probes of 4 chains each), runs that probe two steps when its shape was not timed
+/// yet, and climbs at once where the measured chains pay. Chains that end at the first draft
+/// keep it at its depth, and it does not probe early again.
+#[test]
+fn a_batch_probes_up_early_while_the_next_draft_is_unmeasured() {
+    let run = |second: usize| {
+        let mut m = DepthModel::new(true);
+        for r in 1..=8 {
+            steady(&mut m, r, 40.0);
+        }
+        m.record_passes(4, 1, 1.0);
+        let four = [geo(0.9, 3), geo(0.9, 3), geo(0.9, 3), geo(0.9, 3)].concat();
+        let judge = |m: &mut DepthModel, cap: usize, accepted: usize| {
+            for _ in 0..4 {
+                m.record_drafts(cap, cap, &[], accepted);
+            }
+        };
+        let (mut picks, mut deeper) = (Vec::new(), 0);
+        for _ in 0..14 {
+            let k = m.choose(&four, 3);
+            picks.push(k);
+            let ms = if k == 2 {
+                // The probed shape's first step builds its graph.
+                deeper += 1;
+                if deeper == 1 { 60.0 } else { 44.0 }
+            } else {
+                40.0
+            };
+            m.record_step(4 * (1 + k), ms);
+            judge(&mut m, k, if k == 2 { second } else { 1 });
+        }
+        picks
+    };
+    let pays = run(2);
+    assert_eq!(pays[..7], [1, 1, 1, 1, 2, 2, 2], "{pays:?}");
+    let stays = run(1);
+    assert_eq!(stays[..6], [1, 1, 1, 1, 2, 2], "{stays:?}");
+    assert!(stays[6..].iter().all(|&k| k == 1), "{stays:?}");
+}
+
+/// A sequence drafting alone after another keeps a quarter of its chains (#1371): a reply at
+/// a depth whose chains filled the cap climbs on them at once, where a fresh start waited
+/// some 5 steps per depth for its own.
+#[test]
+fn a_new_sequence_keeps_a_quarter_of_the_last_ones_chains() {
+    let mut m = DepthModel::new(true);
+    for r in 1..=5 {
+        steady(&mut m, r, 30.0);
+    }
+    m.record_passes(1, 1, 1.0);
+    m.one_sequence(1);
+    assert_eq!(m.choose(&geo(0.9, 2), 2), FIRST_DEPTH);
+    for _ in 0..60 {
+        m.record_drafts(2, 2, &[], 2);
+    }
+    let (before, solo) = (m.full.tries[2], m.solo[2].n);
+    m.one_sequence(2);
+    assert!((m.full.tries[2] - NEW_SEQUENCE_KEEP * before).abs() < 1e-4);
+    assert!((m.solo[2].n - NEW_SEQUENCE_KEEP * solo).abs() < 1e-4);
+    assert_eq!(m.full.share(2), Some(1.0));
+    assert_eq!(m.solo[2].tokens, 3.0);
+    assert_eq!(m.choose(&geo(0.9, 3), 3), FIRST_DEPTH + 1);
+    // The same sequence again keeps its counts as they are.
+    let now = m.full.tries[2];
+    m.one_sequence(2);
+    assert_eq!(m.full.tries[2], now);
+}
+
+/// One sequence's depth is priced from the tokens its own last chains gained per cap, at the
+/// measured cost of each depth's step (#1371: a GB10 with Qwen4-35B-A3B NVFP4, a code reply
+/// whose 1 x 4 steps gained 3.3 tokens in 39.3 ms ran at depth 2, 2.2 tokens in 35.6 ms, on a
+/// long average of its chains). Chains that fill depth 2 climb it to 3, chains under cap 3
+/// that pay keep it there, and a stretch whose chains end at the first draft takes it back
+/// down only after [`HOLD_MIN_CHAINS`] of them.
+#[test]
+fn one_sequence_is_priced_from_its_own_chains_per_cap() {
+    let mut m = DepthModel::new(true);
+    for (rows, ms) in [(1, 28.0), (2, 30.0), (3, 31.5), (4, 33.5)] {
+        steady(&mut m, rows, ms);
+    }
+    m.record_passes(1, 1, 2.0);
+    let code = geo(0.8, 3);
+    m.one_sequence(1);
+    assert_eq!(m.choose(&code, 3), FIRST_DEPTH);
+    // Under 4 chains at depth 2: no climb yet.
+    for _ in 0..3 {
+        m.record_drafts(2, 2, &[], 2);
+    }
+    assert_eq!(m.choose(&code, 3), 2);
+    for _ in 0..3 {
+        m.record_drafts(2, 2, &[], 2);
+    }
+    assert_eq!(m.choose(&code, 3), 3);
+    // Chains that pay at depth 3 (3.3 tokens in 39.5 ms against 2.6 in 35.5): held there.
+    for i in 0..12 {
+        m.record_drafts(3, 3, &[], [3, 3, 1][i % 3]);
+    }
+    assert!(m.solo[3].n >= HOLD_MIN_CHAINS);
+    assert_eq!(m.choose(&code, 3), 3);
+    // Chains that end at the first draft: no drop on a few of them.
+    let mut m2 = DepthModel::new(true);
+    for (rows, ms) in [(1, 28.0), (2, 30.0), (3, 31.5), (4, 33.5)] {
+        steady(&mut m2, rows, ms);
+    }
+    m2.record_passes(1, 1, 2.0);
+    m2.one_sequence(1);
+    m2.choose(&code, 3);
+    for _ in 0..6 {
+        m2.record_drafts(2, 2, &[], 2);
+    }
+    assert_eq!(m2.choose(&code, 3), 3);
+    for _ in 0..7 {
+        m2.record_drafts(3, 3, &[], 1);
+    }
+    assert_eq!(m2.choose(&code, 3), 3);
+    for _ in 0..3 {
+        m2.record_drafts(3, 3, &[], 1);
+    }
+    assert_eq!(m2.choose(&code, 3), 2);
+}
+
+/// A climb is priced at how often a draft past a chain that filled the cap was accepted, once
+/// measured: one sequence whose third drafts are rarely accepted stays at depth 2 though its
+/// chains fill depth 2, until a new sequence's own chains say otherwise.
+#[test]
+fn one_sequences_climb_is_priced_at_the_measured_next_draft() {
+    let mut m = DepthModel::new(true);
+    for (rows, ms) in [(1, 28.0), (2, 30.0), (3, 31.5), (4, 33.5)] {
+        steady(&mut m, rows, ms);
+    }
+    m.record_passes(1, 1, 2.0);
+    let code = geo(0.8, 3);
+    m.one_sequence(1);
+    m.choose(&code, 3);
+    // Chains under cap 3 that fill draft 2 and never draft 3.
+    for _ in 0..10 {
+        m.record_drafts(3, 3, &[], 2);
+    }
+    assert_eq!(m.full.next_rate(3), Some(0.0));
+    for _ in 0..8 {
+        m.record_drafts(2, 2, &[], 2);
+    }
+    assert_eq!(m.choose(&code, 3), 2);
+    // A new sequence: the last one's chains weigh a quarter, too few to price draft 3.
+    m.one_sequence(2);
+    assert_eq!(m.full.next_rate(3), None);
+    for _ in 0..8 {
+        m.record_drafts(2, 2, &[], 2);
+    }
+    assert_eq!(m.choose(&code, 3), 3);
+}
+
+/// One cycle of one sequence at depth `k`: the choice, a verify step of its shape alone that
+/// took `step_ms`, and `ms` until the next choice.
+fn cycle(m: &mut DepthModel, k: usize, step_ms: f64, ms: f64) {
+    m.cycle_of = Some(k);
+    m.record_step(1 + k, step_ms);
+    m.record_cycle(ms);
+}
+
+/// A cycle is timed only for the depth chosen, after a verify step of its shape alone, and
+/// what it takes more than the modelled step is the host's share of a step.
+#[test]
+fn a_cycle_is_timed_only_after_its_own_shape() {
+    let mut m = DepthModel::new(true);
+    for (rows, ms) in [(1, 12.0), (2, 14.0), (3, 16.4)] {
+        steady(&mut m, rows, ms);
+    }
+    m.record_passes(1, 1, 1.0);
+    m.one_sequence(1);
+    assert_eq!(m.choose(&geo(0.7, 2), 2), FIRST_DEPTH);
+    // The first step at a depth (a switch) is not timed, the next one at the same depth is.
+    assert_eq!(m.cycle_of, None);
+    m.record_step(1 + FIRST_DEPTH, 16.4);
+    m.record_cycle(18.0);
+    let k = m.choose(&geo(0.7, 2), 2);
+    assert_eq!(m.cycle_of, (k == FIRST_DEPTH).then_some(k));
+    // After a step with a prompt chunk (no `record_step`) the next cycle is not armed: the
+    // chunk's take-in runs after the choice.
+    m.record_cycle(30.0);
+    let k = m.choose(&geo(0.7, 2), 2);
+    assert_eq!(m.cycle_of, None, "{k}");
+    m.record_step(1 + k, 16.4);
+    m.record_cycle(30.0);
+    assert_eq!(m.host.n, 0);
+    // No step, or another shape (a prompt chunk's step is not given to `record_step`).
+    m.record_cycle(30.0);
+    m.cycle_of = Some(2);
+    m.record_step(2, 14.0);
+    m.record_cycle(30.0);
+    assert_eq!(m.host.n, 0);
+    assert_eq!(m.solo_cost(2), m.step_cost(1, 2));
+    // 18.4 ms modelled at depth 2 (16.4 + 2 passes of 1.0), 20.4 timed after a step of its shape.
+    m.record_step(3, 16.4);
+    cycle(&mut m, 2, 16.4, 20.4);
+    assert_eq!(m.host.n, 1);
+    assert!((m.solo_cost(2).unwrap() - 20.4).abs() < 1e-9);
+    assert!((m.solo_cost(1).unwrap() - 17.0).abs() < 1e-9);
+    // A step of the chosen shape right after another shape (a switch) is not timed.
+    m.record_step(2, 14.0);
+    cycle(&mut m, 2, 16.4, 40.0);
+    assert_eq!(m.host.n, 1);
+    // Consumed: a second call without a choice adds nothing.
+    m.record_step(3, 16.4);
+    m.record_cycle(40.0);
+    assert_eq!(m.host.n, 1);
+    // A batch's choice is not timed.
+    m.choose(&[geo(0.7, 2)[0].clone(), geo(0.7, 2)[0].clone()], 2);
+    assert_eq!(m.cycle_of, None);
+}
+
+/// One sequence's depth is priced with the host's share of a step its cycles measured: the
+/// modelled costs leave it out, it is about the same at every depth, and without it depth 1
+/// looked too cheap (#1371: an AC922 with 2 GPUs sank to depth 1 on half of one user's
+/// random-prompt steps, 3.6% slower).
+#[test]
+fn one_sequences_depth_is_priced_with_the_hosts_share_of_a_step() {
+    let run = |host: bool| {
+        let mut m = DepthModel::new(true);
+        for (rows, ms) in [(1, 12.0), (2, 14.0), (3, 16.4)] {
+            steady(&mut m, rows, ms);
+        }
+        m.record_passes(1, 1, 1.0);
+        if host {
+            // 6 ms past the modelled 15.0 at depth 1, after a step of its shape.
+            m.record_step(2, 14.0);
+            cycle(&mut m, 1, 14.0, 21.0);
+        }
+        // Modelled: 18.4 against 15.0 ms (1.23); with the host: 24.4 against 21.0 (1.16).
+        let (deep, less) = m.solo_costs(2, 1).unwrap();
+        assert_eq!(deep / less < 1.2, host);
+        let chat = geo(0.7, 2);
+        m.one_sequence(1);
+        assert_eq!(m.choose(&chat, 2), FIRST_DEPTH);
+        // Chains gaining 1.19 times the tokens they would one draft shorter.
+        for i in 0..20 {
+            m.record_drafts(2, 2, &[], [2, 2, 1, 1, 0][i % 5]);
+        }
+        m.choose(&chat, 2)
+    };
+    assert_eq!(run(false), 1);
+    assert_eq!(run(true), 2);
+}
+
+/// One sequence's climb back from a drop is priced at its own rate of the further draft over
+/// all its chains where that is higher than the recent one, which a bad stretch that took the
+/// depth down left low (#1371: one user stayed at depth 1 on an AC922 with 2 GPUs).
+#[test]
+fn one_sequences_climb_back_is_priced_at_its_own_rate() {
+    let mut m = DepthModel::new(true);
+    for (rows, ms) in [(1, 12.0), (2, 14.0), (3, 16.4)] {
+        steady(&mut m, rows, ms);
+    }
+    m.record_passes(1, 1, 1.0);
+    let code = geo(0.9, 2);
+    m.one_sequence(1);
+    assert_eq!(m.choose(&code, 2), FIRST_DEPTH);
+    for i in 0..40 {
+        m.record_drafts(2, 2, &[], [2, 2, 2, 0][i % 4]);
+    }
+    assert_eq!(m.choose(&code, 2), 2);
+    // A stretch whose second drafts are all rejected: down to depth 1.
+    for _ in 0..16 {
+        m.record_drafts(2, 2, &[], 1);
+    }
+    assert_eq!(m.choose(&code, 2), 1);
+    let recent = m.full.next_rate(2).unwrap();
+    assert!(recent < 0.4, "{recent}");
+    assert!((m.own_rate(2) - 30.0 / 46.0).abs() < 1e-6);
+    // First drafts accepted again: the sequence's own rate (0.65) pays for the climb, the
+    // recent one would not (2 + 0.33 tokens in 18.4 ms against 2 in 15 x 1.02).
+    for _ in 0..8 {
+        m.record_drafts(1, 1, &[], 1);
+    }
+    assert_eq!(m.choose(&code, 2), 2);
+}
+
+/// One sequence under `--meta-co-init` probes the depth above though that shape was timed only
+/// at its first steps (Gemma 4 31B on an AC922 with 2 GPUs: its 4-row shape, priced at 51.6 ms
+/// against 23.7 steady, was never probed again and one user stayed at depth 2, #1371), and
+/// climbs once the probe gave it a steady price.
+#[test]
+fn a_probe_up_is_not_skipped_on_a_shape_timed_once() {
+    let mut m = DepthModel::new(true).steady_prices(true);
+    for (rows, ms) in [(1, 18.0), (2, 20.0), (3, 21.8)] {
+        steady(&mut m, rows, ms);
+    }
+    // The 4-row shape timed only at its first two steps, the second a steady one.
+    m.record_step(4, 51.6);
+    m.record_step(4, 51.6);
+    m.record_step(3, 21.8);
+    m.record_passes(1, 1, 1.0);
+    assert!(!m.settled(4));
+    let gains = geo(0.8, 3);
+    m.one_sequence(1);
+    let mut picks = Vec::new();
+    for i in 0..48 {
+        let k = m.choose(&gains, 3);
+        let ms = [18.0, 20.0, 21.8, 23.7][k];
+        m.record_step(1 + k, ms);
+        m.record_drafts(k, k, &[], k.min([3, 2, 3, 1][i % 4]));
+        picks.push(k);
+    }
+    let first = picks.iter().position(|&k| k == 3);
+    assert!(first.is_some_and(|i| i >= 8), "{picks:?}");
+    assert!(m.settled(4));
+    assert_eq!(picks.last(), Some(&3), "{picks:?}");
+}
