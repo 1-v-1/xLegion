@@ -66,7 +66,7 @@
       measured for each depth. A batch of users also tries the next depth early, so four users climb to the depth that
       pays in a dozen steps instead of sitting one below it (<a href="https://github.com/eelgaev/Legion/pull/401">#401</a>).</p>
       <h2>The V100 caught it</h2>
-      <p>The first version was tested on a Spark and looked good. Then I ran it on the AC922 overnight and one user got
+      <p>The first version was tested on a Spark and looked good. On the AC922 overnight, one user got
       3-4% slower with Qwen4-35B-A3B, and up to 7% slower in Gemma chats. The cost model only counted GPU work, so it
       missed the 0.5-0.9 ms of host time every V100 step pays. That made one draft look cheaper than it is, and the
       policy dropped to depth 1 on half the steps, where main does it on a fifth. Now the host share of a step is

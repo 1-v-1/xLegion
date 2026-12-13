@@ -66,7 +66,7 @@
       (<a href="https://github.com/eelgaev/Legion/pull/406">#406</a>).</p>
 
       <h2>The catch at 8K</h2>
-      <p>My first try lost 4.5% at 8K. Qwen4-35B-A3B has a 19 GiB n-gram embedding table (FP8, one table that one of
+      <p>The first version lost 4.5% at 8K. Qwen4-35B-A3B has a 19 GiB n-gram embedding table (FP8, one table that one of
       its layers adds in) that Legion reads from the file row by row, and the read-ahead for a new prompt was sized by the step. With 16K steps, an 8K prompt's
       first step waited for all 8K tokens' rows, while 4K steps start after 4K of them and read the rest while the GPU
       works. Now a prompt's first step is one 4K cell and its read-ahead only covers that cell. After that come 16K
