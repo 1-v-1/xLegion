@@ -4498,6 +4498,9 @@ impl LmEngine {
         let id = model_id(&cfg, &gguf);
         // Bigger prompt steps on the default steps' grid where they keep those steps' bits
         // (#1375): `--max-batch-tokens`, `--prefill-chunk` or `--prompt-step-grid` keep theirs.
+        // `small_steps`: the default steps they replace, taken back at the KV fit when the pool
+        // does not fit beside the big steps' buffers (#1183).
+        let mut small_steps = None;
         if cfg.prompt_steps_auto
             && grid::big_steps_default(
                 gguf.architecture().as_deref(),
@@ -4508,6 +4511,7 @@ impl LmEngine {
                 cfg.node.is_some() || cfg.tp_net.is_some() || cfg.tp_pair.is_some(),
             )
         {
+            small_steps = Some((cfg.max_batch_tokens, cfg.prefill_chunk));
             cfg.max_batch_tokens = grid::BIG_STEP;
             cfg.prefill_chunk = grid::BIG_STEP;
             cfg.prompt_grid = MAX_BATCH_TOKENS_INTEGRATED;
@@ -5348,6 +5352,9 @@ impl LmEngine {
                 crate::ggml::fresh_plans(),
             );
         let charged = |kept: usize| crate::model::core::prompt_buffers(kept, buffers_shared);
+        // The prompt step the fits charge: `--max-batch-tokens`, or a smaller one the big
+        // steps' default falls back to (`small_steps`, below).
+        let step_tokens = std::cell::Cell::new(cfg.max_batch_tokens);
         // `buffers`: the prompt graphs' compute buffers each stage is charged for, one per kept
         // graph ([`lean_prompt_graphs`]) or the shared ones (`charged`).
         let fit_with = |ring: Option<KvRing>, log: bool, buffers: usize| {
@@ -5360,7 +5367,7 @@ impl LmEngine {
                     let state_bytes = state_bytes_with(layers, ring);
                     let reserve = kv_headroom_step(
                         dev.kind(),
-                        cfg.max_batch_tokens,
+                        step_tokens.get(),
                         cfg.uma_free,
                         buffers,
                         chunked,
@@ -5434,13 +5441,27 @@ impl LmEngine {
         // Prompt steps over 4,096 tokens on a GPU sharing the host's memory (#1183): when the
         // pool (as given, else a context) does not fit beside three kept prompt graphs' buffers,
         // the stage keeps fewer, down to one; smaller steps keep three as before.
-        let lean = lean_steps(shared, layout.stages.len(), cfg.tp, cfg.max_batch_tokens)
-            && mode != ExpertMode::Cache
+        let lean_ok = mode != ExpertMode::Cache
             && cfg.tp_pair.is_none()
             && cfg.kv_host_tokens.is_none_or(|t| t == 0);
         let pool_need = cfg
             .kv_cache_tokens
             .map_or(ctx_blocks, |t| t.div_ceil(KV_BLOCK));
+        // The big steps' default (#1375) where the pool does not fit beside even one kept graph
+        // of that step (Qwen3.8-Flash-Next NVFP4 beside a 262,144-token pool on a GB10, #1183):
+        // the default steps, as without the big steps, instead of refusing the load. A pool
+        // that fits keeps the big step. Smaller steps on the grid were tried: 12,288 with one
+        // kept graph left the same output but cost 5% at 32K (graph builds no longer hidden).
+        let mut back_to_small = false;
+        if let Some((small, _)) = small_steps
+            && ring.is_none()
+            && lean_ok
+            && fit_with(ring, false, charged(1)).is_some_and(|f| f.0 < pool_need)
+        {
+            step_tokens.set(small);
+            back_to_small = true;
+        }
+        let lean = lean_steps(shared, layout.stages.len(), cfg.tp, step_tokens.get()) && lean_ok;
         let prompt_graphs = lean_prompt_graphs(lean, |kept| {
             fit_with(ring, false, charged(kept)).is_none_or(|f| f.0 >= pool_need)
         });
@@ -5478,6 +5499,22 @@ impl LmEngine {
             );
         } else {
             vram_saved.set(if saved_host { 0 } else { saved_slots });
+        }
+        if back_to_small && let Some((max_batch, chunk)) = small_steps {
+            // The default steps, no grid, as without the big steps' default.
+            let big = cfg.max_batch_tokens;
+            cfg.max_batch_tokens = max_batch;
+            cfg.prefill_chunk = chunk;
+            cfg.prompt_grid = 0;
+            cfg.prompt_first_cell = 0;
+            crate::model::core::set_router_cell(0);
+            tracing::info!(
+                max_batch_tokens = cfg.max_batch_tokens,
+                big_step = big,
+                kv_tokens = pool_need * KV_BLOCK,
+                "prompt steps: the default steps, the KV pool does not fit beside one kept \
+                 prompt graph's buffer at the big step"
+            );
         }
         if prompt_graphs < PROMPT_GRAPHS {
             tracing::info!(
