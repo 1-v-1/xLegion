@@ -454,6 +454,10 @@ impl Backend {
         late: Option<LateInput<'_>>,
     ) -> Result<(), GgmlError> {
         self.prepare_kept(kept)?;
+        // A prompt step's graph initialized alone (`--meta-co-init`): launched without waiting,
+        // the step's other graphs initialized again while it computes, then waited for.
+        let behind =
+            super::co_init::on() && self.is_meta() && self.kept_state().co.behind(kept.serial());
         let plain = self.kept_state().plain;
         self.kept_state().computed(None);
         // SAFETY: a live backend and an allocated kept graph, used from this thread only (&mut).
@@ -461,7 +465,7 @@ impl Backend {
             run_graph(
                 self.raw.as_ptr(),
                 kept.graph().raw(),
-                sync,
+                sync && !behind,
                 late,
                 Some(kept.kept_run()),
             )
@@ -469,7 +473,36 @@ impl Backend {
         self.kept_state().plain = plain;
         self.kept_state().computed(Some(kept));
         self.co_computed(Some(kept));
+        if behind {
+            let t = std::time::Instant::now();
+            // SAFETY: of this backend's kept graphs only `kept` runs (launched above, and
+            // its tensors stay filed where they are); the others are idle (&mut).
+            let co = unsafe { super::co_init::co_init_behind(&mut self.kept_state().co, kept) };
+            if let Ok(n) = co
+                && n > 0
+            {
+                super::meta::count_reinit(t.elapsed());
+                self.kept_state().reinits.0 += 1;
+                self.kept_state().reinits.1 += n as u64;
+            }
+            if sync || co.is_err() {
+                self.synchronize();
+            }
+            r?;
+            co?;
+            return Ok(());
+        }
         r
+    }
+
+    /// With `--meta-co-init` on a meta backend: `kept` is a prompt step's graph, initialized
+    /// alone and never with the step's other graphs; those are initialized again behind its
+    /// launch, while it computes ([`super::co_init::co_init_behind`]). Host bookkeeping only:
+    /// the same graphs run with the same tensors.
+    pub fn solo_kept(&self, kept: &super::KeptGraph) {
+        if super::co_init::on() && self.is_meta() {
+            self.kept_state().co.solo(kept.serial());
+        }
     }
 
     /// Records `kept`'s stage-graph captures now, without running it, for its first

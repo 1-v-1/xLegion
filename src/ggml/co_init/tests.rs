@@ -180,3 +180,50 @@ fn pinned_graphs_stay_behind_when_none_of_them_runs() {
     c.sort_unstable();
     assert_eq!(c, vec![DRAFT]);
 }
+
+#[test]
+fn a_prompt_graph_is_never_a_companion_and_gets_the_steps_graphs() {
+    // A prompt step's graph (solo) after a reply's steps: the step's graphs go along with it,
+    // it never goes along with them.
+    const PROMPT: u64 = 6;
+    let mut s = State::default();
+    s.solo(PROMPT);
+    for g in [VERIFY, TAKE_IN, DRAFT] {
+        s.init(g, resident(g));
+    }
+    for _ in 0..ACTIVE {
+        for g in [VERIFY, TAKE_IN, DRAFT] {
+            s.computed(Some((g, used(g))));
+        }
+    }
+    // Its initialization after those rebuilds drops the others.
+    s.init(PROMPT, resident(VERIFY));
+    s.computed(Some((PROMPT, used(VERIFY))));
+    let mut c = s.companions(PROMPT, s.co_at);
+    c.sort_unstable();
+    assert_eq!(c, vec![VERIFY, TAKE_IN, DRAFT]);
+    // Initialized behind its launch: they stay valid through the next steps.
+    for g in c {
+        s.init(g, resident(g));
+    }
+    for g in [VERIFY, TAKE_IN, DRAFT] {
+        assert!(s.valid(g), "graph {g}");
+        s.computed(Some((g, used(g))));
+    }
+    // And the prompt graph, dropped meanwhile, is never initialized with them.
+    assert!(!s.valid(PROMPT));
+    s.init(TAKE_IN, resident(TAKE_IN));
+    assert!(!s.companions(VERIFY, 0).contains(&PROMPT));
+}
+
+#[test]
+fn forgetting_a_solo_graph_drops_its_wait() {
+    const PROMPT: u64 = 6;
+    let mut s = State::default();
+    s.solo(PROMPT);
+    s.behind = Some(PROMPT);
+    assert!(s.behind(PROMPT));
+    s.forget(PROMPT);
+    assert!(!s.behind(PROMPT));
+    assert!(!s.solo.contains(&PROMPT));
+}

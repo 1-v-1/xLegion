@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemma 4 31B: graph setup hidden behind the prompt · Legion</title>
+  <meta name="description" content="On two V100s, the ~45 ms of per-request graph setup now runs while the prompt computes: short replies +5-14%, same output.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Gemma 4 31B: graph setup hidden behind the prompt · Legion">
+  <meta property="og:description" content="On two V100s, the ~45 ms of per-request graph setup now runs while the prompt computes: short replies +5-14%, same output.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-13 · <a href="./">all posts</a></p>
+      <h1>Gemma 4 31B: graph setup hidden behind the prompt</h1>
+      <p class="lede">Gemma 4 31B on an AC922 with two V100s (tensor parallel, MTP) paid ~45 ms of host-only graph setup on
+      every request, with both GPUs idle. That setup now runs while the prompt step computes: the first verify step of a
+      reply drops from 40-100 ms to ~25-30 ms, short replies get 5-14% faster, and the output is byte-identical.</p>
+
+      <h2>Where the 45 ms came from</h2>
+      <p>With tensor parallelism, ggml's meta backend keeps per-GPU copies of every graph's tensors in two rotating
+      containers. <code>--meta-co-init</code> files the step's graphs (verify, decode and the MTP head's passes) together
+      so they alternate without setup. But a new request's prompt graph lands in the other container and drops them,
+      so either the prompt step or the first verify step had to set them all up again: ~20K tensors at ~2.3 us each.</p>
+
+      <h2>What changed</h2>
+      <p>The prompt graph is now set up alone and launched without waiting. While the GPUs work on the prompt, the host
+      sets the step's graphs up again, then re-files the prompt graph next to them so its outputs can be read, and only
+      then waits. Same graphs, same tensors and memory, so same output: the <code>--deterministic</code> chat hashes match
+      the previous build. No new flag; it's part of <code>--meta-co-init</code>
+      (<a href="https://github.com/eelgaev/Legion/pull/408">#408</a>).</p>
+
+      <figure class="chart">
+        <h3>Gemma 4 31B QAT UD-Q4_K_XL, AC922 (2x V100), 1 user</h3>
+        <p class="note">tok/s over 8 requests, temperature 0, MTP k=3; before = main, after = #408.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">Short replies<small>32 tokens, production</small></div>
+            <div class="track">
+              <div class="b"><i style="width:63%"></i><span>64.9</span></div>
+              <div class="b after"><i style="width:72%"></i><span>73.8 (+13.7%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">Short replies<small>32 tokens, --deterministic</small></div>
+            <div class="track">
+              <div class="b"><i style="width:71%"></i><span>72.6</span></div>
+              <div class="b after"><i style="width:74%"></i><span>76.3 (+5.0%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">Chats<small>256 tokens, production</small></div>
+            <div class="track">
+              <div class="b"><i style="width:93%"></i><span>96.0</span></div>
+              <div class="b after"><i style="width:94%"></i><span>97.0 (+1.0%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">Chats<small>256 tokens, --deterministic</small></div>
+            <div class="track">
+              <div class="b"><i style="width:99%"></i><span>101.6</span></div>
+              <div class="b after"><i style="width:100%"></i><span>102.7 (+1.1%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <p>The overlap isn't completely free: on very short prompts the host work runs a little past the prompt's GPU
+      time, so time to first token goes up by 4-12 ms while the first verify step loses ~20 ms. Four users and a
+      5.7K-token prefill come out the same as before.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

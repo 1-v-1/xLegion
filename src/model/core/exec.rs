@@ -4275,6 +4275,10 @@ impl Executor {
             {
                 backend.pin_kept(kept);
             }
+            // A prompt step's graph: initialized alone, the step's graphs behind its launch.
+            if shape.iter().any(|g| !g.verify && g.n_tok > 1) {
+                backend.solo_kept(kept);
+            }
             backend.ready_kept(kept)?;
         }
         Ok(())
