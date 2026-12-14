@@ -2257,6 +2257,14 @@ fn fit_tp_cache(
     let mut tiered = None;
     if !matches!(tier, TpTier::Off) {
         let compute = measure(asked)?;
+        // §9.1: Strata's single knob. `--kv-resident N` derives the device segment (the
+        // cells kept in VRAM) before the split is computed; an explicit --kv-cache-tokens
+        // still wins over it.
+        if let Some(n) = cfg.switches.kv_resident {
+            if cfg.kv_cache_tokens.is_none() {
+                cfg.kv_cache_tokens = Some(n * KV_BLOCK);
+            }
+        }
         // `--kv-cache-tokens` with a tier: the blocks kept in the GPUs, as without --tp.
         let device = (layout.free_for_split(0, compute) / per.max(1))
             .min(want)
@@ -5839,6 +5847,20 @@ impl LmEngine {
             // `n_blocks - w` blocks instead of `n_blocks`. Scope: no sequence slots, no tail
             // lend reaching under the window, no tensor parallelism (Phase 1).
             let want = cfg.switches.kv_slot_cache_tokens;
+            // §9.1: with `--kv-resident N` and no explicit pool flag, the pool's ceiling
+            // is the same N - Strata's n_slots derives from kv-resident too.
+            let want = if want == 0 {
+                cfg.switches.kv_resident.map_or(0, |n| n * KV_BLOCK)
+            } else {
+                want
+            };
+            if want > 0 && cfg.switches.kv_resident.is_some() {
+                tracing::info!(
+                    resident_cells = cfg.switches.kv_resident,
+                    pool_ceiling_tokens = want,
+                    "kv resident: the device segment and the pool's ceiling both take N; the host segment is the remainder"
+                );
+            }
             // §4.10.31: what the flags asked for, in blocks, for the census's clamp test.
             let mut asked_blocks = 0usize;
             if want > 0 {

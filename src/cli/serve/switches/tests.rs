@@ -376,6 +376,7 @@ fn flags_set_their_switches() {
             expert_miss_overlap: Some(true),
             expert_peer_fetch: Some(true),
             kv_slot_cache_tokens: 262144,
+            kv_resident: None,
             kv_slot_cache_auto: false,
             kv_host_canonical: false,
             expert_peer_share: Some(Share { take: 3, every: 4 }),

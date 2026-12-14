@@ -160,6 +160,15 @@ scripts/determinism.py run <URL_A> a.json && scripts/determinism.py run <URL_B> 
 - `docs/`：`kv-slot-refactor-strata.md`（设计书 + 收口 + changelog）、porting notes
   §4.10.22-§4.10.39。
 
+### 9.1 两段形态：`--kv-resident N`（已落，2026-12-14）
+
+Strata 的记忆形态只有两段：设备段 + host 段，槽池尺寸由 `--kv-resident N` 导出。三个容量
+旗标切三段是 Legion 自己的历史形状。收口：`--kv-resident N`（cell 数）一个旋钮把设备段
+（= N 个 cell 的显存）和池子上限（= 同一个 N）定下来，host 段是余量、由 NUMA 自动或
+`--kv-host-tokens` 覆盖；三个旧旗标保留为显式覆盖项（给了谁谁赢）。推导点在
+`fit_tp_cache` 的 device 计算之前与池子定容的 `want` 处，加载日志打一行
+`kv resident:` 报推导结果。R7a/R7b 之后，N 才从"定容旋钮"变成"逐上下文的降级规则"。
+
 ## 9. R7：完全对齐 Strata 的 0/1 模式 + 自动切换（计划，2026-12-14）
 
 Strata 的 0/1 不是"两种布局"而是**一种形态加一条逐上下文的降级规则**：mode 1 的形态
