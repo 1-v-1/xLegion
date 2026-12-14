@@ -27,15 +27,23 @@ pub const MAP_CTL_INTS: usize = 16;
 /// block-reuse check (docs §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapLayout {
-    /// `n_blocks`: block → slot, -1 not resident, -2 claimed by the running resolve.
+    /// `n_blocks`: block → slot + 1, 0 not resident, `n_slots + 1` claimed by the running
+    /// resolve (+1-biased: 0 is the empty state, so the pools' zero-initialisation at
+    /// allocation is already correct and no init kernel runs).
     pub slot_of_block: usize,
-    /// `n_slots`: slot → block, -1 free.
+    /// `n_blocks`: the block's write-through dirty bit (docs §4.7-3): 1 since the mirror last
+    /// wrote the block, 0 since the resolve last loaded it — a resident block with the bit set
+    /// may hold cells of an earlier life under the same block number, and the resolve takes it
+    /// as a miss (a full-block reload) instead of a hit.
+    pub blk_dirty: usize,
+    /// `n_slots`: slot → block + 1, 0 free.
     pub slot_block: usize,
     /// `n_slots`: the resolve epoch that last used the slot.
     pub slot_stamp: usize,
     /// `n_slots`: the clock's reference bit.
     pub slot_ref: usize,
-    /// `n_slots`: the load generation, for the block-reuse check (docs §4.7-3).
+    /// `n_slots`: the load generation, incremented by every load (observability and the
+    /// resolve's own bookkeeping).
     pub slot_gen: usize,
     /// [`MAP_CTL_INTS`].
     pub ctl: usize,
@@ -49,20 +57,21 @@ impl MapLayout {
     pub fn new(n_blocks: usize, n_slots: usize) -> Self {
         MapLayout {
             slot_of_block: 0,
-            slot_block: n_blocks,
-            slot_stamp: n_blocks + n_slots,
-            slot_ref: n_blocks + 2 * n_slots,
-            slot_gen: n_blocks + 3 * n_slots,
-            ctl: n_blocks + 4 * n_slots,
-            miss_block: n_blocks + 4 * n_slots + MAP_CTL_INTS,
-            miss_slot: n_blocks + 5 * n_slots + MAP_CTL_INTS,
+            blk_dirty: n_blocks,
+            slot_block: 2 * n_blocks,
+            slot_stamp: 2 * n_blocks + n_slots,
+            slot_ref: 2 * n_blocks + 2 * n_slots,
+            slot_gen: 2 * n_blocks + 3 * n_slots,
+            ctl: 2 * n_blocks + 4 * n_slots,
+            miss_block: 2 * n_blocks + 4 * n_slots + MAP_CTL_INTS,
+            miss_slot: 2 * n_blocks + 5 * n_slots + MAP_CTL_INTS,
         }
     }
 
     /// The `slot_map-{il}` tensor's length in i32 elements for `n_blocks` blocks and
     /// `n_slots` slots.
     pub fn len_with(n_blocks: usize, n_slots: usize) -> usize {
-        n_blocks + 5 * n_slots + MAP_CTL_INTS + 2 * n_slots
+        2 * n_blocks + 5 * n_slots + MAP_CTL_INTS + 2 * n_slots
     }
 }
 

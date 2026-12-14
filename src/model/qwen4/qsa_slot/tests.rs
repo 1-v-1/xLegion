@@ -170,6 +170,103 @@ fn resolve_stamps_hits_on_the_next_epoch() {
 }
 
 #[test]
+fn resolve_reloads_a_dirtied_block() {
+    let (nb, ns) = (8, 4);
+    let ctx = Context::new(32, 32);
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
+    let m = MapLayout::new(nb, ns);
+    let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
+    let sk = input(types::F16, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let sv = input(types::F16, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let k = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
+    let v = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
+    let sel = input(types::I32, &[5, 1]);
+    let table = input(types::I32, &[nb as i64, 1]);
+    let cells = [66i32, 70];
+    let cells_t = input(types::I32, &[cells.len() as i64]);
+    let (kdat, vdat) = pool_data(nb);
+    map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
+    k.set_f32(&kdat);
+    v.set_f32(&vdat);
+    table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
+    cells_t.set_i32(&cells);
+
+    let mut backend = cpu();
+    let mut compute = |graph_nodes: Vec<Tensor<'_>>| {
+        let mut graph = ctx.new_graph(8);
+        for t in graph_nodes {
+            graph.expand(t);
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+            .unwrap();
+        backend.compute(&graph).unwrap();
+    };
+    let resolve_node = |rows: &[i32]| {
+        sel.set_i32(rows);
+        ctx.external_with(
+            &RESOLVE,
+            types::I32,
+            [1, 1, 1, 1],
+            &[map, sk, sv, k, v, sel, table],
+            &[nb as i32, ns as i32, 0],
+        )
+    };
+
+    // One resolve loads block 1 (generation 1 on its slot).
+    let first = {
+        compute(vec![resolve_node(&[1, 66, -1, -1, -1])]);
+        map.to_i32()
+    };
+    let sl = first[m.slot_of_block + 1];
+    assert!((1..=ns as i32).contains(&sl), "block 1 placed: {sl}");
+    assert_eq!(first[m.slot_gen + (sl - 1) as usize], 1);
+    assert_eq!(first[m.blk_dirty + 1], 0, "a load leaves the bit clear");
+
+    // The write-through marks the block: its cells land in the slot, the bit goes up.
+    compute(vec![ctx.external_with(
+        &SLOT_CELLS,
+        types::I32,
+        [cells.len() as i64, 1, 1, 1],
+        &[cells_t, map],
+        &[nb as i32, ns as i32],
+    )]);
+    assert_eq!(
+        map.to_i32()[m.blk_dirty + 1],
+        1,
+        "the mirror marked the block"
+    );
+
+    // A new life writes different data under the same block number.
+    let fresh: Vec<f32> = kdat.iter().map(|x| *x + 11.0).collect();
+    k.set_f32(&fresh);
+
+    // The next resolve takes the block as a miss: the slot reloads every cell, so the block
+    // reads only its new life's data (docs §4.7-3).
+    let second = {
+        compute(vec![resolve_node(&[1, 66, -1, -1, -1])]);
+        map.to_i32()
+    };
+    assert_eq!(second[m.blk_dirty + 1], 0, "the reload cleared the bit");
+    assert_eq!(second[m.ctl], 2, "the epoch advanced");
+    let sl2 = second[m.slot_of_block + 1];
+    assert!(
+        (1..=ns as i32).contains(&sl2),
+        "block 1 placed again: {sl2}"
+    );
+    let sk2 = sk.to_f32();
+    for r in 0..ROW as usize {
+        for c in 0..KV_BLOCK {
+            let dst = ((sl2 - 1) as usize * KV_BLOCK + c) * ROW as usize + r;
+            assert_eq!(
+                sk2[dst],
+                fresh[c * ROW as usize + r],
+                "the slot holds the new life's K"
+            );
+        }
+    }
+}
+
+#[test]
 fn slot_cells_map_residents_and_pad() {
     let (nb, ns) = (8, 4);
     let ctx = Context::new(32, 32);
@@ -202,4 +299,7 @@ fn slot_cells_map_residents_and_pad() {
         vec![1 * 64 + 2, 1 * 64 + 6, pad, pad, pad],
         "residents to their slot cells, the rest to the pad"
     );
+    // The write-through's mark: the resident block's dirty bit went up (docs §4.7-3).
+    let m = MapLayout::new(nb, ns);
+    assert_eq!(map.to_i32()[m.blk_dirty + 1], 1);
 }

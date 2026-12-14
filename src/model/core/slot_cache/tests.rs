@@ -37,11 +37,15 @@ fn the_map_layout_is_contiguous_and_covers_every_array() {
     let (n_blocks, n_slots) = (500, 1024);
     let m = MapLayout::new(n_blocks, n_slots);
     assert_eq!(m.slot_of_block, 0);
-    assert_eq!(m.slot_block, n_blocks);
-    assert_eq!(m.slot_stamp, n_blocks + n_slots);
-    assert_eq!(m.slot_ref, n_blocks + 2 * n_slots);
-    assert_eq!(m.slot_gen, n_blocks + 3 * n_slots);
-    assert_eq!(m.ctl, n_blocks + 4 * n_slots);
+    assert_eq!(
+        m.blk_dirty, n_blocks,
+        "the dirty bit is per block, after the map"
+    );
+    assert_eq!(m.slot_block, 2 * n_blocks);
+    assert_eq!(m.slot_stamp, 2 * n_blocks + n_slots);
+    assert_eq!(m.slot_ref, 2 * n_blocks + 2 * n_slots);
+    assert_eq!(m.slot_gen, 2 * n_blocks + 3 * n_slots);
+    assert_eq!(m.ctl, 2 * n_blocks + 4 * n_slots);
     assert_eq!(m.miss_block, m.ctl + MAP_CTL_INTS);
     assert_eq!(m.miss_slot, m.miss_block + n_slots);
     assert_eq!(

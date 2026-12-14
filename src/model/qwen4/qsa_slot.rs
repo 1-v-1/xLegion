@@ -135,6 +135,7 @@ mod cuda {
     pub struct SlotResolve {
         pub ctl: *mut i32,
         pub slot_of_block: *mut i32,
+        pub blk_dirty: *mut i32,
         pub slot_block: *mut i32,
         pub slot_stamp: *mut i32,
         pub slot_ref: *mut i32,
@@ -165,6 +166,7 @@ mod cuda {
     pub struct SlotCells {
         pub cells: *const i32,
         pub map: *const i32,
+        pub dirty: *mut i32,
         pub n_blocks: i32,
         pub n_slots: i32,
         pub n: i32,
@@ -196,6 +198,7 @@ unsafe fn cuda_resolve(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         let p = cuda::SlotResolve {
             ctl: base.add(m.ctl),
             slot_of_block: base.add(m.slot_of_block),
+            blk_dirty: base.add(m.blk_dirty),
             slot_block: base.add(m.slot_block),
             slot_stamp: base.add(m.slot_stamp),
             slot_ref: base.add(m.slot_ref),
@@ -236,9 +239,12 @@ unsafe fn cuda_slot_cells(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     // SAFETY: a node made by `mirror`, device tensors of the stream's device.
     unsafe {
         let params = crate::ggml::external_params(dst);
+        let (nb, ns) = (params[0] as usize, params[1] as usize);
+        let map = (*dst.src[1]).data as *mut i32;
         let p = cuda::SlotCells {
             cells: (*dst.src[0]).data as *const i32,
-            map: (*dst.src[1]).data as *const i32,
+            map,
+            dirty: map.add(MapLayout::new(nb, ns).blk_dirty),
             n_blocks: params[0],
             n_slots: params[1],
             n: dst.ne[0] as i32,
@@ -269,9 +275,10 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             (src(0), src(1), src(2), src(3), src(4), src(5), src(6));
         let m = MapLayout::new(nb, ns);
         let base = map.data as *mut i32;
-        let (ctl, sob, sblock, stamp, refb, sgen) = (
+        let (ctl, sob, dirty, sblock, stamp, refb, sgen) = (
             base,
             base.add(m.slot_of_block),
+            base.add(m.blk_dirty),
             base.add(m.slot_block),
             base.add(m.slot_stamp),
             base.add(m.slot_ref),
@@ -307,8 +314,20 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 let b = *tab.add(bc as usize);
                 let raw = *sob.add(b as usize);
                 if (1..=ns as i32).contains(&raw) {
-                    *stamp.add((raw - 1) as usize) = epoch;
-                    *refb.add((raw - 1) as usize) = 1;
+                    let sl = (raw - 1) as usize;
+                    if *sblock.add(sl) == b && *dirty.add(b as usize) == 0 {
+                        *stamp.add(sl) = epoch;
+                        *refb.add(sl) = 1;
+                    } else {
+                        // Stale (docs §4.7-3): the slot holds cells of an earlier life under
+                        // this block number (the write-through dirtied it), or another block's
+                        // number is in it. Give the slot back and take the block as a miss —
+                        // the copy refills every cell.
+                        *sob.add(b as usize) = 0;
+                        *sblock.add(sl) = 0;
+                        *sob.add(b as usize) = claimed;
+                        misses.push(b);
+                    }
                 } else if raw == 0 {
                     *sob.add(b as usize) = claimed;
                     misses.push(b);
@@ -358,6 +377,7 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             *refb.add(sl) = 1;
             *sgen.add(sl) += 1;
             *sob.add(b as usize) = sl as i32 + 1;
+            *dirty.add(b as usize) = 0; // the slot holds every cell of this load now
         }
         *ctl = epoch;
         *ctl.add(1) = hand;
@@ -403,9 +423,10 @@ unsafe fn cpu_slot_cells(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let n = dst.ne[0] as usize;
         let (cells, map, dst) = (
             cells.data as *const i32,
-            map.data as *const i32,
+            map.data as *mut i32,
             dst.data as *mut i32,
         );
+        let dirty = map.add(MapLayout::new(nb, ns).blk_dirty);
         let pad = (ns * KV_BLOCK) as i32;
         let (lo, hi) = ((ith * n) / nth, ((ith + 1) * n) / nth);
         for i in lo..hi {
@@ -416,11 +437,14 @@ unsafe fn cpu_slot_cells(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             } else {
                 0
             };
-            *dst.add(i) = if sl >= 1 {
-                (sl - 1) * KV_BLOCK as i32 + cell % KV_BLOCK as i32
+            if sl >= 1 {
+                // The write-through's mark (docs §4.7-3): the next resolve reloads the block
+                // whole, so a block number that came back reads only its new life's data.
+                *dirty.add(b as usize) = 1;
+                *dst.add(i) = (sl - 1) * KV_BLOCK as i32 + cell % KV_BLOCK as i32;
             } else {
-                pad
-            };
+                *dst.add(i) = pad;
+            }
         }
     }
 }

@@ -36,6 +36,7 @@ struct legion_qsa_slot_resolve {
     int32_t *ctl;           // [0] epoch [1] hand [2] misses [3] overflow; u64 misses/lookups/
                             // calls at [4]/[6]/[8]
     int32_t *slot_of_block; // [n_blocks]  block -> slot + 1, 0 not resident, CLAIMED mid-resolve
+    int32_t *blk_dirty;     // [n_blocks]  the write-through dirty bit (docs §4.7-3)
     int32_t *slot_block;    // [n_slots]   slot -> block + 1, 0 free
     int32_t *slot_stamp;    // [n_slots]   the resolve epoch that last used the slot
     int32_t *slot_ref;      // [n_slots]   the clock's reference bit
@@ -120,8 +121,21 @@ __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) 
             const int sl_raw = p.slot_of_block[b];
             if (sl_raw >= 1 && sl_raw <= p.n_slots) {
                 const int sl = sl_raw - 1;
-                p.slot_stamp[sl] = epoch;
-                p.slot_ref[sl] = 1;
+                if (p.slot_block[sl] == b && p.blk_dirty[b] == 0) {
+                    p.slot_stamp[sl] = epoch;
+                    p.slot_ref[sl] = 1;
+                } else if (atomicCAS(&p.slot_of_block[b], sl_raw, 0) == sl_raw) {
+                    // Stale (docs §4.7-3): the slot holds cells of an earlier life under this
+                    // block number (the write-through dirtied it), or another block's number is
+                    // in it. Give the slot back and take the block as a miss — the copy refills
+                    // every cell, so a reuse under the same number reads only this life's data.
+                    // The CAS on the read value keeps two threads of one call (a verify step's
+                    // rows sharing a block) from claiming it twice.
+                    p.slot_block[sl] = 0;
+                    if (atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
+                        p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                    }
+                }
             } else if (sl_raw == 0 && atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
                 p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
             }
@@ -176,6 +190,7 @@ __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) 
         p.slot_ref[sl] = 1;
         p.slot_gen[sl] += 1;
         p.slot_of_block[b] = sl + 1;
+        p.blk_dirty[b] = 0;  // the slot holds every cell of this load now
     }
     if (threadIdx.x == 0) {
         p.ctl[0] = epoch;
@@ -229,6 +244,7 @@ int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStr
 struct legion_qsa_slot_cells {
     const int32_t *cells;  // [n]: the step's cells
     const int32_t *map;    // the layer's slot_map-{il} (slot_of_block at offset 0)
+    int32_t *dirty;        // the map's blk_dirty array (per block)
     int32_t n_blocks;
     int32_t n_slots;
     int32_t n;  // the cells' count
@@ -242,7 +258,16 @@ __global__ void slot_cells_kernel(legion_qsa_slot_cells p) {
         const int cell = p.cells[i];
         const int b = cell / BLK;
         const int sl = b < p.n_blocks ? p.map[b] : 0;
-        p.dst[i] = sl >= 1 ? (sl - 1) * BLK + cell % BLK : p.n_slots * BLK;
+        if (sl >= 1) {
+            // The write-through's mark (docs §4.7-3): this block's slot cells are being
+            // written, so the next resolve treats the block as stale and reloads it whole —
+            // a block number that came back reads only its new life's data. Every thread of
+            // a block writes the same 1.
+            p.dirty[b] = 1;
+            p.dst[i] = (sl - 1) * BLK + cell % BLK;
+        } else {
+            p.dst[i] = p.n_slots * BLK;
+        }
     }
 }
 

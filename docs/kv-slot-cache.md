@@ -191,11 +191,12 @@ slot_bytes = n_slots × KV_BLOCK × Σ_qsa层 layer_block_bytes(il)   （每 GPU
 七个独立数组——图内定址同样成立，张量数少一个是一个）：
 
 ```
-slot_of_block : i32[n_blocks]   块 → slot，-1 未驻留，-2 本次调用已认领
-slot_block    : i32[n_slots]    slot → 块，-1 空
+slot_of_block : i32[n_blocks]   块 → slot + 1，0 未驻留，n_slots+1 本次调用已认领
+blk_dirty     : i32[n_blocks]   写穿脏位（§4.7-3）：mirror 写时置 1，resolve 载入清 0
+slot_block    : i32[n_slots]    slot → 块 + 1，0 空
 slot_stamp    : i32[n_slots]    最近使用它的 resolve epoch
 slot_ref      : i32[n_slots]    clock 参考位
-slot_gen      : i32[n_slots]    载入代数（§4.7 的懒校验）
+slot_gen      : i32[n_slots]    载入代数（每次载入 +1）
 ctl           : i32[16]         epoch / hand / misses / overflow / u64 计数（同 Strata）
 miss_block, miss_slot : i32[n_slots]
 ```
@@ -273,17 +274,22 @@ MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft 
 2. **整体清空**：一个序列的块全部释放（回复结束、被抢占、radix 逐出到空）时对该层
    `reset` 语义——但注意 Legion 的池是共享的，**不能**照 Strata 按会话清；等价做法
    是走第 3 类逐块失效，整层清空只留给 `resize_kv` / 引擎重启这类全局事件。
-3. **块易主失效**（Legion 特有，Strata 没有对应物）：块回 free 表
-   （`BlockPool::decref` 归零处：`BlockTable::truncate` / `release`、lm.rs 的
-   `pool.decref` 各调用点、radix 逐出、抢占搬移）时，该块号不再代表原内容：
-   - **快路径（主）**：释放侧把 freed 块号攒进一个 host 端列表，下一次该层 resolve
-     前（或周期性）一个小核按列表清 `slot_of_block[b] = -1`、释放对应 slot
-     （`slot_block = -1`）。批量、低频、在图外；
-   - **慢路径（兜底）**：resolve/注意力核校验 `slot_block[slot_of_block[b]] == b &&
-     slot_gen[slot] == gen(b)`，不吻合按未驻留处理。快路径漏了也不出错，只丢命中率。
+3. **块易主失效**（Legion 特有，Strata 没有对应物）——实现为**读侧自愈**，释放侧
+   没有任何钩子（原设计的「host 端 freed 列表 + 小核清表」整个省掉，无 host–device
+   协调）：
 
-   块重新分配（`BlockTable::append`）不需要动作：新内容第一次被写时要么未驻留
-   （resolve 再载入），要么 write-through 落新代（代数 +1 由载入侧记）。
+   - **身份检查**：resolve 的命中路径验 `slot_block[sl] == b`——逐出总是清掉旧块的
+     表项（每 slot 至多一条活条目），跨 id 的残留条目当场降为 miss；
+   - **每块脏位**（`blk_dirty[n_blocks]`）：write-through 为写过的块置 1，resolve
+     载入时清 0。带位的驻留块——释放后**同号**复用、slot 里还是上一世细胞的块——
+     被 resolve 当 miss 整块重灌，于是复用的块号只读得到新世的数据；
+   - stale 分支的双 CAS（`sl_raw → 0 → claimed`）保证 verify 步两行选中同一 stale
+     块时只入一次 miss 表。
+
+   代价与边界：正在 append 的块每步每层被重灌一次（每序列 1 块，量级与读它一次
+   相当；P5 可用「生命计数」区分新世与同世 append）；stale 条目在 clock 逐出前占着
+   slot（命中率问题，非正确性问题）。注意力核的 `stamp == epoch` 检查不变：resolve
+   之后的新鲜度由它兜底，resolve 溢出时回落主池。
 
 ### 4.8 与既有机制的相互位置
 
@@ -312,7 +318,7 @@ MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft 
 |---|---|---|
 | P1 ✅ 代码已落（分支 `kv-slot-cache`） | 参数 + fit 接线 + slot 区/驻留图分配（不读不写，计数全零）：`--kv-slot-cache`（serve.rs）、`slot_cache::plan/slot_bytes/slot_blocks/MapLayout`（新模块 + 单测）、`KvPool::new_tiered` 的 slot 张量、`Executor::set_kv_slot_cache`、加载路径的设备段让位 + 启动日志 | Mac `cargo check --lib` 与基线逐条相同（25 个 Linux-only 错误恒定）、test cfg 下新文件零错误；**待 Linux 机**：`cargo test --lib slot_cache`、整机构建、`--kv-slot-cache 0` 同图、开起来看日志与显存账 |
 | P2 ✅ 代码已落（分支 `kv-slot-cache`） | resolve/copy 核（`src/cuda/kv_slot.cu`，Strata 移植 + +1 偏置）+ write-through（`qsa_slot::mirror`：`qsa_slot_cells` 核 + 同一 `set_rows`）+ `qsa_attn` 的 `attention_resolved`（slot 三输入、节点参数 0 标记、decode 两核按 stamp==epoch 选 base、CPU 参考同步）+ decode/verify 接线（`sparse_paged`）与写钩子（`KvPool::write` 旁） | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、`qsa_slot` 三个 CPU 单测（落位/拷贝逐字节/代际 stamp/pad 映射）；**待 Linux 机**：`cargo test --lib qsa_slot`、整机构建、greedy 开/关对拍、C=1 长上下文 decode 提速 |
-| P3 | 块释放失效钩子（快+慢路径）+ 抢占/radix 路径 + prompt 旁路 | 多序列混跑 + 抢占压测无错读；radix 命中路径输出不变 |
+| P3 ✅ 代码已落（分支 `kv-slot-cache`） | 块易主失效，实现为读侧自愈（§4.7-3）：身份检查 + 每块 `blk_dirty` 位（write-through 置位、resolve 载入清位）+ stale 分支双 CAS；prompt 旁路 P2 已接 | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、4 个 CPU 单测（含同号复用自愈与脏位置/清）；**待 Linux 机**：`cargo test --lib qsa_slot`、多序列混跑 + 抢占压测无错读、radix 命中路径输出不变 |
 | P4 | 计数/metrics/statusline + `docs/serving.md` 条目 + A/B bench | `--kv-host-tokens` 单独 vs +slot cache 的 decode tok/s、miss 率、显存占用三件套 |
 | P5（可选） | 懒写穿（读时校验代际、免 write-through）、钉尾块、auto 定容调优 | 以 P4 的 A/B 为基线逐项量 |
 
