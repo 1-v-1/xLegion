@@ -1136,35 +1136,66 @@ const BYPASS_MIN_SAMPLES: u64 = 2000;
 const BYPASS_BAD_POLLS: u32 = 3;
 const BYPASS_PROBE_EVERY: u32 = 30;
 
-struct BypassState {
+/// §4.10.29 (R4): one ledger owns every VRAM-KV decision - the prefill-period lending,
+/// the local-only idling and the served%-driven bypass - under one lock, and every
+/// transition logs one line carrying the numbers the invariants are measured against:
+/// canonical blocks in use, the device range's blocks, the served share, and the cache's
+/// state. The three feeds stay separate entry points because the worker computes them at
+/// different places in the poll; they mutate one state.
+struct Ledger {
     /// The counters of the previous poll (`None` before the first): the deltas this one
     /// judges come from the pair.
     last: Option<SlotCounters>,
-    on: bool,
-    bad: u32,
+    bypass_on: bool,
+    bypass_bad: u32,
     probe_in: u32,
     probing: bool,
+    local_on: bool,
+    dormant: bool,
+    lend_streak: u32,
+    served: f64,
+    used: u64,
+    cap: u64,
 }
 
 /// The controller's state (one worker thread polls; the lock is the formality).
-static BYPASS: std::sync::Mutex<BypassState> = std::sync::Mutex::new(BypassState {
+static LEDGER: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger {
     last: None,
-    on: false,
-    bad: 0,
+    bypass_on: false,
+    bypass_bad: 0,
     probe_in: 0,
     probing: false,
+    local_on: false,
+    dormant: false,
+    lend_streak: 0,
+    served: 0.0,
+    used: 0,
+    cap: 0,
 });
+
+fn ledger_line(st: &Ledger, what: &str) {
+    tracing::info!(
+        blocks_in_use = st.used,
+        device_blocks = st.cap,
+        served = (st.served * 100.0).round() / 100.0,
+        local_only = st.local_on,
+        bypass = st.bypass_on,
+        slot_pool_released = st.dormant,
+        "{}",
+        what
+    );
+}
 
 /// Feed one stats poll's summed counters (the status line's pace). Cheap arithmetic.
 pub(crate) fn poll_bypass(c: SlotCounters) {
     let (enabled, lo, hi) = bypass_knobs();
-    if *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) {
+    let mut st = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    if st.local_on {
         // §4.10.25: local-only wins over bypass - while the cache idles, served% carries
         // no information; the bypass flag keeps whatever it was and nothing is logged.
         return;
     }
-    let mut st = BYPASS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(prev) = st.last else {
+    let Some(prev) = st.last.take() else {
         st.last = Some(c);
         return;
     };
@@ -1172,9 +1203,10 @@ pub(crate) fn poll_bypass(c: SlotCounters) {
     let hits = c.hits.saturating_sub(prev.hits);
     st.last = Some(c);
     if !enabled {
-        if st.on {
-            st.on = false;
+        if st.bypass_on {
+            st.bypass_on = false;
             apply_bypass(false);
+            ledger_line(&st, "kv slot cache: auto-bypass off (the switch says so)");
         }
         return;
     }
@@ -1182,17 +1214,15 @@ pub(crate) fn poll_bypass(c: SlotCounters) {
     else {
         return;
     };
-    if st.on {
+    st.served = served;
+    if st.bypass_on {
         if st.probing {
             // This interval ran with the window live: its numbers are the verdict.
             st.probing = false;
             if served >= hi {
-                st.on = false;
-                st.bad = 0;
-                tracing::info!(
-                    served = (served * 100.0).round() / 100.0,
-                    "kv slot cache: auto-bypass released (the window earns its keep again)"
-                );
+                st.bypass_on = false;
+                st.bypass_bad = 0;
+                ledger_line(&st, "kv slot cache: auto-bypass released (the window earns its keep again)");
             } else {
                 st.probe_in = BYPASS_PROBE_EVERY;
             }
@@ -1203,32 +1233,27 @@ pub(crate) fn poll_bypass(c: SlotCounters) {
             st.probing = true;
             st.probe_in = BYPASS_PROBE_EVERY;
             apply_bypass(false);
-            tracing::info!(
-                "kv slot cache: probing the window (one poll interval with it live)"
-            );
+            ledger_line(&st, "kv slot cache: probing the window (one poll interval with it live)");
         }
         return;
     }
     if served < lo {
-        st.bad += 1;
+        st.bypass_bad += 1;
     } else {
-        st.bad = 0;
+        st.bypass_bad = 0;
     }
-    if st.bad >= BYPASS_BAD_POLLS {
-        st.on = true;
-        st.bad = 0;
+    if st.bypass_bad >= BYPASS_BAD_POLLS {
+        st.bypass_on = true;
+        st.bypass_bad = 0;
         st.probe_in = BYPASS_PROBE_EVERY;
         apply_bypass(true);
-        tracing::info!(
-            served = (served * 100.0).round() / 100.0,
-            "kv slot cache: auto-bypass on (the window was not paying: it keeps, pages nothing)"
-        );
+        ledger_line(&st, "kv slot cache: auto-bypass on (the window was not paying: it keeps, pages nothing)");
     }
 }
 
 /// Whether the window is bypassed right now (the log and the panel read it).
 pub(crate) fn bypassed() -> bool {
-    BYPASS.lock().map_or(false, |st| st.on)
+    LEDGER.lock().map_or(false, |st| st.bypass_on)
 }
 
 /// §4.10.23: local-only mode - the slot cache idles while every block in use fits the
@@ -1238,17 +1263,17 @@ pub(crate) fn bypassed() -> bool {
 const LOCAL_ENTER: (u64, u64) = (9, 10);
 const LOCAL_EXIT: (u64, u64) = (19, 20);
 
-static LOCAL: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-
 /// Feed one stats poll's blocks-in-use and the device range's blocks. Cheap arithmetic;
-/// a transition writes the pinned flag and says so once.
+/// a transition writes the pinned flag and logs a ledger line.
 pub(crate) fn poll_local(used: u64, cap: u64) {
     if cap == 0 || !active() {
         // No device range, or no slot state at all (the cache off): nothing to idle.
         return;
     }
-    let on = *LOCAL.lock().unwrap_or_else(|e| e.into_inner());
-    let want = if on {
+    let mut st = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    st.used = used;
+    st.cap = cap;
+    let want = if st.local_on {
         // Stay on until the load grows past the exit mark; between the two marks the
         // state holds. (The first cut asked the on-side the wrong question - "is the
         // load above the exit mark" - which read a 60% load as both "turn on" and
@@ -1257,16 +1282,14 @@ pub(crate) fn poll_local(used: u64, cap: u64) {
     } else {
         used * LOCAL_ENTER.1 <= cap * LOCAL_ENTER.0
     };
-    if want == on {
+    if want == st.local_on {
         return;
     }
-    *LOCAL.lock().unwrap_or_else(|e| e.into_inner()) = want;
+    st.local_on = want;
     set_local_only(want);
-    tracing::info!(
-        blocks_in_use = used,
-        device_blocks = cap,
-        local_only = want,
-        "kv slot cache: local-only mode (the slot cache idles while every block fits the device range)"
+    ledger_line(
+        &st,
+        "kv slot cache: local-only mode (the slot cache idles while every block fits the device range)",
     );
 }
 
@@ -1277,40 +1300,39 @@ pub(crate) fn poll_local(used: u64, cap: u64) {
 /// polls on each side, and only with decode idle: a concurrent decode keeps the cache.
 const LEND_POLLS: u32 = 3;
 
-static LEND: std::sync::Mutex<(bool, u32)> = std::sync::Mutex::new((false, 0));
-
-/// Feed one stats poll's phase counts. Cheap arithmetic; a transition logs once.
+/// Feed one stats poll's phase counts. Cheap arithmetic; a transition logs a ledger line.
 pub(crate) fn poll_lend(prefill_busy: bool, decode_busy: bool) {
     if !active() {
         return;
     }
-    let mut st = LEND.lock().unwrap_or_else(|e| e.into_inner());
-    if st.0 {
+    let mut st = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    if st.dormant {
         if decode_busy {
-            st.1 += 1;
-            if st.1 >= LEND_POLLS {
-                st.1 = 0;
-                st.0 = false;
+            st.lend_streak += 1;
+            if st.lend_streak >= LEND_POLLS {
+                st.lend_streak = 0;
+                st.dormant = false;
                 set_dormant(false);
-                tracing::info!("kv slot cache: decode returned - the slot pool's VRAM is back");
+                ledger_line(&st, "kv slot cache: decode returned - the slot pool's VRAM is back");
             }
         } else {
-            st.1 = 0;
+            st.lend_streak = 0;
         }
         return;
     }
     if prefill_busy && !decode_busy {
-        st.1 += 1;
-        if st.1 >= LEND_POLLS {
-            st.1 = 0;
-            st.0 = true;
+        st.lend_streak += 1;
+        if st.lend_streak >= LEND_POLLS {
+            st.lend_streak = 0;
+            st.dormant = true;
             set_dormant(true);
-            tracing::info!(
-                "kv slot cache: long prefill with decode idle - the slot pool's VRAM is                  released until decode returns"
+            ledger_line(
+                &st,
+                "kv slot cache: long prefill with decode idle - the slot pool's VRAM is released until decode returns",
             );
         }
     } else {
-        st.1 = 0;
+        st.lend_streak = 0;
     }
 }
 

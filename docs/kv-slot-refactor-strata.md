@@ -90,6 +90,7 @@ Strata：`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_q8.cu`、
   状态：已落（§4.10.28，整段释放/收回 + 滞回 + decode 并发不让）；"让给专家缓存"的
   分支未做（专家缓存在 prefill 期本来是出借方），记在案。
 - **R4 = T2**：四套开关/控制器合并成账本。验：regime 矩阵日志。
+  状态：R4a 已落（§4.10.29，单一 Ledger + 每转换一行账本行）；R4b 活块迁回未做。
 - **R5 = T5**：普查定容。验：加载期 refuse/通过两例。
 - **R6 = T6 清点**：保留清单逐项过 + MTP 环用数据复判。
 

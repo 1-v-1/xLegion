@@ -499,6 +499,22 @@ Strata 模式 1 的布局：正本全在 pinned + 映射的 host，显存只放�
 - 与 local-only 的关系：local-only 是"缓存有事但不用做"（空转），让渡是"缓存整段没活干"
   （释放）。两者互不覆盖：dormant 期间 local-only 的读退路径也无副本可错。
 
+### 4.10.29 统一显存账本（R4a，2026-12-14）
+
+重构 R4 的第一半（[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md) T2）：三套运行期
+控制器（prefill 让渡、local-only、served% 旁路）原来是三个 static、三份滞回、三种日志。
+现在是一个 `Ledger`（一把锁）持有全部状态：dormant / local_on / bypass_on / 探针计数 /
+served / used / cap。三个喂入点保持独立（worker 在 poll 的不同位置算它们），但改的是同一
+份状态，优先级在代码里读得出来：dormant 最高（让渡期间另两个不动作）、local-only 压过
+bypass（§4.10.25 的原规则）、bypass 最后。
+
+**每一次转换打一行账本行**，字段就是 G4 要的那组数：blocks_in_use、device_blocks、served、
+local_only、bypass、slot_pool_released——"每 regime 报三个数"从此是日志的内置行为，不是
+另造的观测。
+
+未做（记在案）：活块 host→device 迁回（R4b，chunk/块粒度的拷贝加表重写）；旗标降级为
+上下限在 R5。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，
