@@ -586,6 +586,21 @@ census 行 = WARN。任一格 FAIL 则退出码 1——矩阵跑完的退出码�
 不用人眼扫。`scripts/kv_cells.example` 是 cells 文件的模板（四种 regime 各一格：
 单发长 prefill、并发 decode、700K 对话、装得下的 local-only 格）。
 
+### 4.10.35 证据与不变量的对照（2026-12-14）
+
+四条不变量各自由哪份证据判，写死在案，验收时按表勾：
+
+- **G1**（槽副本不陈旧）：700K 同对话复跑，`kind=6` 计数 = 0（`kv_evidence.sh` 硬判）+
+  verify 面板 stale 不再涨 + greedy 同文本对关窗逐字节一致（`scripts/determinism.py
+  run/compare` 两次运行：一次 `--kv-slot-cache N`、一次 `--kv-slot-cache 0`）。
+- **G2**（各 regime 吃满显存）：`kv_evidence.sh` 每格的 census 行（split 三数）+ phase
+  行（tok/s）+ 账本行（blocks_in_use / device_blocks）；判据 = 装得下的格 local_only=true
+  且 blocks_in_use/device_blocks 接近 1、溢出的格 ledger 无整池空转行。
+- **G3**（溢出进 RAM）：启动日志 pinned/host 行（`kv_evidence.sh` 随格打印）+ 溢出格
+  link_GB/s 列有数（host 正本过链路）而 decode 不塌。
+- **G4**（无空转 regime）：每格账本行的 `slots_idle_gib` 低于阈值（脚本硬判，`KV_IDLE_GIB`
+  默认 2.0）；dormant 格该字段为 0（字节让出，不叫 idle）。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

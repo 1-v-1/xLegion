@@ -9,6 +9,9 @@
 #   G1  kind=6 lines must be zero (a stale slot copy; the mirror missed)
 #   G4  slots_idle_gib on every ledger line must stay under KV_IDLE_GIB (default 2.0)
 #       while the cache is live and serving nothing
+# G2 and G3 are printed, not judged: every tok/s line (the phase numbers the matrix is
+# read from) and every pinned/host line (G3's home: the overflow lives in pinned, mapped
+# RAM). A weak cell shows up as a phase line below its neighbours, by eye or by grep.
 #
 # Exit status 1 if any cell fails either check; warnings for a missing census line.
 set -u
@@ -21,7 +24,7 @@ while IFS= read -r line; do
     cmd=${cmd//\$MODEL/$MODEL}
     echo "== $line"
     out=$({ eval "$cmd" ; } 2>&1)
-    echo "$out" | grep -E "kv slot cache:|kind=6|prefill:|decode:" | sed 's/^/   /'
+    echo "$out" | grep -E "kv slot cache:|kind=6|prefill:|decode:|tok/s|pinned|host" | sed 's/^/   /'
     n6=$(echo "$out" | grep -c "kind=6" || true)
     nc=$(echo "$out" | grep -c "census" || true)
     nl=$(echo "$out" | grep -c "kv slot cache:" || true)
