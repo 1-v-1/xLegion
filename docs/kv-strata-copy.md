@@ -47,7 +47,17 @@ verify（改职为镜像落位证明）、host 层（pinned+mapped）。
 - 弹性（`--kv-grow`）：Strata 门控 multi-GPU off ⇒ 6 卡上环是加载期承诺，不做运行期
   伸缩；记为已知代价（prefill 的读代价形状由 mode/N 决定，不由边界移动决定）。
 
-## 3. 定容与旗标面
+## 3. 定容与旗标面（§S0 已落：开关清扫）
+
+- 用户面只剩 **`--kv-resident N`**：N 个 cell 的显存环；0 或缺省 = mode 0（环吃下全部块，
+  host 层持有权威副本）。四个旧容量旗标（`--kv-cache-tokens / --kv-host-tokens /
+  --kv-slot-cache / --kv-slot-cache-auto`）与 `--kv-host-canonical` 已从 CLI 移除
+  （给了会报 unknown argument，诚实信号）；`LEGION_KV_SLOT_*` 三个 env 旋钮与
+  shadow 读一并删除；跨运行热集学习器（auto）随旗标退役。
+- LmConfig 的 `kv_cache_tokens / kv_host_tokens` 字段保留为内部覆盖项（测试在用），
+  CLI 不再暴露。
+- 定容：环 = min(N/64 或全块数, 设备预算)；有 host 层时 `hbm = 0`（正本的家家在 host）、
+  `host = 全块数`；clamp 必 warn（refuse, or say so）。
 
 - 普查（plan.hpp 式）：每 stage free VRAM −（dense 权重 + MTP + 状态 + 专家缓存份额）
   → 环的预算；`--kv-resident N` 给 cell 数时 n_slots = N/page 与预算取 min，

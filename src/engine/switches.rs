@@ -332,16 +332,13 @@ pub struct Switches {
     /// (neither capacity flag changes meaning), so its cost is KV capacity: sequences share
     /// the rest. It needs a host tier, an indexed sparse architecture and the cache types the
     /// sparse kernels read in place; the same output bits on and off.
-    pub kv_slot_cache_tokens: usize,
-    /// `--kv-resident N` (§9.1): Strata's single knob - cells per QSA layer kept resident
-    /// by the device segment; derives the device segment and the pool's ceiling.
+    /// `--kv-resident N` (kv-strata-copy.md): Strata's single knob - cells the VRAM ring
+    /// keeps resident; 0 or absent is mode 0.
     pub kv_resident: Option<usize>,
     /// `--kv-slot-cache-auto`: size the window from the previous run's measured hot set,
     /// the flag's number as the ceiling (docs/kv-streaming-porting-notes.md §4.10.19).
-    pub kv_slot_cache_auto: bool,
     /// `--kv-host-canonical`: mode 1's layout - every block's home is host memory and
     /// the slot pool carries the VRAM (docs/kv-streaming-porting-notes.md §4.10.24).
-    pub kv_host_canonical: bool,
     /// The peer's share of a layer's missed experts
     /// ([`crate::model::core::expert_mv::peer::set_share`]).
     pub expert_peer_share: Option<crate::model::core::expert_mv::peer::Share>,

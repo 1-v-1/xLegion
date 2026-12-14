@@ -873,44 +873,6 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     no_expert_peer_fetch: bool,
-    /// The KV slot cache's window in tokens (docs/kv-streaming-porting-notes.md): over a KV
-    /// host tier the first of the pool's device blocks become a window no sequence is ever
-    /// allocated, and the blocks a sparse-attention step selects are pulled into it on demand
-    /// (a second-chance clock picks the victims) instead of being read over the link on every
-    /// step. The window comes out of what `--kv-cache-tokens` opened - that flag and
-    /// `--kv-host-tokens` keep their meaning - so what it costs is KV capacity: sequences
-    /// share the rest of the pool. A wide window caches more selections and leaves less cache;
-    /// it may take the whole device range, in which case every KV write crosses the link. 0
-    /// (the default): off. The same output bits either way. Needs a host tier, the cache
-    /// types the sparse kernels read in place (q8_0/q4_0), and not `--kv-slots` or `--tp`
-    /// (Phase 1 scope). `--kv-vmm-keep` is fine while what it lends stays past the window;
-    /// where the tail would come under it, a slot would stop being device memory and the
-    /// window stays off, saying so at startup. A CEILING (§4.10.31): the census and
-    /// `--kv-slot-cache-auto` may size the pool below it, never above.
-    #[arg(long, value_name = "TOKENS", help_heading = HEADING)]
-    kv_slot_cache: usize,
-    /// `--kv-resident N` (Strata's single knob, §9.1): N cells per QSA layer the device
-    /// segment keeps resident - the device segment and the slot pool's ceiling both take
-    /// N, and the host segment is the remainder, derived. The three older capacity flags
-    /// stay as explicit overrides: whichever of them is given wins over the derivation.
-    #[arg(long, value_name = "CELLS", help_heading = HEADING)]
-    kv_resident: Option<usize>,
-    /// `--kv-host-canonical`: mode 1's layout - the pool's whole device range becomes
-    /// host-backed (Strata's mode 1: the authoritative K/V in pinned, mapped RAM), and
-    /// the `--kv-slot-cache` slot pool carries the VRAM. Writes then always land in host
-    /// memory - cheap on a coherent-NVLink host, not on PCIe - and first-touch reads
-    /// arrive through the resolve's claim. Needs `--kv-slot-cache`; off otherwise, saying
-    /// so at startup.
-    #[arg(long, help_heading = HEADING)]
-    kv_host_canonical: bool,
-    /// Size the `--kv-slot-cache` window from the previous run's measured hot set instead
-    /// of taking that flag's number (§4.10.19): the flag becomes the ceiling, and the
-    /// window is what the last run's reuse heat asked for - the resolve keeps a decaying
-    /// per-block heat and mirrors the count above the bar, saved between runs the way the
-    /// expert cache saves its routing heat. No learned file yet: the flag's number stands,
-    /// and this run's numbers save for the next.
-    #[arg(long, help_heading = HEADING)]
-    kv_slot_cache_auto: bool,
     /// --expert-peer-fetch without --expert-miss-overlap: the idle peer stages TAKE of every
     /// EVERY of a layer's missed experts (in the order of their first use, at most TAKE/EVERY of
     /// 16 a layer), the running GPU reads the rest in place over its own host link. Default 1/2
@@ -1871,10 +1833,7 @@ impl SwitchArgs {
             } else {
                 self.no_expert_peer_fetch.then_some(false)
             },
-            kv_slot_cache_tokens: self.kv_slot_cache,
             kv_resident: self.kv_resident,
-            kv_host_canonical: self.kv_host_canonical,
-            kv_slot_cache_auto: self.kv_slot_cache_auto,
             expert_peer_share: self.expert_peer_share,
             expert_peer_ctas: self.expert_peer_ctas.map(usize::from),
             qsa_scores_tc: self.qsa_scores_tc.then_some(true),

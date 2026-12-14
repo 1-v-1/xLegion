@@ -864,7 +864,8 @@ pub(crate) fn report_bad(bad: SlotBad) {
 pub(crate) fn shadow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LEGION_KV_SLOT_SHADOW").is_ok_and(|v| v != "0");
+        // §S0: the shadow read is gone with the switches; the window is the read path.
+        let on = false;
         if on {
             tracing::warn!(
                 "kv slots: SHADOW mode - the window is kept and filled, nothing reads from it"
@@ -1138,25 +1139,8 @@ pub(crate) fn report_bad(_: SlotBad) {}
 /// The auto-bypass's knobs, read once from the environment: `LEGION_KV_SLOT_BYPASS=0`
 /// takes the controller off; `LEGION_KV_SLOT_BYPASS_LO` / `_HI` (percent) move the bars.
 fn bypass_knobs() -> (bool, f64, f64) {
-    use std::sync::OnceLock;
-    static KNOBS: OnceLock<(bool, f64, f64)> = OnceLock::new();
-    *KNOBS.get_or_init(|| {
-        let pct = |k: &str, d: f64| {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(d)
-                / 100.0
-        };
-        let on = std::env::var("LEGION_KV_SLOT_BYPASS")
-            .map(|v| v != "0")
-            .unwrap_or(true);
-        (
-            on,
-            pct("LEGION_KV_SLOT_BYPASS_LO", 50.0),
-            pct("LEGION_KV_SLOT_BYPASS_HI", 75.0),
-        )
-    })
+    // §S0: the env knobs are gone with the switches; the bars are the design's.
+    (true, 0.50, 0.75)
 }
 
 /// The auto-bypass's hysteresis: bypass once poll intervals' selections come in under the

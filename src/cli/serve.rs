@@ -1529,25 +1529,6 @@ struct EngineArgs {
     /// (default: max-seqs x ctx-size, or what fits in device memory; with `--experts cache`
     /// at most the larger of ctx-size and 32768, so VRAM goes to expert slots).
     #[arg(long)]
-    kv_cache_tokens: Option<usize>,
-    /// Model engine: where the KV cache lives: `device` (GPU memory, sized to fit) or `managed`
-    /// (CUDA managed memory that may exceed it, paged by the driver, as llama.cpp's unified
-    /// memory: a capacity baseline; needs GGML_CUDA_ENABLE_UNIFIED_MEMORY=1 set, and lets
-    /// --kv-cache-tokens size the cache under --tp too).
-    #[arg(long, value_enum, default_value_t, env = "LEGION_KV_MEMORY")]
-    kv_memory: legion::engine::lm::KvMemory,
-    /// Model engine: KV cache tokens past what fits in GPU memory, in a host tier: pinned
-    /// memory on each GPU's NUMA node, read over the link (0: none).
-    /// Not given: automatic, a tier only when the context (--ctx-size, or the model's native
-    /// one) does not fit in a discrete GPU's memory, sized to the rest of the cache and what
-    /// the GPUs' NUMA nodes have free (the startup log says so and what it costs). A node's
-    /// free memory is its MemFree plus the page cache the kernel can drop for the pinned
-    /// tier (Active(file) + Inactive(file) less Mapped, Dirty and Writeback, at least 0), at
-    /// most MemTotal, less a margin of 16 GiB or 10% of the node, whichever is more. Long
-    /// contexts that reach the tier pay for the link (~68.5 GB/s on an AC922's NVLink, PCIe
-    /// about 3x slower): every host block is read once per decoded token.
-    #[arg(long, env = "LEGION_KV_HOST_TOKENS")]
-    kv_host_tokens: Option<usize>,
     /// Model engine, with --kv-host-tokens: tokens of GPU staging slots (taken from the GPU's
     /// KV blocks) that prompt steps copy the host tier's blocks into, so a step reads each host
     /// block over the link once rather than once per 64 query rows; steps reaching more host
@@ -2345,10 +2326,8 @@ pub async fn run(
                 max_seqs: e.max_seqs,
                 max_batch_tokens,
                 prefill_slots: e.prefill_slots,
-                kv_cache_tokens: e.kv_cache_tokens,
                 uma_free: uma_free_bytes(e.uma_free_gib),
                 kv_memory: e.kv_memory,
-                kv_host_tokens: e.kv_host_tokens,
                 kv_stage_tokens: e.kv_stage_tokens,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,

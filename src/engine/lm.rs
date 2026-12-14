@@ -5846,153 +5846,42 @@ impl LmEngine {
             // asked for, and what the window costs is KV capacity: sequences share
             // `n_blocks - w` blocks instead of `n_blocks`. Scope: no sequence slots, no tail
             // lend reaching under the window, no tensor parallelism (Phase 1).
-            let want = cfg.switches.kv_slot_cache_tokens;
-            // §9.1: with `--kv-resident N` and no explicit pool flag, the pool's ceiling
-            // is the same N - Strata's n_slots derives from kv-resident too.
-            let want = if want == 0 {
-                cfg.switches.kv_resident.map_or(0, |n| n * KV_BLOCK)
-            } else {
-                want
-            };
-            if want > 0 && cfg.switches.kv_resident.is_some() {
-                tracing::info!(
-                    resident_cells = cfg.switches.kv_resident,
-                    pool_ceiling_tokens = want,
-                    "kv resident: the device segment and the pool's ceiling both take N; the host segment is the remainder"
-                );
-            }
-            // §4.10.31: what the flags asked for, in blocks, for the census's clamp test.
+            // §S0 (kv-strata-copy.md): one knob. `--kv-resident N` (cells) sizes the VRAM
+            // ring; 0 or absent is mode 0 - the ring takes every block. The authoritative
+            // copies stay in the host tier (always on under a NUMA mapping), so the device
+            // side IS the ring: hbm_blocks goes to 0 and every position's home is host.
+            let ask = cfg.switches.kv_resident.map_or(0, |n| n.div_ceil(KV_BLOCK));
+            let total = hbm_blocks + host_blocks;
             let mut asked_blocks = 0usize;
-            if want > 0 {
-                let mut w = want.div_ceil(KV_BLOCK);
-                // `--kv-slot-cache-auto` (§4.10.19): the flag's number is the ceiling and
-                // the window is what the previous run's measured hot set asks for - the
-                // resolve keeps a decaying per-block reuse heat and mirrors the count above
-                // the bar, and the file carries it across runs the way the expert cache
-                // carries its routing heat. No learned file yet: the flag's number stands,
-                // and this run's numbers save for the next.
-                if cfg.switches.kv_slot_cache_auto {
-                    if let Some(path) = ssd_tier::kv_slot_hot_path(&gguf) {
-                        crate::model::qwen4::slot_cache::set_hot_file(path.clone());
-                        if let Some(hot) =
-                            crate::model::qwen4::slot_cache::load_hot(&path).filter(|h| *h > 0)
-                        {
-                            w = ((hot * 125 / 100).max(64) as usize).min(w);
-                            tracing::info!(
-                                hot_blocks = hot,
-                                window_blocks = w,
-                                cap_blocks = want.div_ceil(KV_BLOCK),
-                                "kv slot cache: auto-sized from the previous run's hot set"
-                            );
-                        } else {
-                            tracing::info!(
-                                path = %path.display(),
-                                "kv slot cache: auto asked for, no learned hot set yet (this run's numbers save for the next)"
-                            );
-                        }
-                    }
-                }
-                // A tail lend is what the window cannot share - not the flag that could ask
-                // for one. `--kv-vmm-keep` is also set on its own by the bounded host tier
-                // (above), which is the configuration the window is for, so asking whether the
-                // flag was given would turn it off exactly where it pays. What breaks a slot is
-                // the pool giving the VRAM under it to the expert cache: a slot row would stop
-                // being device memory. Hence the lend's own boundary - the blocks past `keep` -
-                // against the window's `0..w`.
-                // §4.10.22: the slot pool is a separate allocation, so a tail lend can
-                // no longer reach under it - the old window/lend conflict is gone with it.
-                asked_blocks = w;
-                let conflicts = exec.kv_slot_blocks() > 0 || cfg.tp > 1;
-                let usable = hbm_blocks + host_blocks;
-                // One context, whatever else the pool has to hold: sequences can only be
-                // admitted inside what the window leaves over.
-                let room = usable.saturating_sub(cfg.ctx_size.div_ceil(KV_BLOCK));
-                if !crate::model::qwen4::qsa_attn::reads_types(cfg.cache_types) {
-                    tracing::info!(
-                        "kv slot cache: off (the sparse kernels do not read these cache types in place)"
-                    );
-                } else if !(0..hp.n_layer).any(|il| hp.arch.indexed(il)) {
-                    tracing::info!("kv slot cache: off (no indexed sparse layers)");
-                } else if host_tokens == 0 {
-                    tracing::info!(
-                        "kv slot cache: off (no host tier: every block is already in device memory)"
-                    );
-                } else if conflicts {
-                    tracing::info!(
-                        slots = exec.kv_slot_blocks() > 0,
-                        tp = cfg.tp > 1,
-                        "kv slot cache: off (out of Phase 1 scope: --kv-slots / --tp)"
-                    );
-                } else {
-                    // §4.10.22: the slot pool is a separate allocation, so the canonical
-                    // device range gives up the ids and the VRAM the pool takes with them -
-                    // the same split as before, two allocations instead of reserved ids.
-                    let take = w.min(hbm_blocks);
-                    if take < w {
-                        tracing::info!(
-                            asked_blocks = w,
-                            slot_blocks = take,
-                            device_blocks = hbm_blocks,
-                            "kv slot cache: the slot pool takes the whole device range - sequences keep no local block, every KV write crosses the link"
-                        );
-                    }
-                    if take >= room {
-                        tracing::info!(
-                            slot_blocks = take,
-                            slot_max_blocks = room.saturating_sub(1),
-                            device_blocks = hbm_blocks,
-                            host_blocks,
-                            "kv slot cache: off (the slot pool would leave no room for one context)"
-                        );
-                    } else {
-                        hbm_blocks -= take;
-                        kv_slots = take;
-                    }
-                }
-            }
-            // §4.10.31 (R5): the census - one line carrying the split the load will run
-            // with, the narrowest stage's free VRAM and the demand the flags asked for.
-            // A clamp against a ceiling warns with its arithmetic instead of shrinking
-            // silently (Strata's plan.hpp rule: refuse, or say so).
-            {
-                let min_free_gib = layout
-                    .stages
-                    .iter()
-                    .map(|(d, _)| {
-                        d.map_or(f64::INFINITY, |d| d.memory().0 as f64 / (1u64 << 30) as f64)
-                    })
-                    .fold(f64::INFINITY, f64::min);
-                let clamped = kv_slots < asked_blocks;
-                let line = format!(
-                    "slot={} canonical={} host={} mtp={} ctx={} seqs={}",
-                    kv_slots * KV_BLOCK,
-                    hbm_blocks * KV_BLOCK,
-                    host_blocks * KV_BLOCK,
-                    exec.mtp_probe().1,
-                    cfg.ctx_size,
-                    max_seqs,
+            let conflicts = exec.kv_slot_blocks() > 0 || cfg.tp > 1;
+            if !crate::model::qwen4::qsa_attn::reads_types(cfg.cache_types) {
+                tracing::info!(
+                    "kv ring: off (the sparse kernels do not read these cache types in place)"
                 );
-                if clamped {
+            } else if !(0..hp.n_layer).any(|il| hp.arch.indexed(il)) {
+                tracing::info!("kv ring: off (no indexed sparse layers)");
+            } else if conflicts {
+                tracing::info!(
+                    slots = exec.kv_slot_blocks() > 0,
+                    tp = cfg.tp > 1,
+                    "kv ring: off (out of scope: --kv-slots / --tp)"
+                );
+            } else {
+                asked_blocks = if ask > 0 { ask } else { total };
+                let ring = asked_blocks.min(hbm_blocks);
+                if ring < asked_blocks {
                     tracing::warn!(
-                        min_free_gib,
                         asked_blocks,
-                        slot_blocks = kv_slots,
-                        "{line} - the slot cache asked for more than the split holds"
+                        ring_blocks = ring,
+                        device_blocks = hbm_blocks,
+                        "kv ring: clamped to the device budget (refuse, or say so)"
                     );
-                } else {
-                    tracing::info!(min_free_gib, "{line} - kv slot cache census");
                 }
-            }
-            if cfg.switches.kv_host_canonical && kv_slots > 0 {
-                // §4.10.24: mode 1's layout - every block's home is host memory and the
-                // slot pool carries the VRAM; the resolve's claim is the only way in.
-                hbm_blocks = 0;
-            } else if cfg.switches.kv_host_canonical {
-                // The trap that cost a measured round: the flag is inert without a pool,
-                // and an info line is easy to miss - a warning says it out loud.
-                tracing::warn!(
-                    "kv host canonical: INERT (no slot pool to carry the VRAM - the run is                      device-canonical; set --kv-slot-cache to make the flag mean something)"
-                );
+                if host_blocks > 0 {
+                    hbm_blocks = 0;
+                    host_blocks = total;
+                }
+                kv_slots = ring;
             }
             // Sequence slots: each slot's first blocks in VRAM.
             let slot_blocks = exec.kv_slot_blocks();
@@ -7926,7 +7815,6 @@ impl Worker {
                 // The window's own stop-loss and its hot-set file ride the same poll
                 // (§4.10.19): plain memory, no CUDA call on this thread.
                 crate::model::qwen4::slot_cache::poll_bypass(c);
-                crate::model::qwen4::slot_cache::maybe_save_hot();
                 (crate::model::qwen4::slot_cache::window() as u32, c)
             });
             if expert_stats.is_some() || ngram_stats.is_some() {
