@@ -665,6 +665,23 @@ G3 的家从此也可硬判。
 - 旗标帮助文本与这套规则对齐：`--kv-slot-cache` 写明 CEILING（§4.10.31），
   `--kv-host-canonical` 写明需要 `--kv-slot-cache`、关掉时会说话。
 
+### 4.10.42 实测结论入账与两条陷阱（2026-12-14）
+
+用户 Linux 机实测（重构后）：`--kv-slot-cache 0`（+ `--kv-host-canonical` 空转）单发 prefill
+7k+ tok/s、溢到 host 后 3k+；`--kv-slot-cache` 开起来后**从头 3k+**。两条机制把它解释完：
+
+- **旗标空转门**：`--kv-host-canonical` 的门是 `kv_slots > 0`——cache 0 时它什么都不做，
+  那次跑的实际形态是设备段正本（7k+ 的来源）。现在这条空转打 **warn**（`kv host canonical:
+  INERT`），不再是一行容易被略过的 info。
+- **take 从设备段里减**：开池子的话 `hbm -= take`，设备段缩 take 那么多；若那次还留着
+  host-canonical（门开了，`hbm = 0`），正本全在 host，prefill 从头就是链路读 = 3k+ 全程。
+  关掉 host-canonical、只开 cache+auto 才是"7k+ 的单发 + 池子帮 decode"的组合；且 auto 在
+  第一轮跑完会写热集文件，之后 take 按学出来的热集定，不再顶 ceiling。
+
+**R7 候选（记在开放项）**：设备段的运行期弹性——prefill 爆发期把 take 的 chunk 经 VMM 映回
+设备段（扩展 canonical）、decode 回来再收回。R3 的让渡只释放**池子**那一笔，设备段缩掉的
+那一笔今天还是加载期常数；这条做完，"prefill 不替池子付账"才彻底成立。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

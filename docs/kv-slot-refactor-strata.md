@@ -166,5 +166,6 @@ scripts/determinism.py run <URL_A> a.json && scripts/determinism.py run <URL_B> 
   不替换 set_rows：逐字节一致由"拷贝已落字节"天然成立，不用重做各类型写 kernel。
 - 槽池是否 per-stage 按负载不等分（先均分、测了再说）。
 - 账本与专家缓存争显存时的优先表（prefill 期谁先拿）。
-- 硬 refuse 定容（等 census 数据）；MTP 环（等 `mtp=` 读数）；物理段伸缩的 VMM 重映射。
+- 硬 refuse 定容（等 census 数据）；MTP 环（等 `mtp=` 读数）；物理段伸缩的 VMM 重映射
+  （R7：prefill 期把 take 的 chunk 映回设备段，见 §4.10.42）。
   （radix 共享块的迁回已落，§4.10.36：rewrite 重排被碰节点、saved tail 豁免。）

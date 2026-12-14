@@ -5966,8 +5966,10 @@ impl LmEngine {
                 // slot pool carries the VRAM; the resolve's claim is the only way in.
                 hbm_blocks = 0;
             } else if cfg.switches.kv_host_canonical {
-                tracing::info!(
-                    "kv host canonical: off (no slot pool to carry the VRAM - set --kv-slot-cache)"
+                // The trap that cost a measured round: the flag is inert without a pool,
+                // and an info line is easy to miss - a warning says it out loud.
+                tracing::warn!(
+                    "kv host canonical: INERT (no slot pool to carry the VRAM - the run is                      device-canonical; set --kv-slot-cache to make the flag mean something)"
                 );
             }
             // Sequence slots: each slot's first blocks in VRAM.
