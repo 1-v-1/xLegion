@@ -268,9 +268,11 @@ fn resolve_reloads_a_dirtied_block() {
     for r in 0..ROW as usize {
         for c in 0..KV_BLOCK {
             let dst = ((sl2 - 1) as usize * KV_BLOCK + c) * ROW as usize + r;
+            // The slot holds block 1's cells: the source runs at `KV_BLOCK + c`, as the first
+            // test's byte-exact check does with its block's base.
             assert_eq!(
                 sk2[dst],
-                fresh[c * ROW as usize + r],
+                fresh[((KV_BLOCK + c) as usize) * ROW as usize + r],
                 "the slot holds the new life's K"
             );
         }

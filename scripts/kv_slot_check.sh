@@ -17,6 +17,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# The system gcc on the AC922-class boxes is too old for third_party/ggml's CPU sources
+# (AltiVec intrinsics in powerpc/quants.c, an LRA ICE in ops.cpp); build.sh switches the
+# release build to gcc-toolset-12, and the test stages compile the same ggml, so they take
+# the same toolchain when it is there.
+toolset=/opt/rh/gcc-toolset-12/enable
+[ -r "$toolset" ] && . "$toolset"
+
 BIN=target/release/legion
 snap="$HOME/.cache/huggingface/hub/models--unsloth--Qwen3.8-Flash-Next-GGUF/snapshots"
 MODEL=${KV_SLOT_MODEL:-$(ls -d "$snap"/*/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf 2>/dev/null | head -1)}
