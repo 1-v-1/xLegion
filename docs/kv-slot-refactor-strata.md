@@ -139,6 +139,27 @@ scripts/determinism.py run <URL_A> a.json && scripts/determinism.py run <URL_B> 
 
 700K 那格是 G1 的主场：`kind=6` 计数应为 0、输出与关窗一致。
 
+### 7.1 逐文件 changelog（R1-R6 + 补强）
+
+- `src/model/qwen4/slot_cache.rs`：写时镜像的模型侧 `mirror_step`；Ledger 统一账本（含
+  `slots_idle_gib`）；`local_want` 纯谓词；`copy_pairs` 包装；register 加 `layers` 与
+  `kv_slot_block_bytes` 的 host 侧表；15 个用例。
+- `src/cuda/kv_slots.cu`：`qsa_kv_mirror` 节点与 `mirror_walk_kernel`；dormant/force 标志；
+  release/acquire（含 host 侧段表重建）；copy_kernel 段窗与双桶（mirror/mig）；
+  `seg_layer` 层号表；死数组清账；`slot_set` 改由 claim+mirror 共打。
+- `src/engine/lm.rs`：定容块的 census 行与 clamp 告警；`reclaim_device_blocks`（R2a）；
+  `migrate_live_blocks` + `migration_candidates` + `retable`（R2b/R4b）；stats 轮询喂
+  ledger 三信号与迁移；MTP 探针进 census。
+- `src/model/core/exec.rs`：`mtp_probe`、`kv_slot_block_bytes`、register 调用带 layers。
+- `src/kv/radix.rs`：`rewrite`（共享块改指 + 重排）。
+- `src/engine/saved_states.rs`：`holds`（saved tail 豁免）。
+- `src/kv/blocks.rs`：`fast_blocks` 访问器；`BlockTable::replace`。
+- `src/model/core.rs`：两条写路径后挂 mirror 节点。
+- `src/cli/serve/switches.rs`：`--kv-slot-cache` 的上限语义文档。
+- `scripts/`：`kv_evidence.sh`（四份硬判 + 全读数）、`kv_cells.example`、`kv_docs_check.sh`。
+- `docs/`：`kv-slot-refactor-strata.md`（设计书 + 收口 + changelog）、porting notes
+  §4.10.22-§4.10.39。
+
 ## 8. 开放问题
 
 - ~~写时镜像的 epilogue 放哪~~：已决（R1）——写后拷贝 op（`qsa_kv_mirror`，external op），

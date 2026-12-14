@@ -123,6 +123,12 @@ struct Slots {
     void* slot_pool = nullptr;         // the one device allocation the slot pool lives in
     int32_t* mirror_count = nullptr;   // the write-time mirror's entries (§4.10.26)
     int32_t* mirror_list = nullptr;    // (copy_max) (block, slot) pairs to mirror
+    int32_t* mig_count = nullptr;      // (copy_max) the migration's pairs, its own bucket
+    int2* mig_list = nullptr;          // (§4.10.30: sharing the mirror's bucket let a
+                                       // migration's ids stand in for the previous walk's
+                                       // entries in the mark-clear loop, and the walk's
+                                       // blocks then kept their marks set - skipped for
+                                       // good. Separate buckets, separate fates.)
     u32* seg_layer = nullptr;          // (n_segs/2) the global layer id of each K/V pair
     int seg_from = 0;                  // the copy kernel's segment window, set per launch
     int seg_to = 0;
@@ -156,6 +162,7 @@ void free_state(Slots& s) {
     cudaFree(s.claimed_mark); cudaFree(s.ref_epoch); cudaFree(s.slot_set);
     cudaFree(s.heat);
     cudaFree(s.mirror_count); cudaFree(s.mirror_list); cudaFree(s.seg_layer);
+    cudaFree(s.mig_count); cudaFree(s.mig_list);
     cudaFree(s.slot_segs);  cudaFree(s.slot_pool);
     cudaFree(s.refreshed_mark);
     cudaFree(s.span_list); cudaFree(s.span_count);
@@ -599,6 +606,8 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
               cudaMalloc((void**)&s.slot_set, w * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.refreshed_mark, n_blocks * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.mirror_count, 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.mig_count, 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.mig_list, copy_max * sizeof(int2)) == cudaSuccess &&
               cudaMalloc((void**)&s.seg_layer, (n_pairs > 0 ? n_pairs : 1) * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.mirror_list, copy_max * sizeof(int2)) == cudaSuccess &&
               cudaMalloc((void**)&s.heat, n_blocks * 4) == cudaSuccess &&
@@ -618,6 +627,7 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
          cudaMemset(s.slot_set, 0, w * 4) == cudaSuccess &&
          cudaMemset(s.refreshed_mark, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.mirror_count, 0, 4) == cudaSuccess &&
+         cudaMemset(s.mig_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.heat, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.meta, 0, 12) == cudaSuccess;
     if (ok) {
@@ -747,10 +757,10 @@ void legion_kv_slots_copy_pairs(int dev, const int2* pairs, int n, void* stream)
     s.seg_from = 0;
     s.seg_to = s.n_segs;
     s.force = 1;
-    cudaMemcpy(s.mirror_list, pairs, n * sizeof(int2), cudaMemcpyHostToDevice);
-    cudaMemcpy(s.mirror_count, &n, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(s.mig_list, pairs, n * sizeof(int2), cudaMemcpyHostToDevice);
+    cudaMemcpy(s.mig_count, &n, 4, cudaMemcpyHostToDevice);
     copy_kernel<<<dim3(s.copy_chunks, n), 128, 0, (cudaStream_t)stream>>>(
-        s, s.mirror_count, s.mirror_list);
+        s, s.mig_count, s.mig_list);
     s.force = 0;
 }
 
