@@ -483,8 +483,9 @@ mod tests {
         }
         // At the exit mark itself the state leaves: the mark is inclusive on the way out.
         assert!(!local_want(true, cap * 95 / 100, cap), "off at the exit mark");
-        // The enter mark sits below the exit mark, or the marks would contradict.
-        assert!(LOCAL_ENTER.1 * LOCAL_EXIT.0 < LOCAL_EXIT.1 * LOCAL_ENTER.0);
+        // The enter mark sits below the exit mark, or the marks would contradict
+        // (a/b < c/d  <=>  a*d < c*b with positive denominators).
+        assert!(LOCAL_ENTER.0 * LOCAL_EXIT.1 < LOCAL_EXIT.0 * LOCAL_ENTER.1);
     }
 
     /// §4.10.24: with the whole pool host-backed (`hbm = 0`, mode 1's layout), every
@@ -652,7 +653,10 @@ mod tests {
         // evicting it.
         let copies = s.step_at(0, &[0, 64]);
         assert!(copies.is_empty(), "block 0 is mirrored, not copied again");
-        assert_eq!(s.st.ctl.protected_skips, 1, "block 1 finds no victim");
+        // Block 1 is not a written block, so a miss that finds no victim is an overflow,
+        // not a protected skip - the counter splits on the write span, not on the clock.
+        assert_eq!(s.st.ctl.overflow, 1, "block 1 finds no victim");
+        assert_eq!(s.st.ctl.protected_skips, 0);
         assert_eq!(s.st.residency[0], 0, "the held slot survived");
         assert_eq!(s.st.residency[1], -1);
     }
@@ -675,8 +679,10 @@ mod tests {
             "the written resident block is mirrored once"
         );
         assert_eq!(s.st.ctl.hits, 1);
-        // e3: the step grows a different block and selects only it: the held slot survives.
-        let copies = s.step_at(64, &[64]);
+        // e3: the step grows block 1 and reads block 0 as well - that read is what holds
+        // slot 0, so the new block's miss finds no victim and is counted as protected
+        // (a written block with nowhere to go).
+        let copies = s.step_at(64, &[0, 64]);
         assert!(copies.is_empty(), "the held slot survives");
         assert_eq!(s.st.ctl.protected_skips, 1);
         assert_eq!(s.st.residency[1], -1);
