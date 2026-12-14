@@ -18,8 +18,12 @@ set -u
 CELLS=${1:?cells file} BIN=${2:?bin} MODEL=${3:?model}
 IDLE_GIB=${KV_IDLE_GIB:-2.0}
 fails=0
+expect=""
 while IFS= read -r line; do
-    case $line in ''|'#'*) continue ;; esac
+    case $line in
+      '# expect '*) expect=${line#'# expect '}; continue ;;
+      ''|'#'*) continue ;;
+    esac
     cmd=${line//\$BIN/$BIN}
     cmd=${cmd//\$MODEL/$MODEL}
     echo "== $line"
@@ -35,6 +39,25 @@ while IFS= read -r line; do
         verdict="$verdict FAIL(G4 idle=${worst}Gib>${IDLE_GIB})"; fails=$((fails+1))
     fi
     if [ "$nc" -eq 0 ]; then verdict="$verdict WARN(no census line)"; fi
+    # G2's weak-cell check, when the cell declares its floor: `# expect decode>=2800`.
+    for rule in $expect; do
+        name=${rule%%[<>=]*}
+        op=${rule#"$name"}
+        op=${op%%[0-9]*}
+        num=${rule#*"$op"}
+        case $name in
+          decode) got=$(echo "$out" | sed -n 's/.*then \([0-9.]*\) tok\/s.*/\1/p' | head -1) ;;
+          *) got="" ;;
+        esac
+        if [ -n "$got" ] && awk -v g="$got" -v w="$num" -v o="$op" 'BEGIN{
+            if (o ~ />=/) exit !(g >= w); if (o ~ />/) exit !(g > w); exit 0 }'; then
+            :
+        else
+            verdict="$verdict FAIL(G2 $name=${got:-none} $op $num)"
+            fails=$((fails+1))
+        fi
+    done
+    expect=""
     echo "   summary: kind6=$n6 census_lines=$nc ledger_lines=$nl worst_idle_gib=${worst:-none} -> $verdict"
 done < "$CELLS"
 if [ "$fails" -gt 0 ]; then
