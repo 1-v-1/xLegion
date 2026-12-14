@@ -5839,6 +5839,8 @@ impl LmEngine {
             // `n_blocks - w` blocks instead of `n_blocks`. Scope: no sequence slots, no tail
             // lend reaching under the window, no tensor parallelism (Phase 1).
             let want = cfg.switches.kv_slot_cache_tokens;
+            // §4.10.31: what the flags asked for, in blocks, for the census's clamp test.
+            let mut asked_blocks = 0usize;
             if want > 0 {
                 let mut w = want.div_ceil(KV_BLOCK);
                 // `--kv-slot-cache-auto` (§4.10.19): the flag's number is the ceiling and
@@ -5877,6 +5879,7 @@ impl LmEngine {
                 // against the window's `0..w`.
                 // §4.10.22: the slot pool is a separate allocation, so a tail lend can
                 // no longer reach under it - the old window/lend conflict is gone with it.
+                asked_blocks = w;
                 let conflicts = exec.kv_slot_blocks() > 0 || cfg.tp > 1;
                 let usable = hbm_blocks + host_blocks;
                 // One context, whatever else the pool has to hold: sequences can only be
@@ -5923,6 +5926,38 @@ impl LmEngine {
                         hbm_blocks -= take;
                         kv_slots = take;
                     }
+                }
+            }
+            // §4.10.31 (R5): the census - one line carrying the split the load will run
+            // with, the narrowest stage's free VRAM and the demand the flags asked for.
+            // A clamp against a ceiling warns with its arithmetic instead of shrinking
+            // silently (Strata's plan.hpp rule: refuse, or say so).
+            {
+                let min_free_gib = layout
+                    .stages
+                    .iter()
+                    .map(|(d, _)| {
+                        d.map_or(f64::INFINITY, |d| d.memory().0 as f64 / (1u64 << 30) as f64)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                let clamped = kv_slots < asked_blocks;
+                let line = format!(
+                    "slot={} canonical={} host={} ctx={} seqs={}",
+                    kv_slots * KV_BLOCK,
+                    hbm_blocks * KV_BLOCK,
+                    host_blocks * KV_BLOCK,
+                    cfg.ctx_size,
+                    max_seqs,
+                );
+                if clamped {
+                    tracing::warn!(
+                        min_free_gib,
+                        asked_blocks,
+                        slot_blocks = kv_slots,
+                        "{line} - the slot cache asked for more than the split holds"
+                    );
+                } else {
+                    tracing::info!(min_free_gib, "{line} - kv slot cache census");
                 }
             }
             if cfg.switches.kv_host_canonical && kv_slots > 0 {

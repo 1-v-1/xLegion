@@ -885,7 +885,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// types the sparse kernels read in place (q8_0/q4_0), and not `--kv-slots` or `--tp`
     /// (Phase 1 scope). `--kv-vmm-keep` is fine while what it lends stays past the window;
     /// where the tail would come under it, a slot would stop being device memory and the
-    /// window stays off, saying so at startup.
+    /// window stays off, saying so at startup. A CEILING (§4.10.31): the census and
+    /// `--kv-slot-cache-auto` may size the pool below it, never above.
     #[arg(long, value_name = "TOKENS", help_heading = HEADING)]
     kv_slot_cache: usize,
     /// `--kv-host-canonical`: mode 1's layout - the pool's whole device range becomes

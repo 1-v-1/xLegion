@@ -93,6 +93,7 @@ Strata：`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_q8.cu`、
 - **R4 = T2**：四套开关/控制器合并成账本。验：regime 矩阵日志。
   状态：R4a 已落（§4.10.29，单一 Ledger + 每转换一行账本行）；R4b 活块迁回未做。
 - **R5 = T5**：普查定容。验：加载期 refuse/通过两例。
+  状态：已落（§4.10.31，census 行 + clamp 必告警 + 旗标降为上限）；硬 refuse 留 R6 按数据判。
 - **R6 = T6 清点**：保留清单逐项过 + MTP 环用数据复判。
 
 每刀通用验收：`cargo test --lib qwen4::slot_cache` + Linux 整机构建 + bench 三格 +

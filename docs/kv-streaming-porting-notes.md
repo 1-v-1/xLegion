@@ -529,6 +529,19 @@ local_only、bypass、slot_pool_released——"每 regime 报三个数"从此是
   不需要 VMM 重映射；VMM 那套留给真正的物理段伸缩。
 - 日志：debug 一行 migrated/free_fast。
 
+### 4.10.31 普查定容（R5，2026-12-14）
+
+重构 R5（[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md) T5）：定容块在决定 split
+之后打一行 **census**——`slot= canonical= host= ctx= seqs=` 加最窄 stage 的 free VRAM：
+这次加载到底拿着什么 split 跑，一眼可读。旗标从"精确请求"降级为**上限**：`--kv-slot-cache`
+的文档明写 ceiling，census 与 auto 只能比它小。
+
+- **clamp 必告警**：`kv_slots < w`（被设备段或 room 检查削过）走 `warn!` 带 asked/slot 数；
+  静默缩小从今往后没有第二条路（Strata plan.hpp 的规矩：refuse 或者说明）。
+- 硬 refuse（LoadError）没有加：现有降级路径在装不下的机器上仍工作，硬错会先吓退它们；
+  warn 行是它的声音，census 行是它的读数。要硬 refuse 等 R6 清点时按数据再判。
+- `--kv-host-canonical` 保持布局选择器（加载期），不进 ledger。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，
