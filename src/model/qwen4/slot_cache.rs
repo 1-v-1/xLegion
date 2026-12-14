@@ -361,9 +361,9 @@ mod tests {
 
     impl Sim {
         fn new(w: usize) -> Self {
-            // One sequence. Identity ids start at `w`: the pool's first `w` ids are the
-            // reserved window and never appear in a table (§ BlockPool::reserve) — that is
-            // what makes an entry below `w` unambiguously a slot.
+            // One sequence over identity ids `0..`: since §4.10.22 the pool reserves no
+            // head — the slot pool is its own allocation — so a table entry is plainly a
+            // block id and an entry below `w` is no longer a slot's signature.
             let table = (0..4 as i32).collect();
             Self {
                 st: SlotState::new(w, NB),
@@ -381,9 +381,10 @@ mod tests {
             sel[0] = positions.len() as i32;
             sel[1..1 + positions.len()].copy_from_slice(positions);
             let sel_nb1 = sel.len();
-            // Host refill: the table is identity again before every step.
+            // Host refill: the table is identity again before every step (§4.10.22: no
+            // reserved head, so the ids are the plain ones the tests name).
             for (i, t) in self.table.iter_mut().enumerate() {
-                *t = (self.st.w + i) as i32;
+                *t = i as i32;
             }
             let table_nb1 = self.table.len();
             let pos = [write_pos];
@@ -475,11 +476,13 @@ mod tests {
         assert!(!local_want(true, cap * 96 / 100, cap), "on exits at 96%");
         assert!(!local_want(false, cap * 96 / 100, cap), "off stays off at 96%");
         // Between the marks (90%..95%) the state holds: whichever side is on, it stays.
-        for pct in [90u64, 92, 95] {
+        for pct in [90u64, 92, 94] {
             let used = cap * pct / 100;
             assert!(local_want(true, used, cap), "on holds at {pct}%");
             assert!(local_want(false, used, cap) == (pct <= 90), "off moves only at the enter mark ({pct}%)");
         }
+        // At the exit mark itself the state leaves: the mark is inclusive on the way out.
+        assert!(!local_want(true, cap * 95 / 100, cap), "off at the exit mark");
         // The enter mark sits below the exit mark, or the marks would contradict.
         assert!(LOCAL_ENTER.1 * LOCAL_EXIT.0 < LOCAL_EXIT.1 * LOCAL_ENTER.0);
     }
