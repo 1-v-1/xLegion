@@ -109,6 +109,8 @@ greedy 逐字节对拍。
   它的会话缓存是 per-session（我们有 radix/warm/kept，交互面更大）。
 - **账本节奏**：stats 轮询（~1 s）够不够 G2 的并发切换——不够就加 admission 期快路径。
 
+> 让位横幅（2026-12-14）：KV 存储的权威设计改由 [kv-strata-copy.md](kv-strata-copy.md) 承担（完全照 Strata 重做）；本文的 slot-cache 线只作历史。
+
 ## 7. 收口状态（2026-12-14，R1-R6 全部落地）
 
 | 刀 | 内容 | 提交 | 不变量 |

@@ -375,6 +375,8 @@ walk 命中一个驻留块时比较 `written_epoch[b]` 与 `slot_set[v]`（副�
 屏障），每层每步多一次 µs 级发射，无抽样时为空跑。`resolve`/`copy` 不动，模型侧不动。
 验收：同一大上下文长跑，`kind=6` 应回到 0；若仍响且 `age=0`，才需要重查拷贝本身。
 
+> 让位横幅（2026-12-14）：KV 存储的权威设计改由 [kv-strata-copy.md](kv-strata-copy.md) 承担（完全照 Strata 重做）；本文的 slot-cache 线只作历史。
+
 ### 4.10.22 完全对齐 Strata：计划与第一刀（de-carve）（2026-12-13）
 
 整体重构的设计书另立一份：[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md)
