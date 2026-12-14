@@ -333,6 +333,9 @@ pub struct Switches {
     /// the rest. It needs a host tier, an indexed sparse architecture and the cache types the
     /// sparse kernels read in place; the same output bits on and off.
     pub kv_slot_cache_tokens: usize,
+    /// `--kv-resident N` (§9.1): Strata's single knob - cells per QSA layer kept resident
+    /// by the device segment; derives the device segment and the pool's ceiling.
+    pub kv_resident: Option<usize>,
     /// `--kv-slot-cache-auto`: size the window from the previous run's measured hot set,
     /// the flag's number as the ceiling (docs/kv-streaming-porting-notes.md §4.10.19).
     pub kv_slot_cache_auto: bool,

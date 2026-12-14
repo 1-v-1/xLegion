@@ -889,6 +889,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// `--kv-slot-cache-auto` may size the pool below it, never above.
     #[arg(long, value_name = "TOKENS", help_heading = HEADING)]
     kv_slot_cache: usize,
+    /// `--kv-resident N` (Strata's single knob, §9.1): N cells per QSA layer the device
+    /// segment keeps resident - the device segment and the slot pool's ceiling both take
+    /// N, and the host segment is the remainder, derived. The three older capacity flags
+    /// stay as explicit overrides: whichever of them is given wins over the derivation.
+    #[arg(long, value_name = "CELLS", help_heading = HEADING)]
+    kv_resident: Option<usize>,
     /// `--kv-host-canonical`: mode 1's layout - the pool's whole device range becomes
     /// host-backed (Strata's mode 1: the authoritative K/V in pinned, mapped RAM), and
     /// the `--kv-slot-cache` slot pool carries the VRAM. Writes then always land in host
@@ -1866,6 +1872,7 @@ impl SwitchArgs {
                 self.no_expert_peer_fetch.then_some(false)
             },
             kv_slot_cache_tokens: self.kv_slot_cache,
+            kv_resident: self.kv_resident,
             kv_host_canonical: self.kv_host_canonical,
             kv_slot_cache_auto: self.kv_slot_cache_auto,
             expert_peer_share: self.expert_peer_share,
