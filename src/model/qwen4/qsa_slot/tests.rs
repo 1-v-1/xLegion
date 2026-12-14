@@ -11,7 +11,7 @@ use crate::ggml::{Backend, ComputeAllocator};
 const ROW: i64 = 2;
 
 /// The pool's and the slots' contents of a rig: block `b`'s K rows are `(c % 997) - 400`, V's
-/// half a step above, as `f32` (ggml's F16 rounding applies to both sides alike).
+/// half a step above.
 fn pool_data(nb: usize) -> (Vec<f32>, Vec<f32>) {
     let k: Vec<f32> = (0..nb * KV_BLOCK * ROW as usize)
         .map(|c| (c % 997) as f32 - 400.0)
@@ -50,10 +50,10 @@ fn resolve_places_misses_and_copies() {
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
-    let sk = input(types::F16, &[ROW, (ns * KV_BLOCK + 1) as i64]);
-    let sv = input(types::F16, &[ROW, (ns * KV_BLOCK + 1) as i64]);
-    let k = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
-    let v = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
+    let sk = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let sv = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let k = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
+    let v = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
     let sel = input(types::I32, &[5, 1]);
     let table = input(types::I32, &[nb as i64, 1]);
     let mut graph = ctx.new_graph(8);
@@ -144,10 +144,10 @@ fn resolve_stamps_hits_on_the_next_epoch() {
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
-    let sk = input(types::F16, &[ROW, (ns * KV_BLOCK + 1) as i64]);
-    let sv = input(types::F16, &[ROW, (ns * KV_BLOCK + 1) as i64]);
-    let k = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
-    let v = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
+    let sk = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let sv = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let k = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
+    let v = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
     let sel = input(types::I32, &[5, 1]);
     let table = input(types::I32, &[nb as i64, 1]);
     let mut graph = ctx.new_graph(8);
@@ -194,10 +194,10 @@ fn resolve_reloads_a_dirtied_block() {
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
-    let sk = input(types::F16, &[ROW, (ns * KV_BLOCK + 1) as i64]);
-    let sv = input(types::F16, &[ROW, (ns * KV_BLOCK + 1) as i64]);
-    let k = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
-    let v = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
+    let sk = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let sv = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let k = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
+    let v = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
     let sel = input(types::I32, &[5, 1]);
     let table = input(types::I32, &[nb as i64, 1]);
     let cells = [66i32, 70];
@@ -306,8 +306,8 @@ fn slot_cells_map_residents_and_pad() {
     let pad = (ns * KV_BLOCK) as i32;
     assert_eq!(
         node.to_i32(),
-        vec![1 * 64 + 2, 1 * 64 + 6, pad, pad, pad],
-        "residents to their slot cells, the rest to the pad"
+        vec![(3i32 - 1) * 64 + 2, (3 - 1) * 64 + 6, pad, pad, pad],
+        "residents to their slot cells (the stored 3 is slot 2, +1-biased), the rest to the pad"
     );
     // The write-through's mark: the resident block's dirty bit went up (docs §4.7-3).
     let m = MapLayout::new(nb, ns);
