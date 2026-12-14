@@ -1620,7 +1620,7 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING, value_name = "MS", value_parser = clap::value_parser!(u32).range(0..=600_000))]
     stage_graph_exec_steal_ms: Option<u32>,
     /// Graph shapes the MTP head keeps per kind of pass (decode drafts, take-in), default 16
-    /// (8 before #858; 256 for qwen4exp's MTP head on an integrated GPU such as the GB10, which
+    /// (8 before #858; 256 for qwen4exp's MTP head, which on an integrated GPU such as the GB10
     /// drafts up to 8 tokens: ~100 take-in shapes at 4 parallel requests). With several sequences drafting together the take-in shapes follow each
     /// sequence's accepted count: every pass of a shape not kept builds its graph again and
     /// captures it (#858). The kept graphs of a kind share one compute buffer, so more costs
@@ -1629,7 +1629,8 @@ pub(in crate::cli) struct SwitchArgs {
     mtp_kept_graphs: Option<u16>,
     /// Verify-step graph shapes each pipeline stage keeps apart from prompt-chunk shapes
     /// (default 0: off, verify and prompt shapes share the stage's 3 kept mixed graphs; 32 for
-    /// qwen4exp with its MTP head on an integrated GPU such as the GB10). With
+    /// qwen4exp drafting with its MTP head, on an integrated GPU such as the GB10 and on discrete
+    /// GPUs alike). With
     /// MTP at several sequences the verify shape follows the sequences' padded context, so a
     /// round of requests walks through several shapes and the next round walks them again;
     /// 3 shared slots rebuilt and re-captured each one (#858). With N, verify shapes evict only
@@ -1642,7 +1643,7 @@ pub(in crate::cli) struct SwitchArgs {
     /// (not given): an eighth of the memory the stage's device has free after the load, at most
     /// 2048 (about 30 det C=4 verify shapes on the GB10 take ~1.4 GiB; at 16 sequences each
     /// verify graph is several times bigger). 0: no limit, only the count. Applies only with
-    /// --verify-kept-graphs above 0 (the default for qwen4exp + MTP on an integrated GPU). The
+    /// --verify-kept-graphs above 0 (the default for qwen4exp + MTP). The
     /// same kernels (the same bits); lower it to save memory, raise it if C=16 rebuilds verify
     /// graphs often (--stage-graph-stats logs verify_mib and the drops).
     #[arg(long, help_heading = HEADING, value_name = "MIB", value_parser = clap::value_parser!(u32).range(0..=1048576))]

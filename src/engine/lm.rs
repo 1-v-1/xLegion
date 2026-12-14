@@ -597,13 +597,14 @@ pub(crate) fn mtp_lm_head(
 /// the stage's 3 shared mixed graphs cycled through. Kept, they stop being rebuilt and captured
 /// again (GB10, det C=4 run: ~60 MTP + ~20 target builds per 10 s -> 0). The MTP head's kept
 /// graphs share one buffer; each kept verify graph has its own (~35-55 MiB on the GB10).
+/// On discrete GPUs too (#1369): Qwen4-35B-A3B over an AC922's 2 V100s drafts at most 2 tokens,
+/// yet at 1 request the depth policy's 1-3 verify rows and the MTP passes cycled through the 3
+/// shared mixed graphs (~40 builds and ~600 captures per 10 s), ~2% of the step time with the
+/// GPUs idle; kept: ~8 builds, 0 captures. The kept verify graphs stay within
+/// [`crate::model::core::default_verify_budget`] of the free VRAM (~250-300 MiB a V100 there).
 /// The same kernels: the same bits.
-pub(crate) fn default_kept_graphs(
-    arch: &str,
-    mtp: bool,
-    integrated: bool,
-) -> Option<(usize, usize)> {
-    (mtp && integrated && arch == "qwen4exp").then_some((256, 32))
+pub(crate) fn default_kept_graphs(arch: &str, mtp: bool) -> Option<(usize, usize)> {
+    (mtp && arch == "qwen4exp").then_some((256, 32))
 }
 
 /// The bytes a stage's kept verify graphs may hold ([`crate::model::core::Executor::set_verify_budget`]):
@@ -4960,7 +4961,7 @@ impl LmEngine {
             .mtp_window
             .unwrap_or_else(|| default_mtp_window(model.hp.arch.name(), mtp, integrated));
         // Before the executor reads them.
-        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp, integrated) {
+        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp) {
             if cfg.switches.mtp_kept_graphs.is_none() {
                 crate::model::core::set_mtp_kept_graphs(m);
             }

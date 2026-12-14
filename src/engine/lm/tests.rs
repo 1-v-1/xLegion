@@ -1045,11 +1045,10 @@ fn engram_tables_load_as_a_lookup_table() {
 }
 
 #[test]
-fn qwen4exp_keeps_more_graph_shapes_with_mtp_on_integrated_gpus() {
-    assert_eq!(default_kept_graphs("qwen4exp", true, true), Some((256, 32)));
-    assert_eq!(default_kept_graphs("qwen4exp", true, false), None);
-    assert_eq!(default_kept_graphs("qwen4exp", false, true), None);
-    assert_eq!(default_kept_graphs("qwen35moe", true, true), None);
+fn qwen4exp_keeps_more_graph_shapes_with_mtp() {
+    assert_eq!(default_kept_graphs("qwen4exp", true), Some((256, 32)));
+    assert_eq!(default_kept_graphs("qwen4exp", false), None);
+    assert_eq!(default_kept_graphs("qwen35moe", true), None);
 }
 
 #[test]
