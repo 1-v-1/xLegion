@@ -232,7 +232,7 @@ page table，块号永不易主），Legion 的块号是**池级循环使用**�
 （§7）。
 
 **实现定案（P3）**：写穿的标记是每块一位的 `blk_dirty`（`qsa_slot_cells` 置位、resolve
-载入清位），resolve 的命中路径验 `slot_block[sl] == b && blk_dirty[b] == 0`（§4.7-3）。
+载入清位），resolve 的命中路径验 `slot_block[sl] == b + 1 && blk_dirty[b] == 0`（§4.7-3）。
 由此，任何在上次载入之后被写过的块，下一次 resolve 整块重灌——**正在 append 的块
 每步都被写，于是每步被重灌**（每序列每层一块，量级等于读它一次）。P5「懒写穿」暂缓
 的理由：任何「载入后写过」判据对 append 块都每步触发，真正区分「同世 append」与
@@ -286,7 +286,7 @@ MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft 
    没有任何钩子（原设计的「host 端 freed 列表 + 小核清表」整个省掉，无 host–device
    协调）：
 
-   - **身份检查**：resolve 的命中路径验 `slot_block[sl] == b`——逐出总是清掉旧块的
+   - **身份检查**：resolve 的命中路径验 `slot_block[sl] == b + 1`（+1 偏置）——逐出总是清掉旧块的
      表项（每 slot 至多一条活条目），跨 id 的残留条目当场降为 miss；
    - **每块脏位**（`blk_dirty[n_blocks]`）：write-through 为写过的块置 1，resolve
      载入时清 0。带位的驻留块——释放后**同号**复用、slot 里还是上一世细胞的块——

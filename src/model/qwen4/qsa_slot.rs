@@ -18,6 +18,9 @@
 
 use crate::ggml::{Context, ExternalOp, Graph, Tensor, ffi, types};
 
+#[cfg(feature = "cuda")]
+use std::os::raw::c_void;
+
 use crate::model::core::slot_cache::MapLayout;
 use crate::model::core::{KV_BLOCK, KvPool};
 
@@ -276,7 +279,7 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let m = MapLayout::new(nb, ns);
         let base = map.data as *mut i32;
         let (ctl, sob, dirty, sblock, stamp, refb, sgen) = (
-            base,
+            base.add(m.ctl),
             base.add(m.slot_of_block),
             base.add(m.blk_dirty),
             base.add(m.slot_block),
@@ -317,7 +320,7 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 let raw = *sob.add(b as usize);
                 if (1..=ns as i32).contains(&raw) {
                     let sl = (raw - 1) as usize;
-                    if *sblock.add(sl) == b && *dirty.add(b as usize) == 0 {
+                    if *sblock.add(sl) == b + 1 && *dirty.add(b as usize) == 0 {
                         *stamp.add(sl) = epoch;
                         *refb.add(sl) = 1;
                     } else {

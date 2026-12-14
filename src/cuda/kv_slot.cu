@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) 
             const int sl_raw = p.slot_of_block[b];
             if (sl_raw >= 1 && sl_raw <= p.n_slots) {
                 const int sl = sl_raw - 1;
-                if (p.slot_block[sl] == b && p.blk_dirty[b] == 0) {
+                if (p.slot_block[sl] == b + 1 && p.blk_dirty[b] == 0) {
                     p.slot_stamp[sl] = epoch;
                     p.slot_ref[sl] = 1;
                 } else if (atomicCAS(&p.slot_of_block[b], sl_raw, 0) == sl_raw) {
