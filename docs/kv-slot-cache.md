@@ -1,0 +1,360 @@
+# 冷热 KV slot cache（`--kv-slot-cache`）设计
+
+分支：`kv-slot-cache`（自 `feat/speed-projection` 切出）。
+参照实现：Strata（`/Users/xx/Documents/DSH-WorkDir/strata-src`）的 KV streaming
+（`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_stream.cu`、
+`src/core/layer.cpp`）。本文只读作废分支之外的代码；作废分支（`dropped/kv-slot-cache*`）
+的结论仅取自灵枢记忆条目，作历史教训参考（§7）。
+
+## 1. 目标与范围
+
+一个 `legion serve` 参数开起一块 VRAM 做 **KV slot**（热缓存）；**现有 kv block 逻辑
+不变**：block 池（`BlockPool` / `BlockTable` / radix 前缀共享 / `KvPool` 的分页张量）
+仍是全部 KV 的唯一权威存储，块的分配、引用计数、换入换出、前缀共享一概不动。slot 区
+只回答一个问题：**哪些块此刻值得在 VRAM 里再放一份**，让注意力读热点块不过链路。
+
+主要受益场景：QSA 稀疏注意力（qwen4exp）decode/verify 步，KV 落在 host tier
+（`--kv-host-tokens` 或自动）上时——`--kv-host-tokens` 的文档原话是
+"every host block is read once per decoded token"，而 QSA 每个 token 只读
+`top_k` 个位置所在的少数块：绝大多数块每步根本不被读，却被每步扫过链路。slot cache
+把每步真正被选中的热点块钉在 VRAM。
+
+不在范围内（本期不动）：
+
+- gather 路径（CPU / `--attention gather`）：读法不同（`KvPool::read` 聚合成连续
+  span），先不接，行为与现在一致；
+- 滑窗 ring 层：ring 本来就小且全热（每序列固定 `blocks` 块循环使用），不进 cache；
+- per-sequence `--kv-slots`（Gemma 4 的序列槽机制）：那是**分区**（每序列独占一段
+  地址），本功能是**共享缓存**，两者正交，互不改语义；
+- prompt 步：长 prompt 读连续大 span，已有 staging 机制
+  （`--kv-stage-tokens`，`paged::Tier` 的 `stage_k`/`stage_v`）覆盖，slot cache
+  对 prompt 步缺省旁路（§4.6）。
+
+## 2. Strata 的做法（参照实现拆解）
+
+Strata 的 QSA 层（`--kv-resident` 开启时，`kv_plan` 定 `mode`）：
+
+- `mode 0` 全驻留：identity page table，全在 VRAM（现状）；
+- `mode 1` streaming：**host 权威副本 + VRAM slot 驻留图**（本设计参照的形态）；
+- `mode 2` ring：MTP drafter 只读最后 `window` 个 cell，静态表
+  `block -> block % n_slots`，无 resolve。
+
+### 2.1 数据结构（`kv_stream.hpp`、`layer.cpp: qsa_state_init`）
+
+| 结构 | 位置 | 内容 |
+|---|---|---|
+| host 权威副本 `KvHostPools` | 每层一份，pinned + device-mapped（UVA），identity 布局 `[block][kv_head][page_size][head_dim]` | **全部** cell 的 K/V（按 `--kv` 格式 int8/q4/k8v4/f16 编码后），即"kv block 存所有 kv"的对应物 |
+| VRAM slot 池 `QsaAttnPools` | 每层 `n_slots` 页，每页 = `page_size` = 4 cell = 一个 indexer block 的全部 KV head 的 K+V | 热缓存本体 |
+| 驻留图 `KvStreamMap` | 每层一份，全 device 定址（图内烘焙） | `page_table[block] -> slot / -1 / -2`（-2 = 本次调用已认领）、`slot_block[slot] -> block / -1`、`slot_stamp[slot]`（最近使用的 resolve epoch）、`slot_ref[slot]`（clock 参考位）、`ctl`（epoch、clock hand、misses、overflow、u64 计数）、`miss_block[] / miss_slot[]` |
+
+`kv_plan`（`layer.cpp:638`）定容：`pages = ceil(max_cells / page_size)`；streaming 时
+`slots = ceil(max(--kv-resident, 20480) / page_size)`——**slot 数就是参数**（驻留
+cell 数），下限 20480 cell（也保证 `n_slots ≥ 1024`，clock 扫描核的前提）。
+
+### 2.2 什么时候**写**
+
+`kv_append_*_step`（`layer.cpp:1090` 一带，decode 每步每层）：
+
+- **永远写 host 副本**（权威，逐 token 落）；
+- 块**已驻留**时同一调用**顺带写 VRAM slot**（mirror，`kv_hybrid_k_half` /
+  `kv_hybrid_v_half` 把 host 副本的两半递给同一组 append kernel）。
+
+由此得到 Strata 最重要的不变量：**slot 永远不会过期**——写路径两头同时落，所以
+draft 被拒、conversation-cache resume、环回补都不需要失效任何 slot，没有
+invalidate 逻辑。
+
+### 2.3 什么时候**读**
+
+读者（`qsa_decode_attn_*`、`kv_gather_*`）**一行不改**：照旧拿 page table 当块地址
+用。变的只是 page table 的语义——从「块号」变成「驻留图」。读之前，**选择之后、
+注意力之前**，图内插入 `kv_stream_resolve`（`layer.cpp:1138` 调用点；verify 多 token
+在 `verify.cpp:1302`，ring 恢复在 `mtp.cpp:1204`）：
+
+1. `resolve_kernel`（1 个 block、1024 线程，可被 CUDA graph 捕获）：走一遍本次所有
+   query 的选中 id（升序，同块去重）——驻留块打上本次 epoch 和 clock 参考位；缺块
+   `atomicCAS(-1 → -2)` 恰好认领一次，进 miss 列表；
+2. 同一核内做 **CLOCK（second-chance）扫掠**选 victim：从 `hand` 起扫，
+   `stamp == epoch`（本次调用要用）的 slot 绝不取；参考位为 1 的被 hand 扫过时清位、
+   下一轮才可能被取；选中者 `stamp = epoch` 防同一轮重复取；
+3. 重指表：被顶替旧块 `page_table[old] = -1`，新块 `page_table[b] = slot`；
+4. `copy_kernel`（96×128，grid-stride）：miss 块从 host 副本 zero-copy（pinned +
+   UVA，走 PCIe/NVLink）拷进各自 slot。
+
+### 2.4 什么时候**清退**
+
+Strata 没有独立的"清退时机"，清退**发生在 resolve 内部**，只有两类：
+
+- **容量清退**：miss 要地方，clock 扫掠选出的 victim slot 即被清退——旧块的表项置
+  -1，内容留在 host 副本里（权威副本从不缺谁）。热块每步被选中就不断续 epoch，冷块
+  参考位被清零后最多再挨一轮 hand 就被顶替；
+- **整体清空** `kv_stream_reset`：新序列开始 / conversation resume 时
+  （`qsa_state_zero`、`layer.cpp:893`），page table 全 -1、slot 全 free、计数清零；
+  **host 副本不清**（几条 GB 的 PCIe 清零每换一次会话付一次，没有读者会先写后读，
+  整块拷入的 slot 自带未写 cell 的零尾）。
+
+ring（mode 2）另有 `kv_ring_restore`：resume 时按静态表从 host 副本重灌最后
+`window` 个 block。prompt 路径不走 resolve：`kv_stage_from_host` 按 chunk 把 host 块
+DMA 进一块全驻留 identity staging 池再读（`prefill.cpp:2238`，可
+`STRATA_KV_PREFETCH=1` 与计算重叠），新写入的 prompt 块 `kv_unstage_to_host` DMA 回
+host 副本。
+
+### 2.5 可观测性
+
+`ctl` 里的 u64 计数：misses / lookups / calls / overflow（`kv_stream_counters` 同步
+读回，请求结束打摘要）。resolve 有溢出位：一次调用的 distinct 块数超过 `n_slots`
+时置 `ctl[3]`（合法定容下不会发生，纯保险）。
+
+## 3. Legion 现状（本分支的工作树）
+
+- `KvPool`（`src/model/core/state.rs`）：每注意力层 K/V 张量
+  `[head_dim × n_head_kv, cells]`，cell = `block × KV_BLOCK(64) + offset`；块表在图外
+  （`crate::kv::BlockTable`，前缀共享走 `crate::kv::radix`）。
+  **写**：`KvPool::write` = `set_rows` scatter 到本步 cell（图内节点）。
+  **读**三条路：gather（`read` 聚进 compute buffer）、paged（`pools` 原地读，块表做
+  地址）、per-sequence `slot_span`（`--kv-slots`）。
+- host tier（`KvTier` / `new_tiered`，#317）：块 `hbm_blocks..` 在 GPU NUMA 节点的
+  pinned 内存，`residency::cuda::tiered_rows` 把 host 段映射在 VRAM 段之后同一段虚拟
+  区间——**同一个指针哪块都能读**，代价是 host 块每读一次过一次链路。
+  prompt 的补偿是 staging（`--kv-stage-tokens` → `stage_k`/`stage_v`，
+  `paged::Tier`），decode 没有：每解码一个 token，被读的 host 块各过一次链路。
+- QSA（qwen4exp，`src/model/qwen4/qsa_attn.rs` + `src/cuda/qsa_attn.cu`）：
+  `qsa_select` 出每 token 升序选中位置（I32 `[1 + capacity, tokens]`），
+  `attention_within` 的 op 以 `[q, k, v, table, sel]` 原地读池：
+  `cell = table[s][p / 64] * 64 + p % 64`（`qsa_attn.cu:11`）。indexer 键恒在 VRAM。
+- 块生命周期：`BlockTable::append` 分配；`truncate` / `release` / `decref` 回 free
+  表；radix 前缀逐出、抢占（`src/engine/lm/preempt.rs`）、`--kv-vmm` lend（#814）
+  都会让块**易主或搬家**。
+- fit（`src/engine/lm.rs: fit_tp_cache` / `fit_tp_slots`）：`--kv-host-tokens` /
+  `TpTier::Auto` 定 host tier；compute buffer 按上下文线性外推实测；
+  `kv_block_bytes()` 是**全层**一块的字节数。
+
+## 4. 设计：映射到 Legion
+
+### 4.0 对照表
+
+| Strata | Legion 对应物 | 说明 |
+|---|---|---|
+| host 权威副本（pinned 全量） | `KvPool` + host tier（`hbm_blocks..` 段） | 已有，逻辑不变；VRAM 段 + host 段合起来"存所有 kv" |
+| VRAM slot 池（每层 `n_slots` 页） | **新增**：每 QSA 层一块 VRAM slot 区 | 本功能的本体 |
+| page table 变驻留图 | **新增**：每层驻留图张量（device） | block 池的块号不变，另立一层映射 |
+| `kv_append_*` 写 host + mirror 写 slot | `KvPool::write` 不变 + **新增** write-through 节点 | §4.4 |
+| `kv_stream_resolve`（选择后、注意力前，图内） | **新增** resolve 节点，插在 `qsa_select` 与 `attention` 之间 | §4.5 |
+| clock second-chance 清退 | 同算法照搬 | §4.7 |
+| `kv_stream_reset`（新序列/resume） | 同语义：序列块全释放即整层清空 | §4.7 |
+| prompt staging（`kv_stage_from_host`） | 已有 `--kv-stage-tokens` staging | prompt 步旁路 slot cache |
+| `ctl` 计数 | 新增 counters → engine stats → statusline / Prometheus | §4.9 |
+
+### 4.1 参数
+
+```
+--kv-slot-cache N        # 每层驻留 token 数（n_slots = N / KV_BLOCK，向下取整）
+                         # env LEGION_KV_SLOT_CACHE；缺省 0 = 关
+```
+
+命名与单位对齐既有的 `--kv-host-tokens` / `--kv-cache-tokens` / `--kv-stage-tokens`
+（都是 token）。约束（启动期检查，违例 warn + 忽略，不 fatal）：
+
+- 需要 CUDA + 该层走 paged/QSA 读路径；`--tp`、`--kv-slots on`、TurboQuant cache 下
+  忽略（各打一条 warn，同 `--kv-slots` 的先例）；compact cache 的层不进 slot 区；
+- **下限 65536 token/层**（`KV_SLOT_CACHE_MIN_TOKENS` = 1024 × KV_BLOCK）：Strata 的
+  resolve 核要求 `n_slots ≥ 1024`（一轮扫掠 1024 个线程各看一个相邻 slot，少于此数
+  两个线程会看到同一个 slot），Strata 一页是 4 cell 而 Legion 一块是 64 位置，
+  守卫随页大小放大 16 倍；它同时盖过 Strata 的 `qsa_kv_resident_min`（20480 cell）。
+  不足按 65536 抬并打 info；
+- 需要 host tier（`--kv-host-tokens` > 0 或 auto 命中）：slot 区的字节从设备段出，
+  让出的块落 host tier（§4.2），没有 tier 就无处可落 → warn + 忽略；
+- `auto` 缺省（按 free VRAM 定量）不在 P1：P1 只有显式 token 数与 0，auto 留到 P4
+  拿计数说话（§4.2）。
+
+### 4.2 显存从哪来（fit 接线）
+
+slot 区与 KV 池、compute buffer 争的是同一份 free VRAM。接进
+`fit_tp_cache` / `fit_tp_slots` 现有等式：
+
+```
+slot_bytes = n_slots × KV_BLOCK × Σ_qsa层 layer_block_bytes(il)   （每 GPU：/ n_dev）
+```
+
+- `--kv-slot-cache N` 显式给：从 free 里划给 slot 区，池的 VRAM 段
+  （`hbm_blocks`）相应让位；**块总数 `n_blocks` 不变**——让位的块落进 host tier
+  （没有 tier 则 warn + 忽略，因为"块存所有 kv"是不变量）。让位量按 **每 stage 各自
+  的 slot 字节 / 该 stage 一块的字节** 取最大者（layer split 下各 GPU 的层不同，
+  绑定的是最紧的那张卡）；
+- 缺省 `auto`（P4）：只在 `TpTier` 非 Off 且 free 划完 compute + 池之后仍有余量时开，
+  余量全给 slot 区；startup log 说明取了多少、每层多少 slot（对齐
+  `--kv-host-tokens` auto 的日志先例）；
+- `--kv-vmm` lend（#814）与 slot cache 同抢余量：两者同开时 lend 让位（warn 一次）。
+
+### 4.3 驻留图（每层、全 device 定址、图内烘焙）
+
+每层一张 `slot_map-{il}`（i32，`MapLayout` 定偏移，P1 已实现为单张量而非 Strata 的
+七个独立数组——图内定址同样成立，张量数少一个是一个）：
+
+```
+slot_of_block : i32[n_blocks]   块 → slot，-1 未驻留，-2 本次调用已认领
+slot_block    : i32[n_slots]    slot → 块，-1 空
+slot_stamp    : i32[n_slots]    最近使用它的 resolve epoch
+slot_ref      : i32[n_slots]    clock 参考位
+slot_gen      : i32[n_slots]    载入代数（§4.7 的懒校验）
+ctl           : i32[16]         epoch / hand / misses / overflow / u64 计数（同 Strata）
+miss_block, miss_slot : i32[n_slots]
+```
+
+slot 本体是每层 `slot_k-{il}` / `slot_v-{il}`（K-only 层无 V），行宽与类型同该层
+cache 张量（`types.k/v` 的 `row_ne0`），`n_slots × KV_BLOCK` cell，与 cache 同一次
+`alloc_tensors` 进设备显存并清零（P1；-1/-2 的初值由 P2 的 resolve 侧初始化）。
+
+与 Strata 的差别只有一处：`slot_gen`。Strata 的块号是**会话私有**的（每 state 一套
+page table，块号永不易主），Legion 的块号是**池级循环使用**的——块 A 释放后再分配
+给序列 B，内容完全不同。`slot_gen` 记"这个 slot 装的是第几代的块 X"，配合 §4.7 的
+两个钩子做双重校验。
+
+### 4.4 什么时候写（block 不变 + write-through）
+
+- **块写不变**：`KvPool::write` 照旧 `set_rows` scatter（host tier 上照旧走映射指针
+  落 host——这段链路付出现状已有，不在本期削减）；
+- **新增 write-through**：同一层的图里，`write` 之后接一个小的 copy 节点：本步写入
+  的块中**已驻留**的那些，把同样的 K/V 行再落进 slot 池对应 slot 行（判驻留读
+  `slot_of_block`，图内 data-dependent，核内分支即可，不改图形状）。
+
+不变量（照搬 Strata §2.2）：**驻留 ⇔ 两份同新**，于是 resolve 拷入的永远是权威
+副本，draft 被拒、verify 回退都不需要失效 slot。
+
+代价与备选：write-through 让每个驻留块的写翻一倍（写的是 64 cell 的一小段，量级是
+`top_k` 读的一半以下；且只写驻留块）。作废分支后来走到"懒写穿"（读时校验代数、
+过期才补拷）——本期先做直写穿（不变量简单、可对拍），懒写穿留作 P5 的优化选项
+（§7）。
+
+### 4.5 什么时候读（resolve：选择之后、注意力之前，图内）
+
+插入点：`qwen4.rs: sparse_paged` 里 `qsa_select` 产出 `sel` 之后、
+`qsa_attn::attention_within` 之前，每层每 group 一个 resolve 节点（多 token 的
+verify 步 `sel` 含全部 token 的行，一次 resolve 覆盖，同 Strata `verify.cpp` 的
+`n_q > 1` 用法）。
+
+resolve 核照搬 Strata 三步（§2.3）：打 epoch/参考位 → CAS 认领 → clock 选 victim →
+重指表 → copy 核把 miss 块从池（host 段走映射指针，VRAM 段直读）拷进 slot。
+**唯一的读法差别**在注意力核怎么读：
+
+- Strata 的读者把 page table 当唯一地址来源，resolve 必须全resolve；
+- Legion 的 `qsa_attn.cu` 自己做 `table[s][p/64]` 寻址。给它加两个可选输入
+  `k_slot / v_slot`（slot 池指针）并在核内对每个选中 cell 查一次驻留：
+  `slot_of_block[b] ≥ 0` 且代数吻合 → 读 slot 行；否则读主池行（原地，host 块照旧
+  过链路）。
+
+即 **resolve 尽力、核内兜底**：resolve 溢出（一次选中块数 > `n_slots`）或代际不吻合
+时正确性不受影响，只是多走几次链路。这是对 Strata 的一处有意偏离——Legion 的块池
+跨序列共享、还有前缀共享和抢占，让读者容错比让全图保严格驻留便宜。
+
+MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft pass 的
+`qsa_select` 后同样过 resolve（读自己选中的块）。ring 层不进。
+
+### 4.6 prompt 步
+
+缺省旁路：prompt 步（`n_tok` 超过 decode 阈值的步）不接 resolve/write-through，
+维持现有行为（有 tier 时走 `--kv-stage-tokens` 的 staging；无 tier 时全 VRAM 原地读）。
+理由：prompt 读的是连续大 span，staging 的"拷一段读一段"已经接近带宽最优；slot cache
+的收益形态（小随机读、热点重复）只在 decode/verify 出现。旁路判据用现有
+`prompts_only` / step 形状即可，不新造概念。（作废分支在这里走过"自动旁路判据"的
+弯路，见 §7——本期先静态旁路，测出需求再谈自动。）
+
+### 4.7 什么时候清退
+
+三类，前两类照搬 Strata，第三类是 Legion 特有：
+
+1. **容量清退**（resolve 内，clock second-chance）：miss 要地方时由扫掠选 victim；
+   本次调用要用的 slot（`stamp == epoch`）不动；参考位清一轮才可能被取。热块（每步
+   都被选中）事实上常驻，冷块最多两轮 hand 被顶替。
+2. **整体清空**：一个序列的块全部释放（回复结束、被抢占、radix 逐出到空）时对该层
+   `reset` 语义——但注意 Legion 的池是共享的，**不能**照 Strata 按会话清；等价做法
+   是走第 3 类逐块失效，整层清空只留给 `resize_kv` / 引擎重启这类全局事件。
+3. **块易主失效**（Legion 特有，Strata 没有对应物）：块回 free 表
+   （`BlockPool::decref` 归零处：`BlockTable::truncate` / `release`、lm.rs 的
+   `pool.decref` 各调用点、radix 逐出、抢占搬移）时，该块号不再代表原内容：
+   - **快路径（主）**：释放侧把 freed 块号攒进一个 host 端列表，下一次该层 resolve
+     前（或周期性）一个小核按列表清 `slot_of_block[b] = -1`、释放对应 slot
+     （`slot_block = -1`）。批量、低频、在图外；
+   - **慢路径（兜底）**：resolve/注意力核校验 `slot_block[slot_of_block[b]] == b &&
+     slot_gen[slot] == gen(b)`，不吻合按未驻留处理。快路径漏了也不出错，只丢命中率。
+
+   块重新分配（`BlockTable::append`）不需要动作：新内容第一次被写时要么未驻留
+   （resolve 再载入），要么 write-through 落新代（代数 +1 由载入侧记）。
+
+### 4.8 与既有机制的相互位置
+
+- `--kv-slots`（per-sequence slot，Gemma 4）：分区制，读的是 `slot_span` 连续段，
+  不存在"选中哪块"的问题，天然不需要本 cache；同开时 `--kv-slot-cache` 忽略（warn）。
+- `--kv-stage-tokens` staging：prompt 专用，保留；decode 的 host 块读由 slot cache
+  接管（有 cache 的层，decode 不再依赖 staging）。
+- `--kv-vmm`（#814 lend）：让出池尾给 expert cache。与 slot cache 同抢 free VRAM，
+  同开时 lend 让位（§4.2）。
+- 抢占 / resume：被抢序列的块走 host tier 或保存-恢复既有路径；其驻留块按 §4.7-3
+  失效或随块迁移，resume 后重新被 resolve 载入（对应 Strata 的 ring restore 语义，
+  但 QSA 主层不需要专门 restore——冷读一次就回来了）。
+
+### 4.9 计数与观测
+
+每层 `ctl` u64：`lookups`（选中块去重后的查表数）、`misses`（resolve 载入数）、
+`evictions`（clock 清退数，Legion 增记）、`stale`（代际不吻合兜底次数）、`calls`、
+`overflow`。汇总进 `EngineStats`（`src/engine/mod.rs`，与 `kv_blocks_used/total` 同列）
+→ statusline（`--kv` 占用行旁）→ Prometheus `legion_engine_kv_slot_*`。判读口径：
+`misses / lookups` 是 miss 率；decode 稳态下它应随上下文增长而**不**线性涨（热点有界），
+涨了说明 `n_slots` 小于工作集。
+
+## 5. 实施分期
+
+| 期 | 内容 | 验收 |
+|---|---|---|
+| P1 ✅ 代码已落（分支 `kv-slot-cache`） | 参数 + fit 接线 + slot 区/驻留图分配（不读不写，计数全零）：`--kv-slot-cache`（serve.rs）、`slot_cache::plan/slot_bytes/slot_blocks/MapLayout`（新模块 + 单测）、`KvPool::new_tiered` 的 slot 张量、`Executor::set_kv_slot_cache`、加载路径的设备段让位 + 启动日志 | Mac `cargo check --lib` 与基线逐条相同（25 个 Linux-only 错误恒定）、test cfg 下新文件零错误；**待 Linux 机**：`cargo test --lib slot_cache`、整机构建、`--kv-slot-cache 0` 同图、开起来看日志与显存账 |
+| P2 | resolve/copy 核 + write-through 节点 + `qsa_attn` 加 slot 输入 + decode/verify 接线 | greedy 对拍：开/关 cache 同 prompt 同 token（write-through 不变量下的 bit 级预期）；C=1 长上下文 decode 提速 |
+| P3 | 块释放失效钩子（快+慢路径）+ 抢占/radix 路径 + prompt 旁路 | 多序列混跑 + 抢占压测无错读；radix 命中路径输出不变 |
+| P4 | 计数/metrics/statusline + `docs/serving.md` 条目 + A/B bench | `--kv-host-tokens` 单独 vs +slot cache 的 decode tok/s、miss 率、显存占用三件套 |
+| P5（可选） | 懒写穿（读时校验代际、免 write-through）、钉尾块、auto 定容调优 | 以 P4 的 A/B 为基线逐项量 |
+
+## 6. 正确性论证要点（review 清单）
+
+1. **权威单一**：任何时刻块的权威内容只在 `KvPool`（VRAM 段或 host 段）；slot 恒为
+   副本，注意力读错 slot 的最坏后果是旧内容——被 §4.7 双重校验挡住；
+2. **驻留 ⇔ 同新**：write-through 使驻留块两份同写（§4.4），载入（resolve copy）使
+   非驻留块变为同新；两条边之外没有第三种写；
+3. **图内确定性**：resolve 核无跨 block 竞争（CAS 认领 + block 内 prefix sum，同
+   Strata）；graph 捕获要求所有定址固定（驻留图张量常驻分配，`--deterministic` 语义
+   不受影响——resolve 只搬数不改算序，attention 的求和顺序仍由 `sel` 决定）；
+4. **块号易主**：快路径清表 + 慢路径代际校验，两条都失效才可能错读（§4.7-3）；
+5. **容量下界**：`n_slots ≥ 1024`（核前提）且 ≥ 5120/KV_BLOCK slot（引擎下限），
+   一次调用的 distinct 块数上界 `n_q × (cap/KV_BLOCK + 2)` 进 overflow 保险。
+
+## 7. 历史教训（取自灵枢记忆，未读作废分支代码）
+
+作废分支 `dropped/kv-slot-cache*` 走过两轮调优：钉尾块 / 自动旁路判据 / copy 列表
+定标 / auto 窗口 → 懒写穿；并出现过 `--kv-slot-cache 0` 反而更快的 A/B 反常
+（C=4 bench 三格数字有实测账）。对本期的含义：
+
+- 收益对**定容和旁路判据**敏感：P1-P3 先做静态、可解释的形态（固定 n_slots、prompt
+  静态旁路），把 auto 调留到 P5 拿着 P4 的计数说话；
+- miss 率、写放量、链路字节数必须有计数先行（§4.9），否则 A/B 反常无法归因；
+- "钉尾块"（每步必读的尾部块免遭 clock 抖动）与"懒写穿"都是有依据的候选优化，
+  但都排在不变量站稳之后。
+
+## 8. 源码索引
+
+Strata（`/Users/xx/Documents/DSH-WorkDir/strata-src`）：
+
+- `include/strata/kernels/kv_stream.hpp` — 结构与不变量的权威注释（写/读/清退语义全在头注释里）；
+- `src/kernels/cuda/kv_stream.cu` — `resolve_kernel`（认领 + clock + 重指表）、`copy_kernel`、`reset_kernel`、`ring_kernel`、`kv_stage_from_host` / `kv_unstage_to_host`；
+- `src/core/layer.cpp` — `kv_plan`（:638，定容）、`qsa_state_init`（:760 起，host 副本 + 驻留图分配）、`qsa_state_zero`（:890，reset）、`qsa_kv_resolve`（:908）、decode 步的 append + resolve + attention 序列（:1090-1145）；
+- `src/core/verify.cpp:1302`、`src/core/mtp.cpp:1204`、`src/core/conversation_snapshot.cpp:219`、`src/prefill/prefill.cpp:2238/2654/2698` — resolve / ring restore / prompt staging 的调用点。
+
+Legion（本仓库）：
+
+- `src/model/core/slot_cache.rs` — **P1 新增**：plan/slot 字节/让位块数/驻留图布局（纯函数 + 单测）；
+- `src/model/core/state.rs` — `KvPool`（`write`:1206、`read`:1395、`slot_span`:601、`new_tiered`:328、`paged_tier`:1167；**P1 新增** slot 张量分配、`slot_cache()`/`slot_tensors()`）；
+- `src/model/core/exec.rs` — **P1 新增** `set_kv_slot_cache`/`kv_slot_cache()`，`resize_kv` 把 plan 传给每 stage 的池；
+- `src/engine/lm.rs` — **P1 新增** 加载路径的 plan 计算/排除判据/设备段让位/启动日志；`LmConfig.kv_slot_cache`；
+- `src/cli/serve.rs` — **P1 新增** `--kv-slot-cache` flag 与映射；
+- `src/model/core/paged.rs` — `Tier`（:409）与 staging 语义；
+- `src/model/qwen4/qsa_attn.rs` — `select` / `attention_within`（:864）；`src/cuda/qsa_attn.cu` — `cell = table[s][p/64]*64 + …`（:11）；
+- `src/model/qwen4.rs` — `sparse_paged`（:3235，resolve 插入点）、`paged_for` / `sparse_reads`；
+- `src/kv/blocks.rs` — `BlockPool::decref`（:235）、`BlockTable::truncate/release`（失效钩子挂点）；
+- `src/engine/lm.rs` — `fit_tp_cache`（:2196 起）、`TpTier`（:2653）、`pool.decref` 调用点（:8275/:8296/:8699…）、`free_ring_and_slot` / `trim_kv_slot`（:8489 起）；
+- `src/engine/lm/preempt.rs`、`src/engine/lm/kv_vmm.rs`、`src/engine/lm/slot_backing.rs` — 抢占、lend、懒 backing 的边界。
