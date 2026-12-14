@@ -44,6 +44,7 @@ pub fn logits_tag(l: Logits) -> (u8, u32) {
             let n = n.min(0xffff) as u32;
             (7, n | ((m as u32).min(n) << 16))
         }
+        Logits::Tail(n) => (8, n as u32),
     }
 }
 
@@ -57,6 +58,7 @@ pub fn logits_of(tag: (u8, u32)) -> Result<Logits, String> {
         (5, n) => Logits::FirstGreedy(n as usize),
         (6, _) => Logits::Pick,
         (7, nm) => Logits::FirstPick((nm & 0xffff) as usize, (nm >> 16) as usize),
+        (8, n) => Logits::Tail(n as usize),
         (t, _) => return Err(format!("unknown logits tag {t}")),
     })
 }

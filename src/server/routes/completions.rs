@@ -12,8 +12,8 @@ use tokio_util::sync::DropGuard;
 
 use super::json_event;
 use crate::api::openai::{
-    CompletionChoice, CompletionLogprobs, CompletionRequest, CompletionResponse, Timings, Usage,
-    finish_reason,
+    CompletionChoice, CompletionLogprobs, CompletionRequest, CompletionResponse, PromptLogprobsOut,
+    Timings, Usage, finish_reason,
 };
 use crate::api::{new_id, unix_now};
 use crate::engine::{TokenEvent, TokenLogprob};
@@ -67,6 +67,9 @@ pub async fn completions(
                 finish_reason: c.finish.map(finish_reason),
                 logprobs: want_logprobs
                     .then(|| CompletionLogprobs::new(&c.logprobs, &mut text_offset)),
+                prompt_logprobs: req
+                    .prompt_logprobs
+                    .map(|_| PromptLogprobsOut::new(&c.prompt_logprobs)),
             }],
             usage: Some(c.usage.into()),
             timings,
@@ -128,6 +131,7 @@ impl CompletionStream {
                 text,
                 finish_reason: finish,
                 logprobs,
+                prompt_logprobs: None,
             }],
             usage,
             timings,
@@ -167,9 +171,10 @@ impl CompletionStream {
                 }
                 .to_openai(),
             )],
-            TokenEvent::Started { .. } | TokenEvent::Reasoning(_) | TokenEvent::ToolCall(_) => {
-                vec![]
-            }
+            TokenEvent::Started { .. }
+            | TokenEvent::PromptLogprobs(_)
+            | TokenEvent::Reasoning(_)
+            | TokenEvent::ToolCall(_) => vec![],
         }
     }
 }

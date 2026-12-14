@@ -47,6 +47,7 @@ mod pipe;
 pub mod pipe_split;
 mod plan;
 mod preempt;
+mod prompt_lp;
 mod reasoning_stop;
 pub mod report;
 mod response_format;
@@ -7723,6 +7724,18 @@ impl Seq<'_> {
         self.media.as_ref().map(|(m, _)| &**m)
     }
 
+    /// What its prompt chunk of `len` tokens ending at `end` returns ([`prompt_lp::chunk_logits`]).
+    fn chunk_logits(&self, len: usize, end: usize) -> Logits {
+        let a = &self.active;
+        prompt_lp::chunk_logits(
+            a.logits_kind(),
+            a.prompt_logprobs,
+            len,
+            end,
+            self.prompt.len(),
+        )
+    }
+
     /// What the prefix cache knows its prompt by: the prompt, each image's tokens told apart by
     /// the image ([`vision`]).
     fn cache_key(&self) -> &[u32] {
@@ -9286,11 +9299,7 @@ impl Worker {
                     n_past: s.n_past,
                     blocks: &s.blocks,
                     ring: s.ring,
-                    logits: if end == s.prompt.len() {
-                        s.active.logits_kind()
-                    } else {
-                        Logits::None
-                    },
+                    logits: s.chunk_logits(len, end),
                     media: s.media(),
                 }],
                 verify: false,
@@ -9339,11 +9348,7 @@ impl Worker {
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
-                    logits: if end + tokens == s.prompt.len() {
-                        s.active.logits_kind()
-                    } else {
-                        Logits::None
-                    },
+                    logits: s.chunk_logits(tokens, end + tokens),
                 })
             }
             _ => None,
@@ -9993,6 +9998,16 @@ impl Worker {
         let mut rejoined = 0;
         for &(i, len) in &chunks {
             let seq = &mut prefilling[i];
+            // Its rows of a scored prompt tail before the last one ([`prompt_lp`]).
+            let end = seq.n_past + len;
+            if let Some(p) = seq.active.prompt_logprobs {
+                let (first, n) = prompt_lp::scored_rows(p, len, end, seq.prompt.len());
+                let scored: Vec<_> = (rows.by_ref().take(n))
+                    .enumerate()
+                    .map(|(j, (_, row))| (first + j, row))
+                    .collect();
+                seq.active.send_prompt_logprobs(&seq.prompt, &scored, p.top);
+            }
             seq.n_past += len;
             if let Some(&(at, kind)) = seq.saves.first()
                 && at == seq.n_past
@@ -10775,6 +10790,11 @@ struct Active<'t> {
     /// Counts it among the live sequences while it exists ([`stream::Outbox::text`]).
     _live: stream::Live,
     logprobs: Option<u32>,
+    /// `SamplingParams::prompt_logprobs` ([`prompt_lp`]).
+    prompt_logprobs: Option<crate::engine::PromptLogprobs>,
+    /// The prompt positions whose scores were sent (a prompt read again after a preemption
+    /// sends none twice).
+    prompt_sent: usize,
     max_tokens: u32,
     prompt_tokens: u32,
     generated: u32,
@@ -10869,6 +10889,8 @@ impl<'t> Active<'t> {
             text,
             _live: live,
             logprobs: job.sampling.logprobs,
+            prompt_logprobs: job.sampling.prompt_logprobs,
+            prompt_sent: 0,
             max_tokens: job.max_tokens,
             prompt_tokens: job.prompt.len() as u32,
             generated: 0,
@@ -10948,6 +10970,21 @@ impl<'t> Active<'t> {
     fn cut_at_budget(&self, drafts: &mut Vec<u32>) {
         if let Some(b) = &self.budget {
             b.cut(drafts);
+        }
+    }
+
+    /// Sends the scores of the prompt tokens after positions `rows` (each with its row of
+    /// logits) that were not sent yet ([`prompt_lp::score`]).
+    fn send_prompt_logprobs(&mut self, prompt: &[u32], rows: &[(usize, Vec<f32>)], top: u32) {
+        let lps: Vec<_> = (rows.iter())
+            .filter(|(p, row)| {
+                *p >= self.prompt_sent && *p + 1 < self.prompt_tokens as usize && !row.is_empty()
+            })
+            .map(|(p, row)| prompt_lp::score(row, p + 1, prompt[p + 1], top))
+            .collect();
+        if let Some(l) = lps.last() {
+            self.prompt_sent = l.pos as usize;
+            let _ = self.out.send(TokenEvent::PromptLogprobs(lps));
         }
     }
 

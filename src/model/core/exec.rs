@@ -4132,8 +4132,9 @@ impl Executor {
 
     /// The step as micro-chunks (see [`Self::step`]): itself, unless it gathers more than the
     /// budget ([`Self::budget_chunks`]), or it is one prompt chunk (one sequence, not a verify)
-    /// longer than the micro-chunk on several stages and its logits are the last token's or
-    /// none, or such a chunk after other groups ([`Self::set_pipeline_riders`]).
+    /// longer than the micro-chunk on several stages and its logits are the last token's, none
+    /// or a scored tail ([`taper::splits`]), or such a chunk after other groups
+    /// ([`Self::set_pipeline_riders`]).
     fn micro_chunks<'g>(&self, groups: &[Group<'g>]) -> Vec<Vec<Group<'g>>> {
         let chunks = self.budget_chunks(groups);
         if chunks.len() > 1 {
@@ -4151,7 +4152,7 @@ impl Executor {
             && micro > 0
             && seq.tokens.len() > micro
             && !lead.verify
-            && seq.logits.last_only()
+            && taper::splits(seq.logits)
         {
             let mut out = vec![riders.to_vec()];
             out.extend(self.micro_chunks(std::slice::from_ref(lead)));
@@ -4186,8 +4187,12 @@ impl Executor {
         }
         let [seq] = &g.seqs[..] else { return whole };
         let n = seq.tokens.len();
-        let last_only = seq.logits.last_only();
-        if self.stages.len() < 2 || micro == 0 || n <= micro || g.verify || !last_only {
+        if self.stages.len() < 2
+            || micro == 0
+            || n <= micro
+            || g.verify
+            || !taper::splits(seq.logits)
+        {
             return whole;
         }
         let mut sizes = taper::micro_sizes(n, micro, self.micro_taper);
@@ -4213,7 +4218,7 @@ impl Executor {
                         n_past: seq.n_past + at,
                         blocks: seq.blocks,
                         ring: seq.ring,
-                        logits: if end == n { seq.logits } else { Logits::None },
+                        logits: taper::micro_logits(seq.logits, n, at, end),
                         media: seq.media,
                     }],
                     verify: false,

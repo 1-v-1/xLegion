@@ -557,6 +557,8 @@ pub enum Logits {
     /// Only the greedy picks of the first `n` tokens' (a greedy verify step below `min_tokens`,
     /// [`picks`]), the first `m` with the stop tokens masked.
     FirstPick(usize, usize),
+    /// The last `n` tokens' (prompt log probabilities: the chunk's rows of the scored tail).
+    Tail(usize),
 }
 
 impl Logits {
@@ -565,14 +567,20 @@ impl Logits {
             Logits::None => 0,
             Logits::Last | Logits::Greedy | Logits::Pick => 1,
             Logits::All => n_tok,
-            Logits::First(n) | Logits::FirstGreedy(n) | Logits::FirstPick(n, _) => n.min(n_tok),
+            Logits::First(n)
+            | Logits::FirstGreedy(n)
+            | Logits::FirstPick(n, _)
+            | Logits::Tail(n) => n.min(n_tok),
         }
     }
 
     /// Whether the rows come back whole (for the engine to sample from), not as argmaxes or
     /// picks.
     fn sampled(self) -> bool {
-        matches!(self, Logits::Last | Logits::All | Logits::First(_))
+        matches!(
+            self,
+            Logits::Last | Logits::All | Logits::First(_) | Logits::Tail(_)
+        )
     }
 
     /// Whether the rows are the first tokens' rather than the last ones'.

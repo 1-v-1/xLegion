@@ -206,7 +206,9 @@ impl MessageStream {
         }
         self.start(0, &mut out);
         match ev {
-            TokenEvent::Started { .. } | TokenEvent::Logprobs(_) => {}
+            TokenEvent::Started { .. }
+            | TokenEvent::Logprobs(_)
+            | TokenEvent::PromptLogprobs(_) => {}
             TokenEvent::Text(text) => {
                 let index = self.block(BlockKind::Text, &mut out);
                 out.push(sse(&StreamEvent::ContentBlockDelta {

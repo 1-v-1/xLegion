@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Prompt log probabilities: perplexity and KL from the serving path · Legion</title>
+  <meta name="description" content="/v1/completions can now score a prompt's own tokens, so quantization and kernel changes get a perplexity and per-position KL check over thousands of positions.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Prompt log probabilities: perplexity and KL from the serving path · Legion">
+  <meta property="og:description" content="/v1/completions can now score a prompt's own tokens, so quantization and kernel changes get a perplexity and per-position KL check over thousands of positions.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Prompt log probabilities: perplexity and KL from the serving path</h1>
+      <p class="lede">A non-streaming <code>/v1/completions</code> request can now ask for <code>prompt_logprobs</code>:
+      for each of the prompt's last tokens Legion returns its log probability and the most likely tokens at that
+      position. Feed in a long reference text and you get perplexity and a per-position KL against another build or
+      setting, computed by the same prompt steps that serve real requests. The first use settled a question the
+      first-token check couldn't: how much quality the Basalt pack's per-token int8 activations give up.</p>
+      <div class="stats">
+        <div class="stat"><b>22,016</b><span>scored positions, 43 documents of 3.5K-16K tokens</span></div>
+        <div class="stat"><b>-23%</b><span>KL with per-group int8 activation scales (CI excludes 0)</span></div>
+        <div class="stat"><b>&lt;0.2%</b><span>perplexity difference between any two settings</span></div>
+      </div>
+      <h2>How to use it</h2>
+      <p>Add <code>"prompt_logprobs": 100, "prompt_logprobs_last": 512</code> to a completion request (up to 256
+      alternatives and the last 1,024 tokens; each scored position is a full logits row on the GPU). The choice comes
+      back with <code>prompt_logprobs</code>: positions, token ids, their log probabilities and the top
+      <code>[id, logprob]</code> pairs. The field name follows vLLM's. Requests without it run exactly as before.
+      Inside, the prompt chunks that hold scored rows return those rows instead of none; the chunks, kernels and
+      bits are the ones serving uses, so what you measure is what users get.</p>
+      <h2>Basalt pack: per-token vs per-group int8 activations</h2>
+      <p>Basalt's pack stores the dense projections as int8 rows, and Legion's prompt GEMMs quantize the activations to
+      int8 too: one scale per token by default (Basalt's recipe), or one per 32/64/128 values with
+      <code>--i8-act-group</code> (<a href="https://github.com/eelgaev/Legion/pull/422">#422</a>, ~3% slower prefill
+      at 64). Comparing the first token of 23 prompts couldn't separate them: a change of summation order alone moved
+      that number threefold. With this API I scored the last 512 tokens of 43 documents (prose, Python, CMake
+      manuals, changelogs, forum threads) on one DGX Spark and compared every setting with F32 activations on the
+      same int8 weights.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Basalt pack, one DGX Spark</h3>
+        <p class="note">Mean KL per position against F32 activations (nats, lower is closer), 22,016 positions.</p>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">per token<small>the pack default</small></div>
+            <div class="track">
+              <div class="b"><i style="width:31.1%"></i><span>0.0133</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">groups of 32<small>--i8-act-group 32</small></div>
+            <div class="track">
+              <div class="b after"><i style="width:24.1%"></i><span>0.0103</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">groups of 64<small>--i8-act-group 64</small></div>
+            <div class="track">
+              <div class="b after"><i style="width:24.1%"></i><span>0.0103</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">groups of 128<small>--i8-act-group 128</small></div>
+            <div class="track">
+              <div class="b after"><i style="width:25.5%"></i><span>0.0109</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">Q8_0 path<small>how main reads the pack</small></div>
+            <div class="track">
+              <div class="b after"><i style="width:23.4%"></i><span>0.0100</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">per token, 2K steps<small>control: only the step cuts differ</small></div>
+            <div class="track">
+              <div class="b"><i style="width:32.7%"></i><span>0.0140</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">RadixArk NVFP4<small>another quantization</small></div>
+            <div class="track">
+              <div class="b"><i style="width:100.0%"></i><span>0.0428</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Per-group scales cut the KL by 0.003 nats (95% CI 0.002-0.004, bootstrap over the documents) and land where
+      the Q8_0 path main uses today is. But perplexity can't tell any of them apart: 2.3715 with F32 activations,
+      2.373-2.376 for every setting, all within the confidence interval. The control run puts the KL in proportion:
+      the same per-token setting cut into 2,048-token instead of 4,096-token steps moves the distribution by 0.014 nats
+      against the 4,096-token run, more than the gap to F32 activations. Most of what a KL like this measures is the
+      MoE router flipping near-tied experts on any rounding change. So the pack keeps per-token scales by default,
+      and <code>--i8-act-group 64</code> stays the opt-in for Q8_0-level KL.</p>
+      <p>The KL here is over each position's top 100 tokens plus one bucket for the rest, the same kind of check as
+      llama.cpp's <code>llama-perplexity --kl-divergence</code>, done over the serving API.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

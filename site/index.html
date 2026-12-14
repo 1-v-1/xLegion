@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-14-prompt-logprobs.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>Prompt log probabilities: perplexity and KL from the serving path</h3>
+          <p>/v1/completions can score a prompt's own tokens. Over 22,016 positions, the Basalt pack's per-group int8
+          activation scales cut KL by 23%, while perplexity stays the same for every setting.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-14-mtp-draft-vocab-list.html">
           <p class="post-meta">2026-12-14</p>
           <h3>MTP drafts over a 24,000-token list</h3>
