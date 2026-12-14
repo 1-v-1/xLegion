@@ -57,7 +57,11 @@ while IFS= read -r line; do
           *) inv=G2 ;;
         esac
         if [ -n "$got" ] && awk -v g="$got" -v w="$num" -v o="$op" 'BEGIN{
-            if (o ~ />=/) exit !(g >= w); if (o ~ />/) exit !(g > w); exit 0 }'; then
+            if (o ~ />=/) exit !(g >= w)
+            if (o ~ />/)  exit !(g > w)
+            if (o ~ /<=/) exit !(g <= w)
+            if (o ~ /</)  exit !(g < w)
+            exit 0 }'; then
             :
         else
             verdict="$verdict FAIL($inv $name=${got:-none} $op $num)"
