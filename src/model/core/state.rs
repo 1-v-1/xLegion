@@ -442,7 +442,9 @@ impl KvPool {
             p
         });
         if let Some(p) = &slot {
-            let slot_cells = (p.n_slots * KV_BLOCK) as i64;
+            // One pad cell past the last: the write-through's non-resident rows land there
+            // (`qsa_slot::mirror`), a row ggml's set_rows may overwrite any number of times.
+            let slot_cells = (p.n_slots * KV_BLOCK + 1) as i64;
             let map_len = MapLayout::len_with(n_blocks.max(1), p.n_slots) as i64;
             for &il in &p.layers {
                 let (d, row) = dims[il].expect("checked by slot_ok");
@@ -645,6 +647,13 @@ impl KvPool {
     /// The VRAM hot-slot region's plan (`--kv-slot-cache`), if this pool has one.
     pub fn slot_cache(&self) -> Option<&SlotCachePlan> {
         self.slot_plan.as_ref()
+    }
+
+    /// Layer `il`'s cache row width (`(head_dim + compact) × n_head_kv`): what a step's K/V
+    /// tensors reshape to before [`Self::write`] scatters them. The slot region's
+    /// write-through (`crate::model::qwen4::qsa_slot::mirror`) reshapes to the same.
+    pub fn cache_row(&self, il: usize) -> i64 {
+        self.dims(il).1
     }
 
     /// Layer `il`'s slot tensors — its K and V (`[row, n_slots × KV_BLOCK]`, the V `None` for a

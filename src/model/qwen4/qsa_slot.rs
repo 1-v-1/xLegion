@@ -1,0 +1,429 @@
+//! The VRAM hot-slot region's resolve and write-through (docs/kv-slot-cache.md §4.4-4.5; the
+//! CUDA kernels in `src/cuda/kv_slot.cu`, Strata's `kv_stream.cu` ported).
+//!
+//! `resolve` runs between a decode or verify step's selection and its attention: the resolve
+//! kernel stamps the resident blocks the selections name, claims the missing ones, sweeps the
+//! clock for victims and re-points the map; the copy kernel fills the slots from the
+//! authoritative pools. The attention that follows takes the map as optional inputs and reads a
+//! cell from its slot when this step's resolve placed its block there, and from the pool
+//! otherwise — the resolve is best-effort, the kernel is the fallback (docs §4.5).
+//!
+//! `mirror` runs right after `KvPool::write` scattered the step's K/V to the pool: the same
+//! rows, through the same ggml `set_rows`, land again in the resident blocks' slots, so a
+//! resident slot is never stale and nothing needs invalidating (Strata's append mirror, docs
+//! §4.4). The block pool stays the authority either way.
+//!
+//! The map's block<->slot arrays are +1-biased (`slot_cache::MapLayout`): 0 is "none", so the
+//! pools' zero-initialisation at allocation is already the empty state and no init kernel runs.
+
+use crate::ggml::{Context, ExternalOp, Graph, Tensor, ffi, types};
+
+use crate::model::core::slot_cache::MapLayout;
+use crate::model::core::{KV_BLOCK, KvPool};
+
+/// Resolve one step's selections into the layer's slots. `src[0..7]`: the map, the slot K, the
+/// slot V (the slot K for a K-only layer), the pool K, the pool V, the selection, the block
+/// table; `params[0..3]`: the pool's block count, the slots' count, K-only.
+static RESOLVE: ExternalOp = ExternalOp {
+    name: "qsa_slot_resolve",
+    cpu: cpu_resolve,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_resolve),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// The write-through's cell map: `src[0]` the step's cells, `src[1]` the map; `params`: the
+/// block and slot counts. Each cell goes to its block's slot cell when the block is resident,
+/// and to the slots' pad cell (`n_slots × KV_BLOCK`, one row past the last) otherwise.
+static SLOT_CELLS: ExternalOp = ExternalOp {
+    name: "qsa_slot_cells",
+    cpu: cpu_slot_cells,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_slot_cells),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// The pool's block count and the slots' count, derived from the tensors' shapes (the CUDA side
+/// does the same arithmetic): the slots from the slot tensor (one pad cell past
+/// `n_slots × KV_BLOCK`), the blocks from the map's length ([`MapLayout::len_with`] inverted).
+fn pool_and_slots(map: Tensor<'_>, slot_k: Tensor<'_>) -> (usize, usize) {
+    let (map_ne, slot_ne) = (map.ne(), slot_k.ne());
+    let ns = slot_ne[1].saturating_sub(1) as usize / KV_BLOCK;
+    let nb = (map_ne[1] as usize).saturating_sub(MapLayout::len_with(0, ns));
+    (nb, ns)
+}
+
+/// Makes every block this step's selections name resident in layer `il`'s slots (docs §4.5),
+/// and returns the node (its output is a scratch element; the work is in the map and the
+/// slots). `None` when the pool has no slot region or the layer is outside it. Call it for the
+/// decode and verify steps only — the prompt path bypasses (docs §4.6) — and pass its tensors
+/// to [`super::qsa_attn::attention_resolved`] so the attention reads what it placed.
+#[allow(clippy::type_complexity)]
+pub fn resolve<'a>(
+    ctx: &'a Context,
+    kv: &'a KvPool,
+    il: usize,
+    sel: Tensor<'a>,
+    table: Tensor<'a>,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    k_only: bool,
+) -> Option<Tensor<'a>> {
+    let (sk, sv, map) = kv.slot_tensors(il)?;
+    let sv = sv.unwrap_or(sk);
+    let (nb, ns) = pool_and_slots(map, sk);
+    Some(ctx.external_with(
+        &RESOLVE,
+        types::I32,
+        [1, 1, 1, 1],
+        &[map, sk, sv, k, v, sel, table],
+        &[nb as i32, ns as i32, k_only as i32],
+    ))
+}
+
+/// Write-through (docs §4.4): after `KvPool::write` scattered the step's K/V (`row`-wide rows,
+/// `n` of them at `cells`) to the pool, the same rows land again in the resident blocks' slots
+/// — the same ggml `set_rows`, so the same bits. `None`-free: a pool without a slot region (or
+/// a layer outside it) is a no-op, which is every model without `--kv-slot-cache`.
+pub fn mirror<'a>(
+    ctx: &'a Context,
+    graph: &mut Graph<'a>,
+    kv: &'a KvPool,
+    il: usize,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    cells: Tensor<'a>,
+    row: i64,
+) {
+    let Some((sk, sv, map)) = kv.slot_tensors(il) else {
+        return;
+    };
+    let (nb, ns) = pool_and_slots(map, sk);
+    let n = cells.ne()[0];
+    let slot_cells = ctx.external_with(
+        &SLOT_CELLS,
+        types::I32,
+        [n, 1, 1, 1],
+        &[cells, map],
+        &[nb as i32, ns as i32],
+    );
+    let k2 = ctx.reshape_2d(k, row, n);
+    graph.expand(ctx.set_rows(sk, k2, slot_cells));
+    if let Some(sv) = sv {
+        let v2 = ctx.reshape_2d(v, row, n);
+        graph.expand(ctx.set_rows(sv, v2, slot_cells));
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn launched(name: &str, code: i32) -> Result<(), String> {
+    match code {
+        0 => Ok(()),
+        1 => Err(format!("{name}: unsupported shape")),
+        e => Err(format!("{name}: CUDA launch failed ({e})")),
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod cuda {
+    use std::os::raw::c_void;
+
+    /// `src/cuda/kv_slot.cu`'s `legion_qsa_slot_resolve` (field order included).
+    #[repr(C)]
+    pub struct SlotResolve {
+        pub ctl: *mut i32,
+        pub slot_of_block: *mut i32,
+        pub slot_block: *mut i32,
+        pub slot_stamp: *mut i32,
+        pub slot_ref: *mut i32,
+        pub slot_gen: *mut i32,
+        pub miss_block: *mut i32,
+        pub miss_slot: *mut i32,
+        pub n_blocks: i32,
+        pub n_slots: i32,
+        pub sel: *const i32,
+        pub sel_row: i32,
+        pub table: *const i32,
+        pub table_width: i32,
+        pub n_tok: i32,
+        pub tokens: i32,
+        pub k_only: i32,
+        pub k: *const u8,
+        pub k_nb1: i64,
+        pub v: *const u8,
+        pub v_nb1: i64,
+        pub ks: *mut u8,
+        pub vs: *mut u8,
+        pub ks_nb1: i64,
+        pub vs_nb1: i64,
+    }
+
+    /// `src/cuda/kv_slot.cu`'s `legion_qsa_slot_cells`.
+    #[repr(C)]
+    pub struct SlotCells {
+        pub cells: *const i32,
+        pub map: *const i32,
+        pub n_blocks: i32,
+        pub n_slots: i32,
+        pub n: i32,
+        pub dst: *mut i32,
+    }
+
+    unsafe extern "C" {
+        pub fn legion_qsa_slot_resolve_launch(p: *const SlotResolve, stream: *mut c_void) -> i32;
+        pub fn legion_qsa_slot_cells_launch(p: *const SlotCells, stream: *mut c_void) -> i32;
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_resolve(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `resolve`, device tensors of the stream's device.
+    unsafe {
+        let src = |i: usize| &*dst.src[i];
+        let (map, sk, sv, k, v, sel, table) =
+            (src(0), src(1), src(2), src(3), src(4), src(5), src(6));
+        let params = crate::ggml::external_params(dst);
+        let (nb, ns, k_only) = (params[0] as usize, params[1] as usize, params[2] != 0);
+        if sk.nb[1] != k.nb[1] || (!k_only && sv.nb[1] != v.nb[1]) {
+            return Err("qsa_slot_resolve: the slot tensors' rows differ from the pools'".into());
+        }
+        let m = MapLayout::new(nb, ns);
+        let base = map.data as *mut i32;
+        let tokens = sel.ne[1] as usize;
+        let n_seqs = table.ne[1] as usize;
+        let p = cuda::SlotResolve {
+            ctl: base.add(m.ctl),
+            slot_of_block: base.add(m.slot_of_block),
+            slot_block: base.add(m.slot_block),
+            slot_stamp: base.add(m.slot_stamp),
+            slot_ref: base.add(m.slot_ref),
+            slot_gen: base.add(m.slot_gen),
+            miss_block: base.add(m.miss_block),
+            miss_slot: base.add(m.miss_slot),
+            n_blocks: nb as i32,
+            n_slots: ns as i32,
+            sel: sel.data as *const i32,
+            sel_row: sel.ne[0] as i32,
+            table: table.data as *const i32,
+            table_width: table.ne[0] as i32,
+            n_tok: if n_seqs == 0 {
+                1
+            } else {
+                (tokens / n_seqs) as i32
+            },
+            tokens: tokens as i32,
+            k_only: k_only as i32,
+            k: k.data as *const u8,
+            k_nb1: k.nb[1],
+            v: v.data as *const u8,
+            v_nb1: v.nb[1],
+            ks: sk.data as *mut u8,
+            vs: sv.data as *mut u8,
+            ks_nb1: sk.nb[1],
+            vs_nb1: sv.nb[1],
+        };
+        launched(
+            "qsa_slot_resolve",
+            cuda::legion_qsa_slot_resolve_launch(&p, stream),
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_slot_cells(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `mirror`, device tensors of the stream's device.
+    unsafe {
+        let params = crate::ggml::external_params(dst);
+        let p = cuda::SlotCells {
+            cells: (*dst.src[0]).data as *const i32,
+            map: (*dst.src[1]).data as *const i32,
+            n_blocks: params[0],
+            n_slots: params[1],
+            n: dst.ne[0] as i32,
+            dst: dst.data as *mut i32,
+        };
+        launched(
+            "qsa_slot_cells",
+            cuda::legion_qsa_slot_cells_launch(&p, stream),
+        )
+    }
+}
+
+/// [`RESOLVE`] on the CPU (the tests and the CPU engine): the same algorithm single-threaded
+/// over host memory. The clock's victim choice is a valid sweep, not necessarily the kernel's
+/// ranking — which slot a miss takes is policy; what a cell reads is decided by the stamps, and
+/// those agree.
+unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: called by ggml for a node made by `resolve`; the output is one element, so one
+    // task runs it.
+    unsafe {
+        if ith != 0 || nth == 0 {
+            return;
+        }
+        let params = crate::ggml::external_params(dst);
+        let (nb, ns, k_only) = (params[0] as usize, params[1] as usize, params[2] != 0);
+        let src = |i: usize| &*dst.src[i];
+        let (map, sk, sv, k, v, sel, table) =
+            (src(0), src(1), src(2), src(3), src(4), src(5), src(6));
+        let m = MapLayout::new(nb, ns);
+        let base = map.data as *mut i32;
+        let (ctl, sob, sblock, stamp, refb, sgen) = (
+            base,
+            base.add(m.slot_of_block),
+            base.add(m.slot_block),
+            base.add(m.slot_stamp),
+            base.add(m.slot_ref),
+            base.add(m.slot_gen),
+        );
+        let (mblock, mslot) = (base.add(m.miss_block), base.add(m.miss_slot));
+        let sel_row = sel.ne[0] as usize;
+        let tokens = sel.ne[1] as usize;
+        let table_width = table.ne[0] as usize;
+        let n_seqs = table.ne[1] as usize;
+        let n_tok = if n_seqs == 0 { 1 } else { tokens / n_seqs };
+        let epoch = *ctl + 1;
+        let claimed = ns as i32 + 1;
+        let mut lookups = 0usize;
+        let mut misses: Vec<i32> = Vec::new();
+        // 1. hits take this epoch and their reference bit; a missing block is claimed once.
+        for tt in 0..tokens {
+            let row = (sel.data as *const i32).add(tt * sel_row);
+            let count = *row;
+            let tab = (table.data as *const i32).add((tt / n_tok) * table_width);
+            let mut prev = i32::MAX;
+            for i in 0..count.max(0) as usize {
+                let pos = *row.add(1 + i);
+                if pos < 0 {
+                    continue;
+                }
+                let bc = pos / KV_BLOCK as i32;
+                if i > 0 && prev == bc {
+                    continue; // positions ascending: one lookup per block
+                }
+                prev = bc;
+                lookups += 1;
+                let b = *tab.add(bc as usize);
+                let raw = *sob.add(b as usize);
+                if (1..=ns as i32).contains(&raw) {
+                    *stamp.add((raw - 1) as usize) = epoch;
+                    *refb.add((raw - 1) as usize) = 1;
+                } else if raw == 0 {
+                    *sob.add(b as usize) = claimed;
+                    misses.push(b);
+                }
+            }
+        }
+        // 2. the clock: up to three sweeps from the hand; this call's slots are never taken, a
+        // referenced one loses its bit as the hand passes it.
+        let mut hand = *ctl.add(1);
+        let mut victims: Vec<usize> = Vec::new();
+        for _pass in 0..3 {
+            if victims.len() == misses.len() {
+                break;
+            }
+            let mut seen = 0usize;
+            for t in 0..ns {
+                let j = ((hand as i64 + t as i64) % ns as i64) as usize;
+                if *stamp.add(j) == epoch {
+                    continue;
+                }
+                seen = t + 1;
+                if *sblock.add(j) == 0 || *refb.add(j) == 0 {
+                    if victims.len() < misses.len() {
+                        victims.push(j);
+                        *stamp.add(j) = epoch;
+                    }
+                } else {
+                    *refb.add(j) = 0;
+                }
+            }
+            hand = (hand + seen as i32) % ns as i32;
+        }
+        // 3. re-point the table; the copies fill the slots.
+        let placed = victims.len().min(misses.len());
+        for (idx, &b) in misses.iter().enumerate() {
+            if idx >= placed {
+                *sob.add(b as usize) = 0; // overflow: the claim goes back
+                continue;
+            }
+            let sl = victims[idx];
+            let old = *sblock.add(sl);
+            if old > 0 {
+                *sob.add((old - 1) as usize) = 0;
+            }
+            *sblock.add(sl) = b + 1;
+            *stamp.add(sl) = epoch;
+            *refb.add(sl) = 1;
+            *sgen.add(sl) += 1;
+            *sob.add(b as usize) = sl as i32 + 1;
+        }
+        *ctl = epoch;
+        *ctl.add(1) = hand;
+        *ctl.add(2) = placed as i32;
+        if placed < misses.len() {
+            *ctl.add(3) = 1;
+        }
+        let c = ctl.add(4) as *mut u64;
+        *c = *c + placed as u64;
+        *c.add(1) = *c.add(1) + lookups as u64;
+        *c.add(2) = *c.add(2) + 1;
+        let (k_nb1, v_nb1) = (k.nb[1] as usize, v.nb[1] as usize);
+        let (ks_nb1, vs_nb1) = (sk.nb[1] as usize, sv.nb[1] as usize);
+        for idx in 0..placed {
+            let b = misses[idx] as usize;
+            let sl = victims[idx];
+            std::ptr::copy_nonoverlapping(
+                (k.data as *const u8).add(b * KV_BLOCK * k_nb1),
+                (sk.data as *mut u8).add(sl * KV_BLOCK * ks_nb1),
+                KV_BLOCK * k_nb1,
+            );
+            if !k_only {
+                std::ptr::copy_nonoverlapping(
+                    (v.data as *const u8).add(b * KV_BLOCK * v_nb1),
+                    (sv.data as *mut u8).add(sl * KV_BLOCK * vs_nb1),
+                    KV_BLOCK * vs_nb1,
+                );
+            }
+        }
+        let _ = mblock;
+        let _ = mslot;
+    }
+}
+
+/// [`SLOT_CELLS`] on the CPU: the same gather over host memory, split by output rows.
+unsafe fn cpu_slot_cells(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: called by ggml for a node made by `mirror`, with host tensors.
+    unsafe {
+        let params = crate::ggml::external_params(dst);
+        let (nb, ns) = (params[0] as usize, params[1] as usize);
+        let cells = &*dst.src[0];
+        let map = &*dst.src[1];
+        let n = dst.ne[0] as usize;
+        let (cells, map, dst) = (
+            cells.data as *const i32,
+            map.data as *const i32,
+            dst.data as *mut i32,
+        );
+        let pad = (ns * KV_BLOCK) as i32;
+        let (lo, hi) = ((ith * n) / nth, ((ith + 1) * n) / nth);
+        for i in lo..hi {
+            let cell = *cells.add(i);
+            let b = cell / KV_BLOCK as i32;
+            let sl = if (0..nb as i32).contains(&b) {
+                *map.add(b as usize)
+            } else {
+                0
+            };
+            *dst.add(i) = if sl >= 1 {
+                (sl - 1) * KV_BLOCK as i32 + cell % KV_BLOCK as i32
+            } else {
+                pad
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

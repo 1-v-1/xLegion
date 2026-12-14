@@ -67,6 +67,7 @@ mod ple_late;
 pub(crate) use ple_late::LateRows;
 pub use ple_late::set_ple_early_reads;
 pub(crate) mod qsa_attn;
+pub(crate) mod qsa_slot;
 pub use qsa_attn::DEFAULT_PASS_POSITIONS as QSA_PASS_POSITIONS;
 pub use qsa_attn::PromptKernel;
 #[cfg(feature = "cuda")]
@@ -3246,8 +3247,24 @@ impl Arch for Qwen4Params {
         let depth = pass.groups().nth(gi).map_or(0, |(_, sh)| sh.depth);
         let span = depth as i64 * qsa_attn::pass_positions() as i64;
         let span = span.min(i32::MAX as i64) as i32;
-        Ok(qsa_attn::attention_within(
-            pass.ctx, q, k, v, table, sel, span,
+        // The slot cache (docs/kv-slot-cache.md §4.5): the decode and verify steps resolve
+        // before the attention reads, and the attention reads what the resolve placed; the
+        // prompt steps bypass (§4.6) and read the pools alone.
+        let tokens = q.ne()[2] * q.ne()[3];
+        let resolved = tokens <= qsa_attn::DECODE_TOKENS
+            && qsa_slot::resolve(pass.ctx, pass.kv, il, sel, table, k, v, !m.hp.kv_has_v(il))
+                .is_some();
+        let slots = if resolved {
+            // A K-only layer's slots have no V: the attention never reads one, and the resolve
+            // copies no V run for it (`k_only`).
+            pass.kv
+                .slot_tensors(il)
+                .map(|(sk, sv, map)| (sk, sv.unwrap_or(sk), map))
+        } else {
+            None
+        };
+        Ok(qsa_attn::attention_resolved(
+            pass.ctx, q, k, v, table, sel, span, slots,
         ))
     }
 

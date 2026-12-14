@@ -147,6 +147,16 @@ struct legion_qsa_attn {
     // The positions the step's keys all lie below (#1375; 0: the block table's width): the
     // passes cover that many, so a step one pass covers runs as one (and writes its codes).
     int32_t pass_end;
+    // The slot cache (docs/kv-slot-cache.md §4.5; null slot_of_block: the step ran without a
+    // slot region): the map's block → slot and stamp arrays and its control block (ctl[0]:
+    // this step's resolve epoch), and the slot K and V bases — bytes per cell equal to the
+    // pools' (k_nb1 / v_nb1), so a cell's bytes are at the same offset in either. A selected
+    // cell reads its slot when this step's resolve placed its block there, the pool otherwise.
+    const int32_t * slot_of_block;
+    const int32_t * slot_stamp;
+    const int32_t * ctl;
+    const uint8_t * ks;
+    const uint8_t * vs;
 };
 
 int legion_qsa_pool_mask_launch(const legion_qsa_pool_mask * p, void * stream);
@@ -653,6 +663,7 @@ __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
     __shared__ float qs[DMAXG][HD];
     __shared__ float ps[DMAXG][DCH];
     __shared__ int cells[DCH];
+    __shared__ signed char cbase[DCH];  // 0: the pool, 1: the slot (docs §4.5)
     __shared__ float m_s[DMAXG], l_s[DMAXG], a_s[DMAXG];
     const int32_t * row = p.sel + (int64_t) tt * p.sel_row;
     const int count = row[0];
@@ -680,11 +691,22 @@ __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
         const int nc = min(DCH, c1 - base);
         if (threadIdx.x < DCH) {
             int cell = 0;
+            signed char sb = 0;
             if (threadIdx.x < nc) {
                 const int pos = row[1 + base + threadIdx.x];
-                cell = tab[pos / BLK] * BLK + pos % BLK;
+                const int b = tab[pos / BLK];
+                // The slot cache: this step's resolve placed the block in a slot (its stamp is
+                // this resolve's epoch) — read the cell there; else the pool, as always.
+                const int sl = p.slot_of_block ? p.slot_of_block[b] : 0;
+                if (sl >= 1 && p.slot_stamp[sl - 1] == p.ctl[0]) {
+                    cell = (sl - 1) * BLK + pos % BLK;
+                    sb = 1;
+                } else {
+                    cell = b * BLK + pos % BLK;
+                }
             }
             cells[threadIdx.x] = cell;
+            cbase[threadIdx.x] = sb;
         }
         __syncthreads();
         // scores: lane = cell, warp w = heads w, w + 4, ...
@@ -695,8 +717,9 @@ __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
             if (QUANT && lane < nc) {
                 // The lane's key a block of 32 values at a time.
                 const int bytes = qblock_bytes(p.k_type);
-                const char * kr = (const char *) p.k + (int64_t) cells[lane] * p.k_nb1 +
-                                  (int64_t) kvh * (HD / QB) * bytes;
+                const char * kr =
+                    (const char *) (cbase[lane] ? (const void *) p.ks : (const void *) p.k) +
+                    (int64_t) cells[lane] * p.k_nb1 + (int64_t) kvh * (HD / QB) * bytes;
                 for (int b = 0; b < HD / QB; ++b) {
                     uint32_t w[QW], h[16];
                     qload(kr, b, p.k_type, w);
@@ -716,7 +739,9 @@ __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
                     }
                 }
             } else if (lane < nc) {
-                const half * kr = p.k + (int64_t) cells[lane] * p.kv_row + (int64_t) kvh * HD;
+                const half * kr =
+                    (const half *) (cbase[lane] ? (const void *) p.ks : (const void *) p.k) +
+                    (int64_t) cells[lane] * p.kv_row + (int64_t) kvh * HD;
                 for (int d = 0; d < HD; d += 8) {
                     const uint4 raw = *(const uint4 *) (kr + d);
                     const half2 * h2 = (const half2 *) &raw;
@@ -776,9 +801,10 @@ __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
                 // The thread's dims d0 .. d0 + DPT - 1, in one block: its scale and codes.
                 const int bytes = qblock_bytes(p.v_type);
                 const int d0 = threadIdx.x * DPT, j0 = d0 % QB;
-                const unsigned char * blk = (const unsigned char *) p.v +
-                                            (int64_t) cells[c] * p.v_nb1 +
-                                            ((int64_t) kvh * (HD / QB) + d0 / QB) * bytes;
+                const unsigned char * blk =
+                    (const unsigned char *) (cbase[c] ? (const void *) p.vs : (const void *) p.v) +
+                    (int64_t) cells[c] * p.v_nb1 +
+                    ((int64_t) kvh * (HD / QB) + d0 / QB) * bytes;
                 const float scale = __half2float(*reinterpret_cast<const half *>(blk));
 #pragma unroll
                 for (int j = 0; j < DPT; j++) {
@@ -789,7 +815,9 @@ __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
                     vf[j] = __half2float(__float2half_rn(scale * x));
                 }
             } else {
-                const half * vr = p.v + (int64_t) cells[c] * p.kv_row + (int64_t) kvh * HD + threadIdx.x * DPT;
+                const half * vr =
+                    (const half *) (cbase[c] ? (const void *) p.vs : (const void *) p.v) +
+                    (int64_t) cells[c] * p.kv_row + (int64_t) kvh * HD + threadIdx.x * DPT;
 #pragma unroll
                 for (int j = 0; j < DPT; j++) vf[j] = __half2float(vr[j]);
             }
@@ -880,15 +908,18 @@ __device__ __forceinline__ void prefetch_l2(const void * p, int bytes) {
     }
 }
 
-// Scores of `n` (<= NS) query heads from g_lo for one cell: decode_kernel's chains.
+// Scores of `n` (<= NS) query heads from g_lo for one cell: decode_kernel's chains. `cbase`:
+// 0 reads the cell from the pool (`p.k`), 1 from the slot (`p.ks`) — the slot cache's resolve
+// placed the cell's block there (docs/kv-slot-cache.md §4.5).
 template <int HD, bool QUANT, int NS>
-__device__ __forceinline__ void cell_scores(const legion_qsa_attn & p, int kvh, int cell, const float (*qs)[HD],
-                                            int g_lo, int n, float (&s)[NS]) {
+__device__ __forceinline__ void cell_scores(const legion_qsa_attn & p, int kvh, int cell, int cbase,
+                                            const float (*qs)[HD], int g_lo, int n, float (&s)[NS]) {
+    const uint8_t * kbase = cbase ? p.ks : (const uint8_t *) p.k;
 #pragma unroll
     for (int i = 0; i < NS; i++) s[i] = 0.0f;
     if constexpr (QUANT) {
         const int bytes = qblock_bytes(p.k_type);
-        const char * kr = (const char *) p.k + (int64_t) cell * p.k_nb1 + (int64_t) kvh * (HD / QB) * bytes;
+        const char * kr = (const char *) kbase + (int64_t) cell * p.k_nb1 + (int64_t) kvh * (HD / QB) * bytes;
         for (int b = 0; b < HD / QB; ++b) {
             uint32_t w[QW], h[16];
             qload(kr, b, p.k_type, w);
@@ -907,7 +938,7 @@ __device__ __forceinline__ void cell_scores(const legion_qsa_attn & p, int kvh, 
             }
         }
     } else {
-        const half * kr = p.k + (int64_t) cell * p.kv_row + (int64_t) kvh * HD;
+        const half * kr = (const half *) kbase + (int64_t) cell * p.kv_row + (int64_t) kvh * HD;
 #pragma unroll 8
         for (int d = 0; d < HD; d += 8) {
             const uint4 raw = *(const uint4 *) (kr + d);
@@ -950,6 +981,7 @@ __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
     float (*const pw)[PS] = reinterpret_cast<float (*)[PS]>(&qs[0][0]);
     __shared__ float sc[GM][RC + 1];
     __shared__ int cells[RC];
+    __shared__ signed char cbase[RC];  // 0: the pool, 1: the slot (docs §4.5)
     __shared__ float cm[GM][NCH];
     __shared__ float ca[GM][NCH];
     __shared__ float cs[GM][NCH];
@@ -975,14 +1007,21 @@ __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
         const int nch = (nr + DCH - 1) / DCH;
         if (t < nr) {
             const int pos = row[1 + base + t];
-            const int cell = tab[pos / BLK] * BLK + pos % BLK;
+            const int b = tab[pos / BLK];
+            // The slot cache: this step's resolve placed the block in a slot (its stamp is this
+            // resolve's epoch) — read the cell there; else the pool, as always (docs §4.5).
+            const int sl = p.slot_of_block ? p.slot_of_block[b] : 0;
+            const bool inslot = sl >= 1 && p.slot_stamp[sl - 1] == p.ctl[0];
+            const int cell = inslot ? (sl - 1) * BLK + pos % BLK : b * BLK + pos % BLK;
             cells[t] = cell;
+            cbase[t] = inslot ? 1 : 0;
+            const uint8_t * vbase = inslot ? p.vs : (const uint8_t *) p.v;
             if constexpr (QUANT) {
                 const int bytes = qblock_bytes(p.v_type);
-                prefetch_l2((const char *) p.v + (int64_t) cell * p.v_nb1 + (int64_t) kvh * (HD / QB) * bytes,
+                prefetch_l2((const char *) vbase + (int64_t) cell * p.v_nb1 + (int64_t) kvh * (HD / QB) * bytes,
                             (HD / QB) * bytes);
             } else {
-                prefetch_l2(p.v + (int64_t) cell * p.kv_row + (int64_t) kvh * HD, HD * 2);
+                prefetch_l2((const half *) vbase + (int64_t) cell * p.kv_row + (int64_t) kvh * HD, HD * 2);
             }
         }
         for (int i = t; i < ng * HD; i += HD) {
@@ -1000,7 +1039,7 @@ __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
             if (c < n1 && glo < ng) {
                 const int n = min(h1, ng - glo);
                 float s[H1];
-                cell_scores<HD, QUANT, H1>(p, kvh, cells[c], qs, glo, n, s);
+                cell_scores<HD, QUANT, H1>(p, kvh, cells[c], cbase[c], qs, glo, n, s);
 #pragma unroll
                 for (int i = 0; i < H1; i++) {
                     if (i < n) sc[glo + i][c] = s[i];
@@ -1010,7 +1049,7 @@ __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
         for (int i = t; i < (nr - n1) * ng; i += HD) {
             const int c = n1 + i / ng, g = i % ng;
             float s[1];
-            cell_scores<HD, QUANT, 1>(p, kvh, cells[c], qs, g, 1, s);
+            cell_scores<HD, QUANT, 1>(p, kvh, cells[c], cbase[c], qs, g, 1, s);
             sc[g][c] = s[0];
         }
         __syncthreads();
@@ -1065,17 +1104,20 @@ __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
             }
         };
         const auto load_v = [&](int c) -> float {
+            const uint8_t * vbase = cbase[c] ? p.vs : (const uint8_t *) p.v;
             if constexpr (QUANT) {
                 const int bytes = qblock_bytes(p.v_type);
-                const unsigned char * blk = (const unsigned char *) p.v + (int64_t) cells[c] * p.v_nb1 +
-                                            ((int64_t) kvh * (HD / QB) + t / QB) * bytes;
+                const unsigned char * blk =
+                    vbase + (int64_t) cells[c] * p.v_nb1 +
+                    ((int64_t) kvh * (HD / QB) + t / QB) * bytes;
                 const float scale = __half2float(*reinterpret_cast<const half *>(blk));
                 const int jj = t % QB;
                 const float x = p.v_type == 1 ? (float) (int8_t) blk[2 + jj]
                                               : (float) ((int) ((blk[2 + (jj & 15)] >> ((jj >> 4) * 4)) & 0xf) - 8);
                 return __half2float(__float2half_rn(scale * x));
             } else {
-                return __half2float(p.v[(int64_t) cells[c] * p.kv_row + (int64_t) kvh * HD + t]);
+                return __half2float(
+                    ((const half *) vbase)[(int64_t) cells[c] * p.kv_row + (int64_t) kvh * HD + t]);
             }
         };
         for (int j = 0; j < nch; j++) {

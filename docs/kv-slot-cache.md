@@ -201,8 +201,13 @@ miss_block, miss_slot : i32[n_slots]
 ```
 
 slot 本体是每层 `slot_k-{il}` / `slot_v-{il}`（K-only 层无 V），行宽与类型同该层
-cache 张量（`types.k/v` 的 `row_ne0`），`n_slots × KV_BLOCK` cell，与 cache 同一次
-`alloc_tensors` 进设备显存并清零（P1；-1/-2 的初值由 P2 的 resolve 侧初始化）。
+cache 张量（`types.k/v` 的 `row_ne0`），`n_slots × KV_BLOCK + 1` cell（末行是
+write-through 的 pad），与 cache 同一次 `alloc_tensors` 进设备显存并清零。
+
+**+1 偏置**（实现定案，取代 Strata 的 -1 空态）：`slot_of_block` / `slot_block` 存
+「值 + 1」，0 = 无——于是分配时的清零就是正确初始态，不需要任何 init 核；认领中间
+态 = `n_slots + 1`（不可能与任何 slot+1 混淆），resolve 收尾时全部落回 {0} ∪
+[1..n_slots]，之后读侧只判 `≥ 1`。epoch 从 1 起（`ctl[0] + 1`），0 永不为真 epoch。
 
 与 Strata 的差别只有一处：`slot_gen`。Strata 的块号是**会话私有**的（每 state 一套
 page table，块号永不易主），Legion 的块号是**池级循环使用**的——块 A 释放后再分配
@@ -306,7 +311,7 @@ MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft 
 | 期 | 内容 | 验收 |
 |---|---|---|
 | P1 ✅ 代码已落（分支 `kv-slot-cache`） | 参数 + fit 接线 + slot 区/驻留图分配（不读不写，计数全零）：`--kv-slot-cache`（serve.rs）、`slot_cache::plan/slot_bytes/slot_blocks/MapLayout`（新模块 + 单测）、`KvPool::new_tiered` 的 slot 张量、`Executor::set_kv_slot_cache`、加载路径的设备段让位 + 启动日志 | Mac `cargo check --lib` 与基线逐条相同（25 个 Linux-only 错误恒定）、test cfg 下新文件零错误；**待 Linux 机**：`cargo test --lib slot_cache`、整机构建、`--kv-slot-cache 0` 同图、开起来看日志与显存账 |
-| P2 | resolve/copy 核 + write-through 节点 + `qsa_attn` 加 slot 输入 + decode/verify 接线 | greedy 对拍：开/关 cache 同 prompt 同 token（write-through 不变量下的 bit 级预期）；C=1 长上下文 decode 提速 |
+| P2 ✅ 代码已落（分支 `kv-slot-cache`） | resolve/copy 核（`src/cuda/kv_slot.cu`，Strata 移植 + +1 偏置）+ write-through（`qsa_slot::mirror`：`qsa_slot_cells` 核 + 同一 `set_rows`）+ `qsa_attn` 的 `attention_resolved`（slot 三输入、节点参数 0 标记、decode 两核按 stamp==epoch 选 base、CPU 参考同步）+ decode/verify 接线（`sparse_paged`）与写钩子（`KvPool::write` 旁） | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、`qsa_slot` 三个 CPU 单测（落位/拷贝逐字节/代际 stamp/pad 映射）；**待 Linux 机**：`cargo test --lib qsa_slot`、整机构建、greedy 开/关对拍、C=1 长上下文 decode 提速 |
 | P3 | 块释放失效钩子（快+慢路径）+ 抢占/radix 路径 + prompt 旁路 | 多序列混跑 + 抢占压测无错读；radix 命中路径输出不变 |
 | P4 | 计数/metrics/statusline + `docs/serving.md` 条目 + A/B bench | `--kv-host-tokens` 单独 vs +slot cache 的 decode tok/s、miss 率、显存占用三件套 |
 | P5（可选） | 懒写穿（读时校验代际、免 write-through）、钉尾块、auto 定容调优 | 以 P4 的 A/B 为基线逐项量 |
@@ -348,6 +353,7 @@ Strata（`/Users/xx/Documents/DSH-WorkDir/strata-src`）：
 Legion（本仓库）：
 
 - `src/model/core/slot_cache.rs` — **P1 新增**：plan/slot 字节/让位块数/驻留图布局（纯函数 + 单测）；
+- `src/model/qwen4/qsa_slot.rs` — **P2 新增**：`resolve`/`mirror` 两个外部 op（CPU 参考 + CUDA 发射）、`qsa_slot_cells` 写穿映射；`src/cuda/kv_slot.cu` — **P2 新增**：resolve/copy/cells 三核；
 - `src/model/core/state.rs` — `KvPool`（`write`:1206、`read`:1395、`slot_span`:601、`new_tiered`:328、`paged_tier`:1167；**P1 新增** slot 张量分配、`slot_cache()`/`slot_tensors()`）；
 - `src/model/core/exec.rs` — **P1 新增** `set_kv_slot_cache`/`kv_slot_cache()`，`resize_kv` 把 plan 传给每 stage 的池；
 - `src/engine/lm.rs` — **P1 新增** 加载路径的 plan 计算/排除判据/设备段让位/启动日志；`LmConfig.kv_slot_cache`；

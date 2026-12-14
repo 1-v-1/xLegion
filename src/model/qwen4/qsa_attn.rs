@@ -29,6 +29,7 @@
 use std::os::raw::c_void;
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
+use crate::model::core::slot_cache::MapLayout;
 
 use crate::model::core::KV_BLOCK;
 
@@ -870,6 +871,43 @@ pub fn attention_within<'a>(
     sel: Tensor<'a>,
     span: i32,
 ) -> Tensor<'a> {
+    attention_nodes(ctx, q, k, v, table, sel, span, None)
+}
+
+/// [`attention_within`], with the slot cache's tensors (docs/kv-slot-cache.md §4.5): `slots` =
+/// the layer's slot K, V and residency map, the operands of a [`super::qsa_slot::resolve`] node
+/// of the same step. The decode kernels read a selected cell from its slot when this step's
+/// resolve placed the block there (the map's stamp equals the resolve's epoch), and from the
+/// pool otherwise — the resolve is best-effort, the kernel is the fallback. A prompt step (more
+/// than [`DECODE_TOKENS`] tokens) runs on the pools alone whatever it is given.
+pub fn attention_resolved<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    table: Tensor<'a>,
+    sel: Tensor<'a>,
+    span: i32,
+    slots: Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>)>,
+) -> Tensor<'a> {
+    let tokens = q.ne()[2] * q.ne()[3];
+    let slots = if tokens > DECODE_TOKENS { None } else { slots };
+    attention_nodes(ctx, q, k, v, table, sel, span, slots)
+}
+
+/// [`attention_within`]'s body: the node with the slot cache's three extra inputs when there
+/// are any (`src[5..8]`: the slot K, V and map; [`Operands::of`] reads them by the node's
+/// source count).
+fn attention_nodes<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    table: Tensor<'a>,
+    sel: Tensor<'a>,
+    span: i32,
+    slots: Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>)>,
+) -> Tensor<'a> {
     let [d, n_head, n_tok, n_seqs] = q.ne();
     let tokens = n_tok * n_seqs;
     if tokens > DECODE_TOKENS {
@@ -880,11 +918,19 @@ pub fn attention_within<'a>(
     let n_head_kv = k.ne()[0] / d;
     let out = d * n_head * tokens;
     let parts = decode_part_floats(d, n_head, n_head_kv, tokens);
-    let node = ctx.external(
+    let mut args = vec![q, k, v, table, sel];
+    let has_slots = slots.is_some();
+    if let Some((sk, sv, map)) = slots {
+        args.extend([sk, sv, map]);
+    }
+    // Parameter 0: the slot cache's mark (`Operands::of` reads it; the prompt path's `P_SPAN`
+    // lives past it, and every other node's parameters are zero).
+    let node = ctx.external_with(
         &ATTN,
         types::F32,
         [out + parts, 1, 1, 1],
-        &[q, k, v, table, sel],
+        &args,
+        &[has_slots as i32],
     );
     ctx.view_4d(
         node,
@@ -1718,6 +1764,16 @@ struct Operands {
     sel: *const i32,
     sel_row: usize,
     dst: *mut f32,
+    /// The slot cache (docs/kv-slot-cache.md §4.5; null `slot_of_block`: the step ran without
+    /// a slot region): the map's block → slot and stamp arrays and its control block
+    /// (`ctl[0]`: this step's resolve epoch), and the slot K and V bases — bytes per cell
+    /// equal to the pools' (`k_nb1` / `v_nb1`), so a cell's bytes are at the same offset in
+    /// either.
+    slot_of_block: *const i32,
+    slot_stamp: *const i32,
+    ctl: *const i32,
+    ks: *const u8,
+    vs: *const u8,
 }
 
 impl Operands {
@@ -1728,6 +1784,33 @@ impl Operands {
             let src = |i: usize| &*dst.src[i];
             let (q, k, v, table, sel) = (src(0), src(1), src(2), src(3), src(4));
             let d = q.ne[0] as usize;
+            // The slot cache's three extra inputs (`attention_resolved` marks them with
+            // parameter 0; a node without them reads the pools alone — every step but a slot
+            // cache's decode and verify ones).
+            let (slot_of_block, slot_stamp, ctl, ks, vs) =
+                if crate::ggml::external_params(dst)[0] != 0 {
+                    let (sk, sv, map) = (src(5), src(6), src(7));
+                    let ns = (sk.ne[1].saturating_sub(1) / KV_BLOCK as i64) as usize;
+                    let m = crate::model::core::slot_cache::MapLayout::new(
+                        (map.ne[1] as usize).saturating_sub(MapLayout::len_with(0, ns)),
+                        ns,
+                    );
+                    (
+                        map.data as *const i32,
+                        (map.data as *const i32).add(m.slot_stamp),
+                        (map.data as *const i32).add(m.ctl),
+                        sk.data as *const u8,
+                        sv.data as *const u8,
+                    )
+                } else {
+                    (
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                };
             Self {
                 d,
                 n_head: q.ne[1] as usize,
@@ -1748,6 +1831,11 @@ impl Operands {
                 sel: sel.data as *const i32,
                 sel_row: sel.ne[0] as usize,
                 dst: dst.data as *mut f32,
+                slot_of_block,
+                slot_stamp,
+                ctl,
+                ks,
+                vs,
             }
         }
     }
@@ -1849,14 +1937,28 @@ unsafe fn cpu_row(o: &Operands, row: usize, buf: &mut RowBuf) {
         let sel = o.sel.add(tok * o.sel_row);
         let n = *sel as usize;
         let ids = std::slice::from_raw_parts(sel.add(1), n);
-        let cell = |p: i32| {
+        // The slot cache (docs/kv-slot-cache.md §4.5): a block this step's resolve placed is
+        // read from the slot, the rest from the pool — the same bytes at the same offset in
+        // either (the slot tensors' rows are the pools': `cpu_resolve` checks the widths).
+        let cell = |p: i32| -> (usize, bool) {
             let p = p as usize;
             let b = *o.table.add(s * o.table_width + p / KV_BLOCK) as usize;
-            b * KV_BLOCK + p % KV_BLOCK
+            let sl = if o.slot_of_block.is_null() {
+                0
+            } else {
+                *o.slot_of_block.add(b)
+            };
+            if sl >= 1 && *o.slot_stamp.add((sl - 1) as usize) == *o.ctl {
+                ((sl - 1) as usize * KV_BLOCK + p % KV_BLOCK, true)
+            } else {
+                (b * KV_BLOCK + p % KV_BLOCK, false)
+            }
         };
         buf.scores.clear();
         for &p in ids {
-            read_head(o.k, o.k_type, o.k_nb1, cell(p), kvh, &mut buf.kf);
+            let (cell, slot) = cell(p);
+            let base = if slot { o.ks } else { o.k };
+            read_head(base, o.k_type, o.k_nb1, cell, kvh, &mut buf.kf);
             let dot: f32 = buf.q.iter().zip(&buf.kf).map(|(a, b)| a * b).sum();
             buf.scores.push(dot * scale);
         }
@@ -1872,7 +1974,9 @@ unsafe fn cpu_row(o: &Operands, row: usize, buf: &mut RowBuf) {
         round_f16(&mut buf.scores);
         buf.out.fill(0.0);
         for (&p, w) in ids.iter().zip(&buf.scores) {
-            read_head(o.v, o.v_type, o.v_nb1, cell(p), kvh, &mut buf.kf);
+            let (cell, slot) = cell(p);
+            let base = if slot { o.vs } else { o.v };
+            read_head(base, o.v_type, o.v_nb1, cell, kvh, &mut buf.kf);
             for (acc, x) in buf.out.iter_mut().zip(&buf.kf) {
                 *acc += w * x;
             }
@@ -2069,6 +2173,15 @@ mod cuda {
         /// The positions the step's keys all lie below (#1375, [`super::attention_within`]);
         /// the passes cover that many rather than the table's width. 0: the table's width.
         pub pass_end: i32,
+        /// The slot cache (docs/kv-slot-cache.md §4.5; null `slot_of_block`: the step ran
+        /// without a slot region): the map's block → slot and stamp arrays and its control
+        /// block (`ctl[0]`: this step's resolve epoch), and the slot K and V bases — bytes per
+        /// cell equal to the pools' (`k_nb1` / `v_nb1`).
+        pub slot_of_block: *const i32,
+        pub slot_stamp: *const i32,
+        pub ctl: *const i32,
+        pub ks: *const u8,
+        pub vs: *const u8,
     }
 
     #[repr(C)]
@@ -2583,6 +2696,11 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         pass_r: 0,
         pass_k: 0,
         pass_end: 0,
+        slot_of_block: o.slot_of_block,
+        slot_stamp: o.slot_stamp,
+        ctl: o.ctl,
+        ks: o.ks,
+        vs: o.vs,
     };
     Ok(p)
 }

@@ -1,0 +1,257 @@
+// src/cuda/kv_slot.cu - the VRAM hot-slot region's resolve, copy and cells map
+// (docs/kv-slot-cache.md §4.4-4.5; Strata's src/kernels/cuda/kv_stream.cu, ported).
+//
+// The map's block<->slot arrays are +1-biased (0 = none, else the value + 1), so the pools'
+// zero-initialisation at allocation is already the empty state and no init kernel runs:
+// Strata's -1 emptiness becomes 0 here, and a claimed-but-unplaced block goes back to 0.
+//
+// resolve_kernel: one block of 1,024 threads (Strata's RT): this call's epoch stamps the
+// resident blocks the selections name and sets their clock bit; a missing block is claimed
+// once (0 -> CLAIMED) into a miss list; a CLOCK (second-chance) sweep from the hand picks one
+// victim per miss — never a slot this call uses, a referenced one loses its bit as the hand
+// passes it — and the table is re-pointed. copy_kernel then reads the missed blocks from the
+// authoritative pools (VRAM or the host tier, through the same pointers) into their slots.
+//
+// Capturable: every address is a pool tensor's, fixed for the pool's life; the epoch and the
+// clock hand live in the map's ctl array, updated in place.
+//
+// Layouts (ggml order, dim 0 fastest):
+// - sel:   I32 [1 + cap, tokens]: each token's count, then its positions ascending, -1 ends
+// - table: I32 [table_width, n_seqs]: each sequence's block ids in order
+// - map:   I32 [1, n_blocks + 7 × n_slots + 16] (MapLayout's offsets; +1-biased pair)
+// - K, V:  the pools' and the slots' tensors, [row, cells], bytes per cell from nb[1];
+//          a block is 64 cells, so a block's bytes are 64 × nb[1] — always a multiple of 16
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+extern "C" {
+
+constexpr int BLK = 64;   // positions per KV block
+constexpr int RT = 1024;  // the resolve block (Strata's)
+
+struct legion_qsa_slot_resolve {
+    // The residency map's arrays (all in `slot_map-{il}`, fixed addresses).
+    int32_t *ctl;           // [0] epoch [1] hand [2] misses [3] overflow; u64 misses/lookups/
+                            // calls at [4]/[6]/[8]
+    int32_t *slot_of_block; // [n_blocks]  block -> slot + 1, 0 not resident, CLAIMED mid-resolve
+    int32_t *slot_block;    // [n_slots]   slot -> block + 1, 0 free
+    int32_t *slot_stamp;    // [n_slots]   the resolve epoch that last used the slot
+    int32_t *slot_ref;      // [n_slots]   the clock's reference bit
+    int32_t *slot_gen;      // [n_slots]   the load generation (docs §4.7-3)
+    int32_t *miss_block;    // [n_slots]
+    int32_t *miss_slot;     // [n_slots]
+    int32_t n_blocks;
+    int32_t n_slots;
+    // The step's selections and block tables.
+    const int32_t *sel;
+    int32_t sel_row;  // the selection tensor's row length, in elements
+    const int32_t *table;
+    int32_t table_width;
+    int32_t n_tok;  // tokens per sequence (row tt belongs to sequence tt / n_tok)
+    int32_t tokens; // n_tok × n_seqs
+    int32_t k_only; // the layer keeps K only: copy no V run
+    // The authoritative pools and the slots (bytes per cell from the tensors' nb[1]).
+    const char *k;
+    int64_t k_nb1;
+    const char *v;
+    int64_t v_nb1;
+    char *ks;
+    char *vs;  // == ks when k_only
+    int64_t ks_nb1;
+    int64_t vs_nb1;
+};
+
+// Block-wide exclusive prefix sum of one int per thread (RT threads); `total` is the sum over
+// the block. (Strata's, verbatim.)
+__device__ int slot_block_scan(int v, int *warp_sums, int &total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int x = v;
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o)
+            x += y;
+    }
+    if (lane == 31)
+        warp_sums[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int t = warp_sums[lane];
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, t, o);
+            if (lane >= o)
+                t += y;
+        }
+        warp_sums[lane] = t;
+    }
+    __syncthreads();
+    total = warp_sums[31];
+    const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
+    __syncthreads();
+    return excl;
+}
+
+__global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) {
+    __shared__ int s_nmiss, s_lookups, s_cut;
+    __shared__ int warp_sums[32];
+    const int epoch = p.ctl[0] + 1;
+    const int claimed = p.n_slots + 1;
+    if (threadIdx.x == 0) {
+        s_nmiss = 0;
+        s_lookups = 0;
+    }
+    __syncthreads();
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once
+    int lookups = 0;
+    for (int tt = 0; tt < p.tokens; ++tt) {
+        const int32_t *row = p.sel + (int64_t) tt * p.sel_row;
+        const int count = row[0];
+        const int32_t *tab = p.table + (int64_t) (tt / p.n_tok) * p.table_width;
+        for (int i = threadIdx.x; i < count; i += RT) {
+            const int pos = row[1 + i];
+            if (pos < 0)
+                continue;
+            const int b_cell = pos / BLK;
+            if (i > 0 && row[i] / BLK == b_cell)
+                continue;  // positions ascending: one lookup per block
+            ++lookups;
+            const int b = tab[b_cell];
+            const int sl_raw = p.slot_of_block[b];
+            if (sl_raw >= 1 && sl_raw <= p.n_slots) {
+                const int sl = sl_raw - 1;
+                p.slot_stamp[sl] = epoch;
+                p.slot_ref[sl] = 1;
+            } else if (sl_raw == 0 && atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
+                p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+            }
+        }
+    }
+    if (lookups > 0)
+        atomicAdd(&s_lookups, lookups);  // most threads see none: skip the shared atomic
+    __syncthreads();
+    // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp ==
+    // epoch) is never taken; a referenced one loses its bit as the hand passes it and is taken
+    // on the next pass. (Strata's, verbatim, on the +1-biased arrays.)
+    const int need = s_nmiss, n = (int) p.n_slots;
+    int hand = p.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = p.slot_stamp[j] == epoch;
+        const bool cand = !mine && (p.slot_block[j] == 0 || p.slot_ref[j] == 0);
+        int total = 0;
+        const int rank = slot_block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0)
+            s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1)
+            s_cut = threadIdx.x + 1;  // the hand stops just past the last slot taken
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            p.miss_slot[got + rank] = j;
+            p.slot_stamp[j] = epoch;  // taken: a sweep that wraps around must not take it twice
+        } else if (threadIdx.x < cut && !mine) {
+            p.slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+    // 3. re-point the table; the copy kernel fills the slots
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += RT) {
+        const int b = p.miss_block[k];
+        if (k >= placed) {
+            p.slot_of_block[b] = 0;  // overflow: the claim goes back, the readers fall through
+            continue;
+        }
+        const int sl = p.miss_slot[k];
+        const int old = p.slot_block[sl];
+        if (old > 0)
+            p.slot_of_block[old - 1] = 0;
+        p.slot_block[sl] = b + 1;
+        p.slot_stamp[sl] = epoch;
+        p.slot_ref[sl] = 1;
+        p.slot_gen[sl] += 1;
+        p.slot_of_block[b] = sl + 1;
+    }
+    if (threadIdx.x == 0) {
+        p.ctl[0] = epoch;
+        p.ctl[1] = hand;
+        p.ctl[2] = placed;
+        if (placed < need)
+            p.ctl[3] = 1;
+        unsigned long long *c = reinterpret_cast<unsigned long long *>(p.ctl + 4);
+        c[0] += (unsigned long long) placed;
+        c[1] += (unsigned long long) s_lookups;
+        c[2] += 1ull;
+    }
+}
+
+// One block per missed block (grid-stride): copy the block's K and V runs from the
+// authoritative pools into the slot. A block is 64 cells, so each run's length is a multiple
+// of 16 and both ends are 16 B aligned (the tensors' bases are): uint4 throughout.
+__global__ void copy_kernel(legion_qsa_slot_resolve p) {
+    const int need = p.ctl[2];
+    const int64_t kbytes = (int64_t) BLK * p.k_nb1;
+    const int64_t vbytes = (int64_t) BLK * p.v_nb1;
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const int64_t b = p.miss_block[k], sl = p.miss_slot[k];
+        const uint4 *ks = reinterpret_cast<const uint4 *>(p.k + b * kbytes);
+        uint4 *kd = reinterpret_cast<uint4 *>(p.ks + sl * kbytes);
+        for (int64_t i = threadIdx.x; i < kbytes / 16; i += blockDim.x) kd[i] = ks[i];
+        if (!p.k_only) {
+            const uint4 *vs = reinterpret_cast<const uint4 *>(p.v + b * vbytes);
+            uint4 *vd = reinterpret_cast<uint4 *>(p.vs + sl * vbytes);
+            for (int64_t i = threadIdx.x; i < vbytes / 16; i += blockDim.x) vd[i] = vs[i];
+        }
+    }
+}
+
+int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStream_t stream) {
+    // The clock sweep looks at RT consecutive slots per step: fewer slots than threads and two
+    // threads would see the same one (Strata's guard; the engine's minimum is 1,024 slots).
+    if (p->n_slots < RT)
+        return 1;
+    resolve_kernel<<<1, RT, 0, stream>>>(*p);
+    if (cudaGetLastError() != cudaSuccess)
+        return cudaGetLastError();
+    // The copy reads ctl[2] on the device: no miss, no work (a launch is cheaper than a sync).
+    copy_kernel<<<96, 128, 0, stream>>>(*p);
+    return cudaGetLastError();
+}
+
+// The write-through's cell map (docs §4.4): each of the step's cells goes to its block's slot
+// cell when the block is resident, and to the slots' pad cell (n_slots × 64, one row past the
+// last) otherwise — a pad row ggml's set_rows may overwrite any number of times.
+struct legion_qsa_slot_cells {
+    const int32_t *cells;  // [n]: the step's cells
+    const int32_t *map;    // the layer's slot_map-{il} (slot_of_block at offset 0)
+    int32_t n_blocks;
+    int32_t n_slots;
+    int32_t n;  // the cells' count
+    int32_t *dst;  // [n]: the slot cells (the pad cell for a non-resident block)
+};
+
+__global__ void slot_cells_kernel(legion_qsa_slot_cells p) {
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t st = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = i0; i < p.n; i += st) {
+        const int cell = p.cells[i];
+        const int b = cell / BLK;
+        const int sl = b < p.n_blocks ? p.map[b] : 0;
+        p.dst[i] = sl >= 1 ? (sl - 1) * BLK + cell % BLK : p.n_slots * BLK;
+    }
+}
+
+int32_t legion_qsa_slot_cells_launch(const legion_qsa_slot_cells *p, cudaStream_t stream) {
+    if (p->n <= 0)
+        return 0;
+    const int32_t block = 256;
+    slot_cells_kernel<<<(p->n + block - 1) / block, block, 0, stream>>>(*p);
+    return cudaGetLastError();
+}
+
+}  // extern "C"
