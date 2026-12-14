@@ -1,0 +1,110 @@
+# KV slot cache · 照 Strata 整体重构的设计（v0.1，2026-12-14）
+
+两边源码都读过一遍（Legion：`src/model/qwen4/slot_cache.rs`、`src/cuda/kv_slots.cu`、
+`src/kv/blocks.rs`、`src/residency/kv_vmm.rs`、`src/model/qwen4/qsa_attn.rs`；
+Strata：`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_q8.cu`、
+`src/kernels/cuda/kv_stream.cu`、`include/strata/plan/plan.hpp`、`src/program/generate.cpp`）。
+本文是重构的设计书：目标、现状审计、Strata 的模型、目标设计、逐目标的验收、施工切刀、风险。
+
+## 0. 目标（四条，写成可测的不变量）
+
+- **G1 新鲜**：显存里属于缓存的每一个字节，要么是一个"活块且与正本一致"的副本，要么是
+  空的可claim位；不允许"可能过时的 KV"停留。度量：verify 抽查（现有）零命中 + 无陈旧来源。
+- **G2 吃满**：任意（上下文长短 × 并发数）组合——含单发——KV 对显存的利用最大化。
+  度量：每格的 blocks-in-use%、host-read 占比、prefill/decode tok/s 三列全报，无短板格。
+- **G3 溢出进 RAM**：装不下的 KV 住在 pinned + 映射的 host。度量：link GB/s 列按格对照。
+- **G4 不空转**：prefill/decode × 单发/并发 × 装得下/溢出，任一 regime 下没有"停工的显存"：
+  每个显存字节要么在做正本、要么在做副本、要么经 VMM 让给了别的消费者。
+  度量：每格报 idle = 预算 −（在用正本 + 在用槽 + 让出），阈值制。
+
+## 1. 现状审计（谁违反谁）
+
+- **G1**：副本是读时刷（懒写穿）→ 写与下次读之间槽里可以是旧字节（700K 的 kind=6 age>0，
+  真错）；前缀缓存的 kept/warm 块占着设备段块号 = 显存拿着冷会话的 KV（`blocks.rs` 的
+  ref_counts + radix kept blocks）。
+- **G2**：设备/host 的分界是加载期常数（`hbm_blocks`）；单发长 prompt = 整段溢出，窗口只
+  救 decode；并发小上下文时槽池吃不满（热集学习有上限旗标）；local-only 把整池停掉时显存
+  持有而不用。
+- **G3**：成立（host tier pinned+mapped），但分界静态、无 per-block 迁移。
+- **G4**：prefill 期间槽池全闲（不换页）且 local-only 开启时整池闲；decode C=1 时 6 级里
+  5 级的 DRAM 瞬时空闲（结构性，非 KV 的账，记账但不治）；碎片：kept 前缀占设备段号、
+  活会话拿 host 号（误入 local-only 的那格）；VMM lend 存在但收件人只有专家缓存、触发在加载期。
+
+## 2. Strata 的模型（提炼，带出处）
+
+- **布局**：正本恒在 host（pinned + 映射，identity 布局 = 全驻留池的同一套布局，读者不变）；
+  显存放一个**独立分配**的槽池；页表即驻留图（`kv_stream.hpp`）。
+- **写**：同 kernel 条件双写——host 恒写、槽只在驻留时写（`kv_q8.cu:63-73`）→ 槽永不脏、
+  无失效协议、无 epoch、无抽查的必要。
+- **读**：图内 resolve（单 block、时钟扫、per-call stamping）、miss 即 claim、host→slot 拷贝。
+- **清退**：二次机会时钟 + 本步保护；扫不出受害者 = 不缓存、走原路读、计数。
+- **定容**：`--kv-resident N`（每 QSA 层驻留 cell 数，省下的显存给专家槽）；`--kv-grow` 弹性
+  VMM（单卡、带 profile）：K/V 只占到达 cell 的显存、上下文长大时专家缓存还槽；
+  `plan.hpp` 的普查算术：预算是算出来的、不够就 refuse，不静默 overcommit。
+- **环（MTP）**：静态表 `block % n_slots`、无 resolve。
+- **Strata 不做的**：运行期换布局（per-session 加载期定）；多卡 per-stage 池的同款普查；
+  并发感知的槽定容（靠时钟自然共享）。
+
+## 3. 目标设计（六件组件，各对目标）
+
+- **T1 写时镜像（双 store）**：写路径变成 cache-aware：canonical store 之后，
+  `residency[b] >= 0` 时把同一份量化行再 store 进槽池（同 kernel epilogue 或融合 op，
+  两种都要求进捕获图）。**退役**：`written_epoch / copied_epoch / lazy_list /
+  refreshed_mark / pin_epoch` 与 verify 的"陈旧"语义——verify 改职为"镜像落位"抽查。
+  G1 的陈旧类整体消失；pin 也不再需要（写时镜像后，写过且驻留的槽天然新鲜，步内保护
+  由 per-call stamping 给）。
+- **T2 统一显存账本（ledger）**：一个控制器持有三元组（在用设备正本块、在用槽块、让出块），
+  输入 = 每段在用量、served%、link GB/s、相位（prefill/decode/闲）、每 stage free VRAM；
+  输出 = 新块放置（设备优先直到水位）、槽池chunk 级增减（VMM map/unmap）、对专家缓存的
+  lend/unlend、跨 stage 再平衡（取 min，沿用 `kv_device_blocks` 的口径）。**取代**：
+  local_only、bypass、热集文件、`--kv-host-canonical` 手工旗标——全部变成账本的输出或输入。
+- **T3 per-block 放置与迁移**：新块设备优先（直到水位）；顺序规则：**先驱逐冷的 kept/warm
+  块，再把新块 spill 到 host**；设备段空出来时把活块 host→device 迁回（VMM remap + 拷贝，
+  VA 稳定是既有契约，图不用重建）。治"kept 占设备号、活会话拿 host 号"的碎片。
+- **T4 prefill 期让渡**：长 prefill 期间槽池全闲 → 把它的 chunk 经 VMM 让给专家缓存；
+  没有别的消费者时改把 canonical 设备段 map 大（prefill 的 KV 读留本地）。decode 回来按
+  滞回收回。G4 的 prefill 半格。
+- **T5 普查定容**：移植 `plan.hpp` 的思路：加载期按每 stage 的 free VRAM 普查（权重/MTP/
+  状态之后），canonical+槽的划分由观测/预期负载（warm 文件 + 默认）算出、不够就 refuse；
+  旗标降级为上限/下限。G2 的加载期半格。
+- **T6 保留清单**：时钟 + 本步保护 + 溢出计数；释放环；verify（改职后）；host tier
+  （pinned+mapped）；多 stage 池（账本按 stage 记行）；前缀缓存/warm/kept 块（Strata 没有
+  的资产，T3 要与它交互而不是绕开）。
+
+## 4. 逐目标验收
+
+- **G1**：700K 同对话复跑 kind=6 == 0；greedy 同文本对关窗逐字节一致；verify 计数只降不升。
+- **G2**：矩阵 20K/200K/700K × C=1/4/8 × 装得下/溢出，每格三列全报；验收线：装得下的格
+  设备段在用 ≥ 90%，溢出的格槽命中占比 ≥ 时钟自然值、无整池空转格。
+- **G3**：link GB/s 列逐格 ≤ 同 regime 的 Strata 同型机预期（coherent NVLink 同源）。
+- **G4**：每格日志一行账本三数（在用正本 / 在用槽 / 让出），idle 阈值制；单发 200K 的
+  prefill tok/s ≥ 现最佳（42 s 那格）为硬线。
+
+## 5. 施工切刀（提交边界，各自可验）
+
+- **R1 = T1**：写时镜像 + 退役 epoch/pin/lazy + verify 改职。风险最高（写 kernel 逐字节），
+  先做先验：模型镜像用例 + 700K 复跑。
+- **R2 = T3**：放置顺序（先驱逐冷 kept 再 spill）+ 活块迁回。验：碎片格 blocks% 上升。
+- **R3 = T4**：prefill 让渡。验：200K 单发 prefill ≥ 现最佳。
+- **R4 = T2**：四套开关/控制器合并成账本。验：regime 矩阵日志。
+- **R5 = T5**：普查定容。验：加载期 refuse/通过两例。
+- **R6 = T6 清点**：保留清单逐项过 + MTP 环用数据复判。
+
+每刀通用验收：`cargo test --lib qwen4::slot_cache` + Linux 整机构建 + bench 三格 +
+greedy 逐字节对拍。
+
+## 6. 风险
+
+- **写 kernel 逐字节**（R1）：q8_0/q4_0/f16 每种都要和 vendored `set_rows` 一致；epilogue
+  进捕获图的方式（external op vs 替换 set_rows）先定。
+- **VMM remap 与在飞图**：VA 稳定是契约；迁移必须"映射着拷、拷完再 unmap"。
+- **多 stage**：账本取 min（每 stage 都要满足），与 `kv_device_blocks` 同口径。
+- **Strata 不迁移的假设**：单进程单会话；它的 plan 是单卡普查（我们是 per-stage）；
+  它的会话缓存是 per-session（我们有 radix/warm/kept，交互面更大）。
+- **账本节奏**：stats 轮询（~1 s）够不够 G2 的并发切换——不够就加 admission 期快路径。
+
+## 7. 开放问题
+
+- 写时镜像的 epilogue 放在 ggml external op 里还是替换 set_rows（R1 开工前定）。
+- 槽池是否 per-stage 按负载不等分（先均分、测了再说）。
+- 账本与专家缓存争显存时的优先表（prefill 期谁先拿）。

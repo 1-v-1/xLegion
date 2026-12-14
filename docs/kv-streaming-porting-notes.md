@@ -377,6 +377,9 @@ walk 命中一个驻留块时比较 `written_epoch[b]` 与 `slot_set[v]`（副�
 
 ### 4.10.22 完全对齐 Strata：计划与第一刀（de-carve）（2026-12-13）
 
+整体重构的设计书另立一份：[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md)
+（目标四条、现状审计、Strata 模型提炼、T1-T6 组件、R1-R6 切刀、风险与开放问题）。
+
 用户定案"完全对齐 Strata"：模式 0/1 加自动切换、模式 1 正本在 RAM、槽池独立分配。
 四刀的施工顺序与第一刀如下。
 
