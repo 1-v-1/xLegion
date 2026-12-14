@@ -160,6 +160,35 @@ scripts/determinism.py run <URL_A> a.json && scripts/determinism.py run <URL_B> 
 - `docs/`：`kv-slot-refactor-strata.md`（设计书 + 收口 + changelog）、porting notes
   §4.10.22-§4.10.39。
 
+## 9. R7：完全对齐 Strata 的 0/1 模式 + 自动切换（计划，2026-12-14）
+
+Strata 的 0/1 不是"两种布局"而是**一种形态加一条逐上下文的降级规则**：mode 1 的形态
+（正本恒在 pinned host、显存槽池独立、写时镜像、claim 首触、时钟清退）是常态；
+"≤ N 个 cell 的上下文不流式"是它的自动切换——那条上下文走 mode 0 的行为（本地读、无副本）。
+加载期定的是 N（`--kv-resident`），不是模式。我们要完全对齐，缺的是三件事：
+
+- **R7a 设备段的运行期弹性**（VMM）：今天 `hbm -= take` 是加载期常数，设备段缩掉就回不来
+  （§4.10.42 的 3k+ 陷阱）。把 take 的 chunk（以及更多）做成可映回/可收回：prefill 爆发或
+  小上下文驻留时映回设备段（mode 0 行为的物理基础），工作集越过界时收回 host 并开副本。
+  机器已有：kv_vmm 的 chunk 化与 held_pieces 的"让出前保内容"逻辑；缺的是运行期 map/unmap
+  的触发与顺序（图持地址、VA 稳定是契约）。
+- **R7b 逐上下文的 N 规则**：Strata 的规则按上下文判，我们的账本按全局判。加 `--kv-resident
+  N`（cell 数）：footprint ≤ N 的会话，其块的设备段驻留受引用保护（不被驱逐/迁出），直到
+  它自己超过 N 才迁 host 并开始被副本覆盖；全局 cap 仍是硬界。代价是与 kept/warm 驱逐、
+  迁回（R2b）的交互要重新对账：被保护的块不进 reclaim 的候选。
+- **R7c 默认形态与旗标收口**：默认 = Strata 的默认（mode 0 形：无池、正本全显存）+ N 驱动
+  的逐上下文流式；`--kv-host-canonical` 退役为覆盖项（N < 典型上下文时它本就该自动成立）；
+  census/账本行加 `resident_cells=` 与每会话的形态位，读数能对着 N 判。
+
+顺序 R7a → R7b → R7c：a 是 b 的物理前提（没有可映回的段，"驻留"只是承诺）；b 是"自动切换"
+的语义本体；c 是默认值与读数的收口。每刀通用验收不变（15 用例 + 整机构建 + 四格判决 +
+greedy 对拍），R7 另加两条：单发 200K 在池子开着的形态下回 7k+（陷阱消失），C=4 与关窗
+parity（99.58 基线）。
+
+风险：VMM 运行期 map/unmap 与在飞图的顺序（stream 序 + held_pieces 保内容）；per-context
+保护与全局 cap 的优先级表（N 大时设备段不够保护所有小上下文——拒绝还是降级，进 ledger 的
+warn）；多 stage 下 N 的换算（每 stage 的 cell 字节不同，N 按 cell 不按块，换算在定容期）。
+
 ## 8. 开放问题
 
 - ~~写时镜像的 epilogue 放哪~~：已决（R1）——写后拷贝 op（`qsa_kv_mirror`，external op），
