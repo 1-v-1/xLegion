@@ -344,6 +344,18 @@ impl Model {
         graph.expand(h_out);
         graph.expand(argmax);
         graph.expand(pmax);
+        // A copy of picked rows (`--spec-draft-vocab-list`, #1394; Basalt's draft vocabulary):
+        // the pick is a row of the copy, mapped to its token id after the pick's nodes.
+        let argmax = match self.draft_head_ids() {
+            Some(ids) => {
+                let rows = ids.ne()[0];
+                let tok = ctx.get_rows(ctx.reshape_2d(ids, 1, rows), argmax);
+                let tok = ctx.reshape_1d(tok, n_out).as_output();
+                graph.expand(tok);
+                tok
+            }
+            None => argmax,
+        };
         inputs.logits = Some(logits);
         inputs.argmax = Some(argmax);
         Ok((

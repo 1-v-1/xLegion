@@ -687,6 +687,23 @@ fn draft_vocab_applies_to_qwen4exp_qwen35_and_glm_mtp_and_dflash_only() {
 }
 
 #[test]
+fn draft_vocab_list_applies_to_the_qwen4exp_mtp_head_on_one_machine() {
+    assert_eq!(draft_vocab_list_unused(true, "qwen4exp", true), None);
+    assert!(
+        draft_vocab_list_unused(false, "qwen4exp", true)
+            .unwrap()
+            .contains("without --spec mtp")
+    );
+    assert!(draft_vocab_list_unused(true, "glm5-next", true).is_some());
+    assert!(draft_vocab_list_unused(true, "qwen35", true).is_some());
+    assert!(
+        draft_vocab_list_unused(true, "qwen4exp", false)
+            .unwrap()
+            .contains("one machine")
+    );
+}
+
+#[test]
 fn mtp_lm_head_applies_to_qwen4exp_qwen35_and_glm_only() {
     use crate::spec::DraftLmHead::{Auto, Model, Q4};
     for arch in ["qwen4exp", "qwen35", "qwen35moe", "glm5-next"] {

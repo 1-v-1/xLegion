@@ -710,6 +710,26 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// Why `--spec-draft-vocab-list` cannot apply, if it cannot: it is for the qwen4exp MTP head
+/// (`mtp`) on one machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose
+/// heads are cut or run on another rank).
+pub(crate) fn draft_vocab_list_unused(mtp: bool, arch: &str, one_machine: bool) -> Option<String> {
+    if !mtp || arch != "qwen4exp" {
+        Some(format!(
+            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) only, not \
+             {arch}{}: ignored",
+            if mtp { "" } else { " without --spec mtp" }
+        ))
+    } else if !one_machine {
+        Some(
+            "--spec-draft-vocab-list runs on one machine only (not over ranks or nodes): ignored"
+                .into(),
+        )
+    } else {
+        None
+    }
+}
+
 /// Why `--spec-draft-lm-head q4` does not apply to the MTP head of `arch`, if it does not: only
 /// the qwen4exp, qwen35 and glm5-next heads draft with the copy.
 pub(crate) fn mtp_lm_head_unused(h: crate::spec::DraftLmHead, arch: &str) -> Option<String> {
@@ -1395,6 +1415,9 @@ pub struct LmConfig {
     pub spec: SpecConfig,
     /// `--spec mtp`: the head drafts over the first this many tokens only (0: all).
     pub draft_vocab: usize,
+    /// `--spec mtp` on qwen4exp: the head drafts over this list's tokens only
+    /// (`--spec-draft-vocab-list`: `builtin` or a file, [`crate::spec::draft_vocab::load`]).
+    pub draft_vocab_list: Option<String>,
     /// `--spec mtp`: the head attends to the last this many positions only (0: all; `None`: the
     /// default for the model and device, [`default_mtp_window`]).
     pub mtp_window: Option<usize>,
@@ -1913,6 +1936,7 @@ impl LmConfig {
             slo: SloTargets::default(),
             spec: SpecConfig::default(),
             draft_vocab: 0,
+            draft_vocab_list: None,
             mtp_window: None,
             mtp_sparse_head: false,
             draft_head_type: Default::default(),
@@ -4994,26 +5018,62 @@ impl LmEngine {
         }
         let dflash =
             cfg.spec.kind == crate::spec::SpecKind::Dflash && cfg.spec.model_drafter.is_none();
+        // `--spec-draft-vocab-list` (#1394): the qwen4exp head drafts over the list's tokens
+        // and --spec-draft-vocab's first rows, if given.
+        let mut vocab_list = false;
+        if let Some(list) = cfg.draft_vocab_list.as_deref() {
+            let one_machine =
+                cfg.tp <= 1 && cfg.tp_pair.is_none() && tp_start.is_none() && layout.node.is_none();
+            match draft_vocab_list_unused(mtp, model.hp.arch.name(), one_machine) {
+                Some(why) => tracing::warn!(list, "{why}"),
+                None => {
+                    let n_vocab = model.hp.n_vocab as usize;
+                    let ids = crate::spec::draft_vocab::load(list, n_vocab)
+                        .map_err(|e| LoadError::Device(format!("--spec-draft-vocab-list: {e}")))?;
+                    match crate::spec::draft_vocab::rows(ids, cfg.draft_vocab, n_vocab) {
+                        None => tracing::warn!(
+                            list,
+                            draft_vocab = cfg.draft_vocab,
+                            "--spec-draft-vocab-list with --spec-draft-vocab covers the whole \
+                             vocabulary: no effect"
+                        ),
+                        Some(ids) => {
+                            tracing::info!(
+                                list,
+                                first = cfg.draft_vocab,
+                                rows = ids.len(),
+                                "MTP drafts over a token list"
+                            );
+                            model.set_draft_ids(ids);
+                        }
+                    }
+                    vocab_list = true;
+                }
+            }
+        }
         // The rows of the target's head a DFlash drafter scores its drafts with (0: all).
+        // With a list, --spec-draft-vocab only joins it (above): no first-rows limit of its
+        // own, also where the two cover the whole vocabulary.
+        let draft_vocab = if vocab_list { 0 } else { cfg.draft_vocab };
         let mut dflash_vocab = 0;
         match draft_vocab_unused(
-            cfg.draft_vocab,
+            draft_vocab,
             mtp,
             dflash,
             model.hp.arch.name(),
             model.hp.n_vocab,
         ) {
-            Some(why) => tracing::warn!(draft_vocab = cfg.draft_vocab, "{why}"),
-            None if dflash => dflash_vocab = cfg.draft_vocab,
+            Some(why) => tracing::warn!(draft_vocab, "{why}"),
+            None if dflash => dflash_vocab = draft_vocab,
             None => {
-                model.set_draft_vocab(cfg.draft_vocab);
+                model.set_draft_vocab(draft_vocab);
                 // GLM-5.3-Flash: the number tokens too, which its vocabulary keeps far past
                 // the first rows (#1172).
                 if model.hp.arch.name() == "glm5-next"
                     && let Some(ids) = model.glm_draft_ids(|i| tokenizer.token_to_piece(i))
                 {
                     tracing::info!(
-                        draft_vocab = cfg.draft_vocab,
+                        draft_vocab,
                         rows = ids.len(),
                         "MTP drafts over the first tokens and the number tokens"
                     );

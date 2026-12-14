@@ -348,6 +348,26 @@ fn mtp_window_flag() {
 }
 
 #[test]
+fn spec_draft_vocab_list_flag() {
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        match crate::cli::try_parse(argv).unwrap().command {
+            Command::Serve(args) => args.engine.spec_draft_vocab_list,
+            _ => unreachable!("the parser returned a command other than serve"),
+        }
+    };
+    assert_eq!(parse(&[]), None);
+    assert_eq!(
+        parse(&["--spec-draft-vocab-list", "builtin"]).as_deref(),
+        Some("builtin")
+    );
+    assert_eq!(
+        parse(&["--spec-draft-vocab-list", "list.txt"]).as_deref(),
+        Some("list.txt")
+    );
+}
+
+#[test]
 fn spec_draft_head_type_flag() {
     let parse = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());

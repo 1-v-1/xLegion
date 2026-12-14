@@ -38,6 +38,16 @@ The same command plus the checkpoint's own MTP head:
 The draft depth follows the measured step times (up to 8 drafts on a GB10). Adding `--deterministic --spec-k 3`
 fixes it at 3, so the text repeats run to run; it is slower at 1 and 4 users (see below).
 
+Opt-in: `--spec-draft-vocab-list builtin` makes the head draft over a list of 24,000 tokens (Basalt's Qwen4 MTP
+draft vocabulary) instead of all 248,320, from a 4-bit copy of those rows: a draft pass takes 0.8 ms instead of 2.0 ms.
+One Spark, 2026-12-14, the client of the measurements below, main vs the flag (medians of 3-6 servers): 3 chats
+(mean) 67.1 -> 71.1 tok/s, structured / code / prose prompts 85.2 / 75.0 / 55.9 -> 92.2 / 80.2 / 60.0 (+6-8%);
+4 users 146.0 -> 148.3, 16 users 316.4 -> 314.4 (2 servers each), prefill unchanged. A token outside the list is never drafted (acceptance drops a little on
+names), and the drafts' probabilities are over the list's tokens, so the drafted text differs from main's even with
+`--deterministic`; with a fixed width (`--spec-fixed --spec-k 8 --spec-p-min 0`) the text matched main's in every
+reply checked. Adding `--spec-draft-vocab 32768` or `65536` (the list plus the vocabulary's first tokens) measured
+the same.
+
 ## Legion, DFlash 2
 
 The first command plus RadixArk's DFlash 2 drafter, `RadixArk/Qwen4-35B-A3B-Dflash2` (the downloaded snapshot, BF16

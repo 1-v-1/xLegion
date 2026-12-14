@@ -63,6 +63,13 @@ Project Maya
   Two-GPU prefill staging through bounce buffers and copy engines; shared-memory
   weight tile streaming in the GLM K-quant kernels.
 
+Basalt
+  https://github.com/jesdga95/basalt
+  Copyright (c) 2026 Jesús Gulfo
+  The Qwen4 MTP draft vocabulary (data/draft-vocab/qwen4-mtp.txt, copied from
+  its data/draft-vocab/qwen4-mtp.txt) and the idea of drafting over a fixed
+  token list (src/spec/draft_vocab.rs).
+
 DFlash
   https://github.com/z-lab/dflash
   Copyright (c) 2026 Z Lab
