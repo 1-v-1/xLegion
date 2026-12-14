@@ -1424,7 +1424,7 @@ fn set_dormant(on: bool) {
     // SAFETY: plain C; the next launch reads the state's fields.
     unsafe {
         if on {
-            legion_kv_slots_release(1);
+            legion_kv_slots_release_pool(1);
         } else {
             legion_kv_slots_acquire(1);
         }
@@ -1727,7 +1727,7 @@ unsafe extern "C" {
     fn legion_kv_slots_copy_pairs(dev: i32, pairs: *const [i32; 2], n: i32);
     /// §4.10.28: release the slot pool's VRAM (all devices) while a long prefill runs and
     /// the cache would sit idle; `acquire` takes it back when decode returns.
-    fn legion_kv_slots_release(all: i32);
+    fn legion_kv_slots_release_pool(all: i32);
     fn legion_kv_slots_acquire(all: i32);
     /// A device's live hot-block count (the resolve's decaying per-block heat, the number
     /// above the bar, mirrored every decay period). Pinned read, no CUDA call.
