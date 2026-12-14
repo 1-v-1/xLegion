@@ -1558,6 +1558,16 @@ impl Executor {
 
     /// The narrowest stage's device-range blocks (§4.10.23), for the local-only
     /// controller's hysteresis. 0 without tiers: the controller idles then.
+    /// §4.10.32: the MTP head's pool's host-side story, statically: whether it has a host
+    /// tier and how many blocks it holds. The ring's static table only pays once this pool
+    /// falls to host; the dynamic evidence stays in the bandwidth table's link column.
+    pub fn mtp_probe(&self) -> (bool, usize) {
+        self.mtp_kv
+            .as_ref()
+            .map(|p| (p.has_host_tier(), p.n_blocks()))
+            .unwrap_or((false, 0))
+    }
+
     pub fn kv_device_blocks(&self) -> usize {
         self.kv_device_blocks
     }

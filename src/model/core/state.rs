@@ -877,6 +877,12 @@ impl KvPool {
         self.host
     }
 
+    /// Whether the pool has a host tier at all (§4.10.32's MTP probe: a tiered pool can
+    /// fall to host, a flat one cannot).
+    pub fn has_host_tier(&self) -> bool {
+        !self.tiers.is_empty()
+    }
+
     /// K and V that layer `il` reads (its own, or its source's), the whole pool: F16
     /// `[head_dim × n_head_kv, cells]`.
     pub fn pools(&self, il: usize) -> (Tensor<'_>, Tensor<'_>) {

@@ -542,6 +542,34 @@ local_only、bypass、slot_pool_released——"每 regime 报三个数"从此是
   warn 行是它的声音，census 行是它的读数。要硬 refuse 等 R6 清点时按数据再判。
 - `--kv-host-canonical` 保持布局选择器（加载期），不进 ledger。
 
+### 4.10.32 清点与 MTP 探针（R6，2026-12-14）
+
+重构收口前的清点（[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md) R6）：
+
+- **死数组清账**：`refresh_count / pin_epoch / written_epoch / lazy_list / lazy_count` 全部
+  退出 `Slots`（分配、memset、free、phase 0/2/4 的引用一并删）。`slot_set` 留下并改语义：
+  claim 和 mirror walk 都打它——verify 的 age 从此只有一种读法："镜像漏了"。
+- **MTP 探针**：`exec.mtp_host_blocks()`（MTP 池落在 host 段的在用块数）进 census 行
+  （`mtp=` 字段）。环做不做的判据从"记得查"变成"每次加载读一行"：`mtp=0` 持续成立就不做。
+- 保留清单逐项在案：时钟 + 本步保护 + 溢出计数；释放环；verify（镜像落位证明）；host tier
+  （pinned+mapped）；前缀缓存/warm/kept 块（R2 的顺序与 R4b 的迁回与它交互）；ledger（R4a）；
+  迁移（R4b）；census（R5）。
+
+### 4.10.32 清点与 MTP 探针（R6，2026-12-14）
+
+重构收口前的清点（[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md) R6）：
+
+- **死数组清账**：`refresh_count / pin_epoch / written_epoch / lazy_list / lazy_count` 全部
+  退出 `Slots`（分配、memset、free、phase 0/2/4 的引用一并删）。`slot_set` 留下并改语义：
+  claim 和 mirror walk 都打它——verify 的 age 从此只有一种读法："镜像漏了"。
+- **MTP 探针**：`exec.mtp_probe()`（MTP 池有无 host tier + 块数）进 census 行（`mtp=` 字段，
+  值为"head 池可以放进 host 的块数"，无 host tier 记 0）。环做不做的判据从"记得查"变成
+  "每次加载读一行"：`mtp=0` 持续成立就不做；动态证据在带宽表的 link 列（draft 通道的
+  链路份额），两路都摆着。
+- 保留清单逐项在案：时钟 + 本步保护 + 溢出计数；释放环；verify（镜像落位证明）；host tier
+  （pinned+mapped）；前缀缓存/warm/kept 块（R2 的顺序与 R4b 的迁回与它交互）；ledger（R4a）；
+  迁移（R4b）；census（R5）。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

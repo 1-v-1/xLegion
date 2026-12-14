@@ -5942,10 +5942,11 @@ impl LmEngine {
                     .fold(f64::INFINITY, f64::min);
                 let clamped = kv_slots < asked_blocks;
                 let line = format!(
-                    "slot={} canonical={} host={} ctx={} seqs={}",
+                    "slot={} canonical={} host={} mtp={} ctx={} seqs={}",
                     kv_slots * KV_BLOCK,
                     hbm_blocks * KV_BLOCK,
                     host_blocks * KV_BLOCK,
+                    exec.mtp_probe().1,
                     cfg.ctx_size,
                     max_seqs,
                 );

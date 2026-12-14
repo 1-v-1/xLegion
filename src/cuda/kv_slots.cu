@@ -107,7 +107,6 @@ struct Slots {
     int32_t* claim_list = nullptr;  // (copy_max) this call's claims (block ids)
     int2* copy_list = nullptr;      // (copy_max) (block, slot) per claimed copy
     int32_t* copy_count = nullptr;  // device count the copy kernel reads
-    int32_t* refresh_count = nullptr; // the write-through copies, queued first, never dropped
     int32_t* protected_mark = nullptr; // (n_blocks) the step's write spans (int: atomicExch)
     int32_t* claimed_mark = nullptr;   // (n_blocks) claim dedup (int: atomicExch)
     int32_t* span_list = nullptr;      // (copy_max) this call's write-span blocks
@@ -115,13 +114,9 @@ struct Slots {
     int3* verify_list = nullptr;       // (copy_max) sampled hits: (block, slot, segment)
     int32_t* verify_count = nullptr;
     int32_t* ref_epoch = nullptr;      // (w) the resolve epoch that last read each slot
-    int32_t* slot_set = nullptr;       // (w) the resolve epoch that last wrote each slot's bytes
+    int32_t* slot_set = nullptr;       // (w) the resolve epoch that last put bytes in each slot: a claim or a mirror (§4.10.32)
     int32_t* meta = nullptr;           // [0] the clock hand, [1] the epoch: device-persistent
-    int32_t* pin_epoch = nullptr;      // (w) the epoch that last wrote each slot's block's bytes by a write
-    int32_t* written_epoch = nullptr;  // (n_blocks) the epoch that last wrote each block's bytes (§4.10.20)
-    int32_t* refreshed_mark = nullptr; // (n_blocks) lazy-refresh dedup (int: atomicExch)
-    int2* lazy_list = nullptr;         // (copy_max) this call's lazy refreshes (§4.10.20)
-    int32_t* lazy_count = nullptr;
+    int32_t* refreshed_mark = nullptr; // (n_blocks) the mirror walk's dedup (int: atomicExch)
     int32_t* heat = nullptr;           // (n_blocks) per-block reuse heat (§4.10.19)
     Seg* segs = nullptr;               // (n_segs) the copy targets
     Seg* slot_segs = nullptr;          // (n_segs) the slot pool's destination bases (§4.10.22)
@@ -157,13 +152,12 @@ __device__ __forceinline__ void bad(Slots& s, int kind, long long a, long long b
 void free_state(Slots& s) {
     cudaFree(s.residency);   cudaFree(s.slot_block); cudaFree(s.slot_ref);
     cudaFree(s.ctl);         cudaFree(s.claim_list); cudaFree(s.copy_list);
-    cudaFree(s.copy_count);  cudaFree(s.refresh_count); cudaFree(s.protected_mark);
+    cudaFree(s.copy_count);  cudaFree(s.protected_mark);
     cudaFree(s.claimed_mark); cudaFree(s.ref_epoch); cudaFree(s.slot_set);
-    cudaFree(s.pin_epoch);  cudaFree(s.heat);
+    cudaFree(s.heat);
     cudaFree(s.mirror_count); cudaFree(s.mirror_list); cudaFree(s.seg_layer);
     cudaFree(s.slot_segs);  cudaFree(s.slot_pool);
-    cudaFree(s.written_epoch); cudaFree(s.refreshed_mark);
-    cudaFree(s.lazy_list);  cudaFree(s.lazy_count);
+    cudaFree(s.refreshed_mark);
     cudaFree(s.span_list); cudaFree(s.span_count);
     cudaFree(s.verify_list); cudaFree(s.verify_count);
     cudaFree(s.meta);        cudaFree(s.segs);
@@ -219,7 +213,6 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
             if (id >= 0 && id < s.n_blocks) s.residency[id] = -1;  // another pool's id: skip
         }
         if (sh_flush) s.ring->consumed = produce;  // what never got queued: covered below
-        *s.refresh_count = 0;
         *s.span_count = 0;
         *s.verify_count = 0;
         sh_epoch = ++s.meta[1];
@@ -285,7 +278,6 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // cells the walk names for re-pointing.
     if (tid == 0) {
         *s.copy_count = 0;
-        *s.lazy_count = 0;
     }
     __syncthreads();
     // A prompt step does not page. It is the phase that streams weights across the same link
@@ -427,8 +419,6 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
                 s.slot_ref[taken] = 1;
                 s.ref_epoch[taken] = epoch;
                 s.slot_set[taken] = epoch;  // its bytes are being written this call
-                if (s.protected_mark[b])
-                    s.pin_epoch[taken] = epoch;  // a growing block: out of the clock's reach
                 s.copy_list[out++] = make_int2((int)b, (int)taken);
                 atomicAdd(&s.ctl[C_MISSES], 1ULL);
             }
@@ -450,10 +440,6 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     for (int i = tid, n = sh_claims; i < n; i++) {
         int b = s.claim_list[i];
         if (b >= 0 && b < s.n_blocks) s.claimed_mark[b] = 0;
-    }
-    for (int i = tid, n = min(*s.lazy_count, s.copy_max); i < n; i++) {
-        int b = s.lazy_list[i].x;
-        if (b >= 0 && b < s.n_blocks) s.refreshed_mark[b] = 0;
     }
     // Mirror the counters for the host's stats poll (see ReleaseRing::ctl_mirror).
     if (tid == 0)
@@ -603,7 +589,6 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
               cudaMalloc((void**)&s.claim_list, copy_max * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.copy_list, copy_max * sizeof(int2)) == cudaSuccess &&
               cudaMalloc((void**)&s.copy_count, 4) == cudaSuccess &&
-              cudaMalloc((void**)&s.refresh_count, 4) == cudaSuccess &&
               cudaMalloc((void**)&s.protected_mark, n_blocks * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.claimed_mark, n_blocks * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.span_list, copy_max * 4) == cudaSuccess &&
@@ -612,11 +597,7 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
               cudaMalloc((void**)&s.verify_count, 4) == cudaSuccess &&
               cudaMalloc((void**)&s.ref_epoch, w * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.slot_set, w * 4) == cudaSuccess &&
-              cudaMalloc((void**)&s.pin_epoch, w * 4) == cudaSuccess &&
-              cudaMalloc((void**)&s.written_epoch, n_blocks * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.refreshed_mark, n_blocks * 4) == cudaSuccess &&
-              cudaMalloc((void**)&s.lazy_list, copy_max * sizeof(int2)) == cudaSuccess &&
-              cudaMalloc((void**)&s.lazy_count, 4) == cudaSuccess &&
               cudaMalloc((void**)&s.mirror_count, 4) == cudaSuccess &&
               cudaMalloc((void**)&s.seg_layer, (n_pairs > 0 ? n_pairs : 1) * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.mirror_list, copy_max * sizeof(int2)) == cudaSuccess &&
@@ -629,17 +610,13 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
          cudaMemset(s.slot_ref, 0, w) == cudaSuccess &&
          cudaMemset(s.ctl, 0, N_CTL * 8) == cudaSuccess &&
          cudaMemset(s.copy_count, 0, 4) == cudaSuccess &&
-         cudaMemset(s.refresh_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.protected_mark, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.claimed_mark, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.span_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.verify_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.ref_epoch, 0, w * 4) == cudaSuccess &&
          cudaMemset(s.slot_set, 0, w * 4) == cudaSuccess &&
-         cudaMemset(s.pin_epoch, 0, w * 4) == cudaSuccess &&
-         cudaMemset(s.written_epoch, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.refreshed_mark, 0, n_blocks * 4) == cudaSuccess &&
-         cudaMemset(s.lazy_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.mirror_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.heat, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.meta, 0, 12) == cudaSuccess;
@@ -849,8 +826,12 @@ __global__ void mirror_walk_kernel(Slots s, const int32_t* __restrict__ cells,
         if (v < 0) continue;
         if (atomicExch(&s.refreshed_mark[b], 1) != 0) continue;
         int at = atomicAdd(s.mirror_count, 1);
-        if (at < s.copy_max) s.mirror_list[at] = make_int2(b, v);
-        else s.refreshed_mark[b] = 0;
+        if (at < s.copy_max) {
+            s.mirror_list[at] = make_int2(b, v);
+            // §4.10.32: the slot's bytes get new ones this call - the verify's age reads
+            // from here and from a claim, so "stale" can only mean "the mirror missed".
+            s.slot_set[v] = s.meta[1];
+        } else s.refreshed_mark[b] = 0;
     }
 }
 

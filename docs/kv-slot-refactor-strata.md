@@ -109,8 +109,27 @@ greedy 逐字节对拍。
   它的会话缓存是 per-session（我们有 radix/warm/kept，交互面更大）。
 - **账本节奏**：stats 轮询（~1 s）够不够 G2 的并发切换——不够就加 admission 期快路径。
 
-## 7. 开放问题
+## 7. 收口状态（2026-12-14，R1-R6 全部落地）
+
+| 刀 | 内容 | 提交 | 不变量 |
+|---|---|---|---|
+| R1 | 写时镜像（走写者 cells）；退役 epoch/pin/lazy | a65ba510 | G1 |
+| R2a | 活会话先拿设备段，冷 kept/warm LRU 让位 | 14ed4c4e | G2/G4 |
+| R2b/R4b | 活块迁回（拷贝+改表+放旧块，单一所有者） | 844d39e3+9eedf8bc | G2 |
+| R3 | prefill 期槽池让渡（dormant + 滞回） | a6d0a316 | G4 |
+| R4a | 统一 Ledger + 每转换一行账本行 | 49420c60 | G4 |
+| R5 | 普查定容 census 行 + clamp 必告警 + 旗标为上限 | 0e7c9733 | G2 |
+| R6 | 死数组清账 + MTP 探针进 census | 本笔 | G1/G3 |
+
+四条不变量对应的机制：G1 = R1 的写时镜像 + verify 改职；G2 = R2 顺序 + R2b 迁回 + R5 定容；
+G3 = host tier 原样（pinned+mapped，ledger 不碰它）；G4 = R3 让渡 + R4a 账本行。
+
+**还欠的验收**（用户 Linux 机）：`cargo test --lib qwen4::slot_cache`（13 用例）、整机构建、
+700K 复跑 kind=6 回 0、bench 三格、greedy 对关窗逐字节一致、census/账本行读数抽查。
+
+## 8. 开放问题
 
 - 写时镜像的 epilogue 放在 ggml external op 里还是替换 set_rows（R1 开工前定）。
 - 槽池是否 per-stage 按负载不等分（先均分、测了再说）。
 - 账本与专家缓存争显存时的优先表（prefill 期谁先拿）。
+- radix 共享块的迁回（要节点重写）；硬 refuse 定容（等 census 数据）；MTP 环（等 `mtp=` 读数）。
