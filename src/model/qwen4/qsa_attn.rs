@@ -923,15 +923,12 @@ fn attention_nodes<'a>(
     if let Some((sk, sv, map)) = slots {
         args.extend([sk, sv, map]);
     }
-    // Parameter 0: the slot cache's mark (`Operands::of` reads it; the prompt path's `P_SPAN`
-    // lives past it, and every other node's parameters are zero).
-    let node = ctx.external_with(
-        &ATTN,
-        types::F32,
-        [out + parts, 1, 1, 1],
-        &args,
-        &[has_slots as i32],
-    );
+    // The slot cache's mark at its own parameter (`P_SLOTS`, the last free one): the prompt
+    // path's `P_FOLD`/`P_SPAN` keep 0..=8, and a decode node carrying the mark must not read
+    // as folded.
+    let mut params = [0i32; P_SLOTS + 1];
+    params[P_SLOTS] = has_slots as i32;
+    let node = ctx.external_with(&ATTN, types::F32, [out + parts, 1, 1, 1], &args, &params);
     ctx.view_4d(
         node,
         q.ne(),
@@ -1037,6 +1034,13 @@ const P_FOLD: usize = 0;
 /// [`fold_q`]'s 0-7, which keeps it): the positions its keys all lie below, 0 for anywhere in
 /// the block table.
 const P_SPAN: usize = 8;
+
+/// A decode or verify step's [`attention_resolved`] node's slot-cache mark (`attention_nodes`
+/// writes it, [`Operands::of`] reads it): the last free parameter — `EXTERNAL_PARAMS` is
+/// (64 - 24) / 4 = 10, and `P_FOLD` (0, with the fold payload 1..=7) and `P_SPAN` (8) are
+/// taken. A mark at `P_FOLD`'s slot would read the node as folded (its `src` base and the
+/// payload's floats would be misread).
+const P_SLOTS: usize = 9;
 
 /// Whether `node` is a prompt step's [`attention`] (more than [`DECODE_TOKENS`] tokens, the
 /// output as the query's shape), the node [`fold_q`] takes without codes (#1183: the
@@ -1785,10 +1789,10 @@ impl Operands {
             let (q, k, v, table, sel) = (src(0), src(1), src(2), src(3), src(4));
             let d = q.ne[0] as usize;
             // The slot cache's three extra inputs (`attention_resolved` marks them with
-            // parameter 0; a node without them reads the pools alone — every step but a slot
+            // `P_SLOTS`; a node without them reads the pools alone — every step but a slot
             // cache's decode and verify ones).
             let (slot_of_block, slot_stamp, ctl, ks, vs) =
-                if crate::ggml::external_params(dst)[0] != 0 {
+                if crate::ggml::external_params(dst)[P_SLOTS] != 0 {
                     let (sk, sv, map) = (src(5), src(6), src(7));
                     let ns = (sk.ne[1].saturating_sub(1) / KV_BLOCK as i64) as usize;
                     let m = crate::model::core::slot_cache::MapLayout::new(
