@@ -24,6 +24,23 @@ fn cpu() -> Backend {
 }
 
 #[test]
+fn the_readers_derive_the_pool_size_from_the_tensors() {
+    // `pool_and_slots` is how the ops learn the pool's block count at graph time (the CUDA
+    // side does the same arithmetic): the map's length carries two block-sized arrays, so
+    // the derivation has to invert them exactly (a regression here mis-places every map
+    // array but `slot_of_block`).
+    let ctx = Context::new(8, 8);
+    let (nb, ns) = (8, 4);
+    let map = ctx
+        .new_tensor(types::I32, &[1, MapLayout::len_with(nb, ns) as i64])
+        .as_input();
+    let sk = ctx
+        .new_tensor(types::F16, &[2, (ns * KV_BLOCK + 1) as i64])
+        .as_input();
+    assert_eq!(pool_and_slots(map, sk), (nb, ns));
+}
+
+#[test]
 fn resolve_places_misses_and_copies() {
     let (nb, ns) = (8, 4);
     let ctx = Context::new(32, 32);

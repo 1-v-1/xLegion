@@ -1792,7 +1792,7 @@ impl Operands {
                     let (sk, sv, map) = (src(5), src(6), src(7));
                     let ns = (sk.ne[1].saturating_sub(1) / KV_BLOCK as i64) as usize;
                     let m = crate::model::core::slot_cache::MapLayout::new(
-                        (map.ne[1] as usize).saturating_sub(MapLayout::len_with(0, ns)),
+                        MapLayout::blocks_of_len(map.ne[1] as usize, ns),
                         ns,
                     );
                     (

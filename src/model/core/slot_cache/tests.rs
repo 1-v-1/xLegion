@@ -56,6 +56,27 @@ fn the_map_layout_is_contiguous_and_covers_every_array() {
 }
 
 #[test]
+fn the_map_length_inverts_exactly() {
+    // Every reader derives the pool's block count from the map tensor's length and the slots'
+    // count (`pool_and_slots`, `Operands::of`): the two block-sized arrays make it a division,
+    // and it has to come back exact for every size the engine can build.
+    for &(nb, ns) in &[
+        (1, 1),
+        (8, 4),
+        (500, 1024),
+        (3125, 1536),
+        (0, 1024),
+        (1024, 0),
+    ] {
+        assert_eq!(
+            MapLayout::blocks_of_len(MapLayout::len_with(nb, ns), ns),
+            nb,
+            "{nb} blocks over {ns} slots"
+        );
+    }
+}
+
+#[test]
 fn yielded_blocks_cover_the_slot_bytes() {
     // A block's bytes over all layers do not divide the slot bytes evenly: the device segment
     // gives up whole blocks, rounding up.

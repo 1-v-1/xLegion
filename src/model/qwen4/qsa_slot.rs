@@ -51,7 +51,7 @@ static SLOT_CELLS: ExternalOp = ExternalOp {
 fn pool_and_slots(map: Tensor<'_>, slot_k: Tensor<'_>) -> (usize, usize) {
     let (map_ne, slot_ne) = (map.ne(), slot_k.ne());
     let ns = slot_ne[1].saturating_sub(1) as usize / KV_BLOCK;
-    let nb = (map_ne[1] as usize).saturating_sub(MapLayout::len_with(0, ns));
+    let nb = MapLayout::blocks_of_len(map_ne[1] as usize, ns);
     (nb, ns)
 }
 

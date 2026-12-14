@@ -73,6 +73,14 @@ impl MapLayout {
     pub fn len_with(n_blocks: usize, n_slots: usize) -> usize {
         2 * n_blocks + 5 * n_slots + MAP_CTL_INTS + 2 * n_slots
     }
+
+    /// The inverse of [`Self::len_with`]'s block term: the pool's block count from a map
+    /// tensor's length and the slots' count (both known at every use: the slots from the
+    /// slot tensor's cells, the length from the map tensor). The two block-sized arrays
+    /// (`slot_of_block` and `blk_dirty`) are what the length has to be divided back through.
+    pub fn blocks_of_len(map_len: usize, n_slots: usize) -> usize {
+        map_len.saturating_sub(5 * n_slots + MAP_CTL_INTS + 2 * n_slots) / 2
+    }
 }
 
 /// What a pool's slot region holds: `n_slots` blocks per layer of `layers` (docs §4.3).
