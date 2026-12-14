@@ -47,7 +47,7 @@ fn the_readers_derive_the_pool_size_from_the_tensors() {
 fn resolve_places_misses_and_copies() {
     let (nb, ns) = (8, 4);
     let ctx = Context::new(32, 32);
-    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
     let sk = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
@@ -64,7 +64,7 @@ fn resolve_places_misses_and_copies() {
         &[map, sk, sv, k, v, sel, table],
         &[nb as i32, ns as i32, 0],
     );
-    graph.expand(node);
+    graph.expand(node.as_output());
     let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
@@ -75,7 +75,7 @@ fn resolve_places_misses_and_copies() {
     k.set_f32(&kdat);
     v.set_f32(&vdat);
     table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
-    sel.set_i32(&[3, 66, 70, 200, 322]);
+    sel.set_i32(&[4, 66, 70, 200, 322]);
     backend.compute(&graph).unwrap();
     let got = map.to_i32();
 
@@ -141,7 +141,7 @@ fn resolve_places_misses_and_copies() {
 fn resolve_stamps_hits_on_the_next_epoch() {
     let (nb, ns) = (8, 4);
     let ctx = Context::new(32, 32);
-    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
     let sk = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
@@ -158,7 +158,7 @@ fn resolve_stamps_hits_on_the_next_epoch() {
         &[map, sk, sv, k, v, sel, table],
         &[nb as i32, ns as i32, 0],
     );
-    graph.expand(node);
+    graph.expand(node.as_output());
     let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
@@ -191,7 +191,7 @@ fn resolve_stamps_hits_on_the_next_epoch() {
 fn resolve_reloads_a_dirtied_block() {
     let (nb, ns) = (8, 4);
     let ctx = Context::new(32, 32);
-    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
     let sk = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
@@ -221,8 +221,8 @@ fn resolve_reloads_a_dirtied_block() {
         &[nb as i32, ns as i32],
     );
     let mut graph = ctx.new_graph(8);
-    graph.expand(resolve);
-    graph.expand(mark);
+    graph.expand(resolve.as_output());
+    graph.expand(mark.as_output());
     let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
@@ -281,7 +281,7 @@ fn resolve_reloads_a_dirtied_block() {
 fn slot_cells_map_residents_and_pad() {
     let (nb, ns) = (8, 4);
     let ctx = Context::new(32, 32);
-    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input();
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
     // Block 1 resident in slot 2; blocks 3 and 4 not.
     let mut mapdat = vec![0i32; MapLayout::len_with(nb, ns)];
@@ -296,7 +296,7 @@ fn slot_cells_map_residents_and_pad() {
         &[cells_t, map],
         &[nb as i32, ns as i32],
     );
-    graph.expand(node);
+    graph.expand(node.as_output());
     let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
