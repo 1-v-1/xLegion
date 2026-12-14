@@ -458,6 +458,19 @@ const PROMPT_POOL_TOKENS: usize = 512;
 /// at the price of scoring up to that many masked pools per query.
 const PROMPT_POOL_PAD: usize = 4096;
 
+/// The rotary position of a pool whose first member is token `first` of a sequence with images
+/// `media`, per section: that token's M-RoPE `[t, row, col]` and `t` again in the fourth, as
+/// llama.cpp's `set_input_kpool` rotates a pooled key (`[p, p, p, p]` for text, #1370).
+fn pool_rope(media: Option<&crate::model::core::Media>, first: usize) -> [i32; 4] {
+    match media {
+        Some(m) => {
+            let [t, y, x, _] = m.rope(first);
+            [t, y, x, t]
+        }
+        None => [first as i32; 4],
+    }
+}
+
 /// Pools a group lists: every complete pool of its sequences, padded (as llama.cpp pads them,
 /// to at least one spare entry and a multiple of 64; prompt chunks coarser, see
 /// [`PROMPT_POOL_PAD`]).
@@ -935,7 +948,8 @@ impl<'a> QsaInputs<'a> {
             |blocks: &[u32], p: usize| (blocks[p / block] as usize * block + p % block) as i32;
         let mut new_idxs = Vec::with_capacity(sh.n_new * kpool);
         let mut new_rep: Vec<i64> = Vec::with_capacity(sh.n_new);
-        let mut new_first = Vec::with_capacity(sh.n_new);
+        // Each computed pool's rotary position: its first member's, per section.
+        let mut new_first: Vec<[i32; 4]> = Vec::with_capacity(sh.n_new);
         // Per sequence: its first listed pool; and its listed pools (all its complete ones).
         let mut first_pool = Vec::with_capacity(g.seqs.len());
         let mut listed = Vec::with_capacity(g.seqs.len());
@@ -954,7 +968,7 @@ impl<'a> QsaInputs<'a> {
                 if last >= s.n_past {
                     new_idxs.extend((0..kpool).map(|k| cell(s.blocks, b * kpool + k)));
                     new_rep.push(cell(s.blocks, last) as i64);
-                    new_first.push((b * kpool) as i32);
+                    new_first.push(pool_rope(s.media, b * kpool));
                 }
             }
         }
@@ -987,11 +1001,11 @@ impl<'a> QsaInputs<'a> {
             let c = kv.scratch_cell(j + 1);
             new_idxs.extend(std::iter::repeat_n(c as i32, kpool));
             new_rep.push(c as i64);
-            new_first.push(0);
+            new_first.push([0; 4]);
         }
         let mut new_pos = Vec::with_capacity(4 * sh.n_new);
-        for _ in 0..4 {
-            new_pos.extend(&new_first);
+        for k in 0..4 {
+            new_pos.extend(new_first.iter().map(|r| r[k]));
         }
 
         let mut vis = Vec::with_capacity(2 * sh.tokens());
@@ -2692,14 +2706,14 @@ impl Model {
         gi: usize,
         iq: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
-        let (off, sh) = pass.groups().nth(gi).expect("group index");
+        let (_, sh) = pass.groups().nth(gi).expect("group index");
         let inp = QsaInputs::from_slice(&pass.group[gi]);
-        let es = pass.pos.element_size();
-        // The first section of the positions is the token's position.
         let ng = sh.tokens();
-        let pos = pass
-            .ctx
-            .view_2d(pass.pos, [ng as i64, 1], ng * es, off as usize * es);
+        // No positions for the tail: the tables list each token's incomplete pool up to
+        // itself in sequence order (`QsaInputs::fill`), which is what it sees, as llama.cpp's
+        // causal mask in token order. The first section of `pass.pos` is the M-RoPE position,
+        // below the token's index for an image's tokens and the text after it (#1370).
+        let pos = None;
         if sh.pick_all && !pass.tap.on {
             // Every token attends to every pool it sees: no indexer query, scores or top_k
             // (the same selection; the pool keys are still cached for later steps).
@@ -2813,7 +2827,7 @@ impl Model {
             let keys = ctx.reshape_3d(ctx.get_rows(pooled, inp.pool_cells), d, 1, n_pool);
             (keys, None)
         };
-        let (qnb, es) = (iq.nb(), pass.pos.element_size());
+        let qnb = iq.nb();
         let ng = chunks.iter().map(|c| c.0 + c.1).max().unwrap_or(0) as i64;
         // As in qsa_top: the tensor-core scores for prompt groups only.
         let prompt = sh.n_tok > 1 && !sh.verify;
@@ -2832,7 +2846,8 @@ impl Model {
             let score = qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
             let top = qsa_attn::top_k(ctx, score, n_top);
             let tail = crate::model::core::cols(ctx, inp.tail_idxs, a, m);
-            let pos = ctx.view_2d(pass.pos, [m, 1], m as usize * es, first * es);
+            // No positions for the tail, as in `qsa_select` (#1370).
+            let pos = None;
             let pidx = inp.pool_idxs;
             rows = Some(match rows {
                 None => qsa_attn::select_rows(ctx, top, score, pidx, tail, pos, ng),

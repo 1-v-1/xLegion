@@ -377,6 +377,29 @@ fn the_mtp_head_is_sparse_by_its_own_ratio() {
     assert!(!no_head.mtp_sparse());
 }
 
+/// #1370: a pooled indexer key is rotated to its first member's M-RoPE position, `[t, row,
+/// col, t]` as llama.cpp's `set_input_kpool` does, not to the member's index in the sequence
+/// (the index and the position part after an image); text-only sequences keep `[p; 4]`.
+#[test]
+fn pool_rope_follows_mrope_after_images() {
+    use crate::model::core::{ImageSpan, Media};
+    assert_eq!(pool_rope(None, 0), [0; 4]);
+    assert_eq!(pool_rope(None, 4096), [4096; 4]);
+    // A 20 x 15 image at tokens 4..304: t = 4, the text after it from 4 + 20.
+    let rows: Vec<f32> = vec![0.0; 20 * 15];
+    let span = ImageSpan {
+        start: 4,
+        nx: 20,
+        ny: 15,
+        rows: rows.into(),
+    };
+    let m = Media::new(vec![span], 1);
+    assert_eq!(pool_rope(Some(&m), 0), [0; 4]);
+    assert_eq!(pool_rope(Some(&m), 4), [4; 4]);
+    assert_eq!(pool_rope(Some(&m), 4 + 20 + 3), [4, 5, 7, 4]);
+    assert_eq!(pool_rope(Some(&m), 308), [28; 4]);
+}
+
 #[test]
 fn a_step_with_draft_taps_skips_the_micro_batched_split() {
     // `--tp-overlap`'s micro-batched layers hand no block inputs out (#1373): a step that

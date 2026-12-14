@@ -52,7 +52,7 @@ struct legion_qsa_select {
     int64_t pool_nb1;
     const int32_t * tail;
     int64_t tail_nb1;
-    const int32_t * pos;
+    const int32_t * pos;  // null: no position test (the tail is causal by itself, #1370)
     int64_t pos_nb0;
     int32_t * dst;
     int64_t dst_nb1;
@@ -363,7 +363,10 @@ __global__ void select_kernel(legion_qsa_select p) {
     }
     if (tid == 0) {
         const int32_t * tail = (const int32_t *) ((const char *) p.tail + t * p.tail_nb1);
-        const int pos = *(const int32_t *) ((const char *) p.pos + t * p.pos_nb0);
+        // No pos (qwen4exp, #1370): every tail entry but the padding sentinel is live.
+        const int pos = p.pos != nullptr
+                            ? *(const int32_t *) ((const char *) p.pos + t * p.pos_nb0)
+                            : INT_MAX - 1;
         int n = n_pool_pos;
         // The tail lists the token first, then backwards.
         for (int k = p.kpool - 2; k >= 0; --k) {

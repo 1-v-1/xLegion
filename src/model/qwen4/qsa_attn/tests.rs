@@ -268,7 +268,7 @@ pub(super) fn run_typed_with(
     let tail = input(types::I32, &[c.kpool as i64 - 1, ng as i64]);
     let pos = input(types::I32, &[ng as i64]);
     let mask_op = pool_mask(&ctx, vis, tb.n_pool as i64).as_output();
-    let sel = select(&ctx, top, score, pidx, tail, pos).as_output();
+    let sel = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
     let att = attention(&ctx, q, kp, vp, table, sel).as_output();
 
     let blocks = input(types::I32, &[(n_kv / KV_BLOCK * ns) as i64]);
@@ -395,13 +395,55 @@ fn select_row_sorts_pools_and_drops_dead_entries() {
         members,
         4,
         &[17, 16, i32::MAX],
-        17,
+        Some(17),
         &mut out,
     );
     assert_eq!(
         out,
         [10, 0, 1, 2, 3, 12, 13, 14, 15, 16, 17, -1, -1, -1, -1, -1]
     );
+}
+
+/// #1370: without positions every tail entry but the sentinel (and negatives) is live, so a
+/// token whose M-RoPE position is below its index (an image's tokens, the text after an
+/// image) still sees its own key and the keys before it in its incomplete pool.
+#[test]
+fn select_row_without_pos_keeps_the_whole_tail() {
+    let members = |j: usize, k: usize| (j * 4 + k) as i32;
+    let score = |j: usize| if j < 4 { 1.0 } else { f32::NEG_INFINITY };
+    let want = [10, 0, 1, 2, 3, 12, 13, 14, 15, 16, 17, -1, -1, -1, -1, -1];
+    let mut out = vec![0; 1 + 3 * 4 + 3];
+    select_row(
+        &[3, 4, 0],
+        score,
+        members,
+        4,
+        &[17, 16, i32::MAX],
+        None,
+        &mut out,
+    );
+    assert_eq!(out, want);
+    // The same text-only tables at the token's index give the same row.
+    let mut at_index = vec![0; out.len()];
+    let tail = [17, 16, i32::MAX];
+    select_row(
+        &[3, 4, 0],
+        score,
+        members,
+        4,
+        &tail,
+        Some(17),
+        &mut at_index,
+    );
+    assert_eq!(at_index, out);
+    // A position below the index (an M-RoPE position after an image) dropped the tail.
+    let mut mrope = vec![0; out.len()];
+    select_row(&[3, 4, 0], score, members, 4, &tail, Some(9), &mut mrope);
+    assert_eq!(mrope[0], 8);
+    // Negative entries stay dead without positions too.
+    let mut neg = vec![0; out.len()];
+    select_row(&[0], score, members, 4, &[1, 0, -1], None, &mut neg);
+    assert_eq!(&neg[..8], &[6, 0, 1, 2, 3, 0, 1, -1]);
 }
 
 #[test]
@@ -1165,19 +1207,20 @@ fn pick_all_case(
     let mask = pool_mask(&ctx, vis, n_pool as i64);
     let score = ctx.add(ctx.lightning_indexer(q, keys, w, mask), bias);
     let top = top_k(&ctx, score, n_top as i64);
-    let chain = select(&ctx, top, score, pidx, tail, pos).as_output();
-    let all = select_all(&ctx, vis, n_top as i64, pidx, tail, pos).as_output();
+    let chain = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
+    let all = select_all(&ctx, vis, n_top as i64, pidx, tail, Some(pos)).as_output();
     // The same selection in three chunks of tokens (#1183): `select_rows` of the first, then
-    // `select_into` of the others in place.
+    // `select_into` of the others in place. Without positions (qwen4exp's, #1370): the tails
+    // are causal, so the same rows.
     let ngi = ng as i64;
     let mut rows = None;
     for (a, b) in [(0, ngi / 3), (ngi / 3, 2 * ngi / 3), (2 * ngi / 3, ngi)] {
         let m = b - a;
         let (top, score) = (cols(&ctx, top, a, m), cols(&ctx, score, a, m));
-        let (tail, pos) = (cols(&ctx, tail, a, m), ctx.view_1d(pos, m, a as usize * 4));
+        let tail = cols(&ctx, tail, a, m);
         rows = Some(match rows {
-            None => select_rows(&ctx, top, score, pidx, tail, pos, ngi),
-            Some(r) => select_into(&ctx, r, a, top, score, pidx, tail, pos),
+            None => select_rows(&ctx, top, score, pidx, tail, None, ngi),
+            Some(r) => select_into(&ctx, r, a, top, score, pidx, tail, None),
         });
     }
     let chunked = rows.unwrap().as_output();
@@ -1311,8 +1354,8 @@ fn pick_vis_case(
         .add(ctx.lightning_indexer(q, keys, w, mask), bias)
         .as_output();
     let top = top_k(&ctx, score, n_top as i64);
-    let chain = select(&ctx, top, score, pidx, tail, pos).as_output();
-    let picks = select_vis(&ctx, top, vis, pidx, tail, pos).as_output();
+    let chain = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
+    let picks = select_vis(&ctx, top, vis, pidx, tail, Some(pos)).as_output();
     let mut g = ctx.new_graph(64);
     g.expand(chain);
     g.expand(picks);
@@ -1381,7 +1424,7 @@ fn cpu_pick_from(
     let tail = ctx.new_tensor(types::I32, &[kpool - 1, ng]).as_input();
     let pos = ctx.new_tensor(types::I32, &[ng]).as_input();
     let top = top_k(&ctx, score, n_top as i64);
-    let chain = select(&ctx, top, score, pidx, tail, pos).as_output();
+    let chain = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
     let mut g = ctx.new_graph(16);
     g.expand(chain);
     let mut backend = cpu();

@@ -22,7 +22,8 @@
 //!
 //! Selection rows (I32 `[1 + capacity, tokens]`): the count, then that many positions, then -1.
 //! A pool is selected when its score is finite (an invisible pool scores -inf through the
-//! mask); a tail position when it is at or before the token (the padding sentinel never is).
+//! mask); a tail position when it is at or before the token's index in its sequence, or, with
+//! no positions given, when it is not the padding sentinel (see [`select`]).
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -673,14 +674,18 @@ unsafe fn cuda_scores(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
 /// tokens]`. `top` (I32 `[n_top, tokens]`) are the selected pools (indices into the listing),
 /// `score` (F32 `[n_pool, tokens]`) their scores, `pool_idxs` (I32 `[kpool, n_pool]`) every
 /// listed pool's member positions, `tail` (I32 `[kpool - 1, tokens]`) the positions of each
-/// token's own incomplete pool, `pos` (I32 `[tokens]`) each token's position.
+/// token's own incomplete pool, `pos` (I32 `[tokens]`) each token's index in its sequence: a
+/// tail position is live when it is at or before it. `None`: every tail position that is not
+/// the paged padding sentinel (`i32::MAX`) or negative is live, the tables being causal in
+/// sequence order already (qwen4exp, #1370: the M-RoPE position of an image's tokens and of
+/// the text after it is below the token's index, so it must not stand in for it).
 pub fn select<'a>(
     ctx: &'a Context,
     top: Tensor<'a>,
     score: Tensor<'a>,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     select_rows(ctx, top, score, pool_idxs, tail, pos, top.ne()[1])
 }
@@ -695,7 +700,7 @@ pub fn select_rows<'a>(
     score: Tensor<'a>,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
     tokens: i64,
 ) -> Tensor<'a> {
     let n_top = top.ne()[0];
@@ -706,7 +711,7 @@ pub fn select_rows<'a>(
         &SELECT,
         types::I32,
         [1 + cap, tokens, 1, 1],
-        &[top, score, pool_idxs, tail, pos],
+        &with_pos(&[top, score, pool_idxs, tail], pos),
     )
 }
 
@@ -722,7 +727,7 @@ pub fn select_into<'a>(
     score: Tensor<'a>,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let [n_top, ng, ..] = top.ne();
     let kpool = pool_idxs.ne()[0];
@@ -740,7 +745,7 @@ pub fn select_into<'a>(
     ctx.external_inplace(
         &SELECT_INTO,
         rows,
-        &[top, score, pool_idxs, tail, pos],
+        &with_pos(&[top, score, pool_idxs, tail], pos),
         &[first as i32],
     )
 }
@@ -772,7 +777,7 @@ pub fn select_all<'a>(
     n_top: i64,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let ng = vis.ne()[1];
     let kpool = pool_idxs.ne()[0];
@@ -781,7 +786,7 @@ pub fn select_all<'a>(
         &SELECT_ALL,
         types::I32,
         [1 + cap, ng, 1, 1],
-        &[vis, pool_idxs, tail, pos],
+        &with_pos(&[vis, pool_idxs, tail], pos),
     )
 }
 
@@ -797,7 +802,7 @@ pub fn select_vis<'a>(
     vis: Tensor<'a>,
     pool_idxs: Tensor<'a>,
     tail: Tensor<'a>,
-    pos: Tensor<'a>,
+    pos: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let [n_top, ng, ..] = top.ne();
     assert_eq!(vis.ne()[1], ng, "qsa select_vis: a range a token");
@@ -807,8 +812,27 @@ pub fn select_vis<'a>(
         &SELECT_VIS,
         types::I32,
         [1 + cap, ng, 1, 1],
-        &[top, vis, pool_idxs, tail, pos],
+        &with_pos(&[top, vis, pool_idxs, tail], pos),
     )
+}
+
+/// The select ops' operands: `args`, then `pos` if given (the ops read it as their last
+/// operand when there is one).
+fn with_pos<'a>(args: &[Tensor<'a>], pos: Option<Tensor<'a>>) -> Vec<Tensor<'a>> {
+    args.iter().copied().chain(pos).collect()
+}
+
+/// Token `t`'s position from the select op's optional `pos` operand (`dst.src[i]`, null when
+/// the op was made without one).
+///
+/// # Safety
+/// `dst` a select node, its `pos` operand (if any) a host I32 `[tokens]` tensor.
+unsafe fn pos_at(dst: &ffi::ggml_tensor, i: usize, t: usize) -> Option<i32> {
+    // SAFETY: the caller's.
+    unsafe {
+        let pos = dst.src[i];
+        (!pos.is_null()).then(|| at_i32(((*pos).data as *const u8).add(t * (*pos).nb[0]), 0))
+    }
 }
 
 /// Attention of `q` (F32 `[d, n_head, n_tok, n_seqs]`, may be a strided view) over the pools
@@ -1404,8 +1428,9 @@ unsafe fn cpu_pool_mask(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
 }
 
 /// One token's selection: the live pools (finite score) sorted by first member (ties by pool
-/// index), their members, then the live tail positions in ascending order. Written as the
-/// count, the positions, then -1 up to `out.len()`. The CUDA kernel follows the same steps.
+/// index), their members, then the live tail positions in ascending order (see [`select`] for
+/// `pos`). Written as the count, the positions, then -1 up to `out.len()`. The CUDA kernel
+/// follows the same steps.
 #[allow(clippy::too_many_arguments)]
 fn select_row(
     top: &[i32],
@@ -1413,7 +1438,7 @@ fn select_row(
     member: impl Fn(usize, usize) -> i32,
     kpool: usize,
     tail: &[i32],
-    pos: i32,
+    pos: Option<i32>,
     out: &mut [i32],
 ) {
     let mut pools: Vec<(i32, i32)> = top
@@ -1431,7 +1456,7 @@ fn select_row(
     }
     // The tail lists the token first, then backwards.
     for &p in tail.iter().rev() {
-        if p <= pos && p >= 0 {
+        if p >= 0 && pos.map_or(p != i32::MAX, |pos| p <= pos) {
             out[1 + n] = p;
             n += 1;
         }
@@ -1460,7 +1485,7 @@ unsafe fn cpu_select_at(dst: &ffi::ggml_tensor, s0: usize, first: usize, ith: us
     // SAFETY: the caller's.
     unsafe {
         let src = |i: usize| &*dst.src[s0 + i];
-        let (top, score, pidx, tail, pos) = (src(0), src(1), src(2), src(3), src(4));
+        let (top, score, pidx, tail) = (src(0), src(1), src(2), src(3));
         let (n_top, ng) = (top.ne[0] as usize, top.ne[1] as usize);
         let kpool = pidx.ne[0] as usize;
         let row_len = dst.ne[0] as usize;
@@ -1474,7 +1499,7 @@ unsafe fn cpu_select_at(dst: &ffi::ggml_tensor, s0: usize, first: usize, ith: us
                 (tail.data as *const u8).add(t * tail.nb[1]) as *const i32,
                 kpool - 1,
             );
-            let p = at_i32((pos.data as *const u8).add(t * pos.nb[0]), 0);
+            let p = pos_at(dst, s0 + 4, t);
             let out = std::slice::from_raw_parts_mut(
                 (dst.data as *mut u8).add((first + t) * dst.nb[1]) as *mut i32,
                 row_len,
@@ -1496,7 +1521,7 @@ unsafe fn cpu_select_vis(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `select_vis`, host tensors.
     unsafe {
         let src = |i: usize| &*dst.src[i];
-        let (top, vis, pidx, tail, pos) = (src(0), src(1), src(2), src(3), src(4));
+        let (top, vis, pidx, tail) = (src(0), src(1), src(2), src(3));
         let (n_top, ng) = (top.ne[0] as usize, top.ne[1] as usize);
         let kpool = pidx.ne[0] as usize;
         let row_len = dst.ne[0] as usize;
@@ -1511,7 +1536,7 @@ unsafe fn cpu_select_vis(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 (tail.data as *const u8).add(t * tail.nb[1]) as *const i32,
                 kpool - 1,
             );
-            let p = at_i32((pos.data as *const u8).add(t * pos.nb[0]), 0);
+            let p = pos_at(dst, 4, t);
             let out = std::slice::from_raw_parts_mut(
                 (dst.data as *mut u8).add(t * dst.nb[1]) as *mut i32,
                 row_len,
@@ -1539,7 +1564,7 @@ unsafe fn cpu_select_all(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `select_all`, host tensors.
     unsafe {
         let src = |i: usize| &*dst.src[i];
-        let (vis, pidx, tail, pos) = (src(0), src(1), src(2), src(3));
+        let (vis, pidx, tail) = (src(0), src(1), src(2));
         let ng = vis.ne[1] as usize;
         let kpool = pidx.ne[0] as usize;
         let row_len = dst.ne[0] as usize;
@@ -1557,7 +1582,7 @@ unsafe fn cpu_select_all(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 (tail.data as *const u8).add(t * tail.nb[1]) as *const i32,
                 kpool - 1,
             );
-            let p = at_i32((pos.data as *const u8).add(t * pos.nb[0]), 0);
+            let p = pos_at(dst, 3, t);
             let out = std::slice::from_raw_parts_mut(
                 (dst.data as *mut u8).add(t * dst.nb[1]) as *mut i32,
                 row_len,
@@ -2183,6 +2208,22 @@ unsafe fn cuda_select_into(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Resul
     unsafe { cuda_select_at(dst, 1, first, stream) }
 }
 
+/// The select op's optional `pos` operand (`dst.src[i]`) for the kernel: its data and stride,
+/// or null (no position test, see [`select`]).
+///
+/// # Safety
+/// `dst` a select node.
+#[cfg(feature = "cuda")]
+unsafe fn cuda_pos(dst: &ffi::ggml_tensor, i: usize) -> (*const i32, i64) {
+    let pos = dst.src[i];
+    if pos.is_null() {
+        (std::ptr::null(), 0)
+    } else {
+        // SAFETY: the caller's: a tensor of the node.
+        unsafe { ((*pos).data as *const i32, (*pos).nb[0] as i64) }
+    }
+}
+
 /// [`cpu_select_at`] on CUDA.
 ///
 /// # Safety
@@ -2198,7 +2239,8 @@ unsafe fn cuda_select_at(
     // SAFETY: the caller's.
     unsafe {
         let src = |i: usize| &*dst.src[s0 + i];
-        let (top, score, pidx, tail, pos) = (src(0), src(1), src(2), src(3), src(4));
+        let (top, score, pidx, tail) = (src(0), src(1), src(2), src(3));
+        let pos = cuda_pos(dst, s0 + 4);
         let n_top = top.ne[0] as usize;
         if n_top > CUDA_MAX_TOP {
             return Err(format!(
@@ -2214,8 +2256,8 @@ unsafe fn cuda_select_at(
             pool_nb1: pidx.nb[1] as i64,
             tail: tail.data as *const i32,
             tail_nb1: tail.nb[1] as i64,
-            pos: pos.data as *const i32,
-            pos_nb0: pos.nb[0] as i64,
+            pos: pos.0,
+            pos_nb0: pos.1,
             dst: (dst.data as *mut u8).add(first * dst.nb[1]) as *mut i32,
             dst_nb1: dst.nb[1] as i64,
             n_top: n_top as i32,
@@ -2236,7 +2278,8 @@ unsafe fn cuda_select_all(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     // SAFETY: a node made by `select_all`, device tensors of the stream's device.
     unsafe {
         let src = |i: usize| &*dst.src[i];
-        let (vis, pidx, tail, pos) = (src(0), src(1), src(2), src(3));
+        let (vis, pidx, tail) = (src(0), src(1), src(2));
+        let pos = cuda_pos(dst, 3);
         let kpool = pidx.ne[0] as usize;
         let n_top = dst.ne[0] as usize / kpool - 1;
         if n_top > CUDA_MAX_TOP {
@@ -2253,8 +2296,8 @@ unsafe fn cuda_select_all(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             pool_nb1: pidx.nb[1] as i64,
             tail: tail.data as *const i32,
             tail_nb1: tail.nb[1] as i64,
-            pos: pos.data as *const i32,
-            pos_nb0: pos.nb[0] as i64,
+            pos: pos.0,
+            pos_nb0: pos.1,
             dst: dst.data as *mut i32,
             dst_nb1: dst.nb[1] as i64,
             n_top: n_top as i32,
@@ -2275,7 +2318,8 @@ unsafe fn cuda_select_vis(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     // SAFETY: a node made by `select_vis`, device tensors of the stream's device.
     unsafe {
         let src = |i: usize| &*dst.src[i];
-        let (top, vis, pidx, tail, pos) = (src(0), src(1), src(2), src(3), src(4));
+        let (top, vis, pidx, tail) = (src(0), src(1), src(2), src(3));
+        let pos = cuda_pos(dst, 4);
         let n_top = top.ne[0] as usize;
         if n_top > CUDA_MAX_TOP {
             return Err(format!(
@@ -2292,8 +2336,8 @@ unsafe fn cuda_select_vis(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             pool_nb1: pidx.nb[1] as i64,
             tail: tail.data as *const i32,
             tail_nb1: tail.nb[1] as i64,
-            pos: pos.data as *const i32,
-            pos_nb0: pos.nb[0] as i64,
+            pos: pos.0,
+            pos_nb0: pos.1,
             dst: dst.data as *mut i32,
             dst_nb1: dst.nb[1] as i64,
             n_top: n_top as i32,
