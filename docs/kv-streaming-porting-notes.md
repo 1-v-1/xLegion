@@ -638,6 +638,17 @@ G3 的家从此也可硬判。
 教训记一句：**共享传输桶等于共享生命周期**；mark 类去重结构的清理必须跟着"写它的那一轮"
 走，不能跟着"最后用桶的那一轮"走。
 
+### 4.10.40 头注与 idle 数的两处旧账（2026-12-14）
+
+- **内核头注还在讲写穿**：resolve 的 phase 注释与文件头注写着"refreshing one that is
+  resident: the write-through"、"the eager refresh stays"——写穿退役后这些句子在描述一个
+  不存在的机制。改写成镜像的故事：phase 1 只记 span 给 walk 的计数器，新鲜度是写后那一
+  发 mirror 的事（bypass 与否都照跑）。verify 的 race 注保留——它是历史，也是 age 语义
+  的出处。
+- **idle 数只在 poll_local 刷新**：poll_lend 翻 dormant 时不打 recalc，转换行会带上一轮
+  的 `slots_idle_gib`。Ledger 现在存两个输入（slots / block_gib），`refresh_idle` 由
+  三个喂入点里会动它的两个（poll_local、poll_lend 两侧）共 call——转换行从此永远带新数。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

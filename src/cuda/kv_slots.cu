@@ -7,9 +7,11 @@
 // attention launch, `legion_kv_slots_graph` runs the model's resolve as two captured,
 // synchronization-free kernels on the step's stream:
 //   resolve_kernel - one block, phases with barriers, the model's walk step for step:
-//     drain the released ids, mark the step's write spans (refreshing one that is resident:
-//     the write-through, §4.10.1), walk the selections (a resident block is served from its
-//     slot, and both it and any slot just filled are off-limits to the clock; anything with
+//     drain the released ids, mark the step's write spans (freshness is not this kernel's
+//     job any more: the write-time mirror, a launch after each layer's write, keeps the
+//     resident slots equal to the authority, §4.10.26), walk the selections (a resident
+//     block is served from its slot, and both it and any slot just filled are off-limits
+//     to the clock; anything with
 //     no slot claims once - a block below the tier boundary excepted, since paging bytes that
 //     never crossed the link buys nothing), then the second-chance clock picks its victims.
 //   copy_kernel - fixed grid, exits on the device count: each entry copies its block's K and
@@ -259,12 +261,11 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         if (tid == 0) s.ring->hot_mirror = sh_hot;
     }
 
-    // 1. Mark the blocks this step's tokens write: each stamps its write epoch (§4.10.20's
-    // lazy write-through) - the copy that refreshes a resident one is queued where the block
-    // is read again (step 2), not here. The eager form (G4) put a whole-block, all-layer copy
-    // on every written block of every prompt step, on the bandwidth-bound phase; a prompt
-    // step's dozens of written blocks cost nothing now. Bypassed, no walk runs to refresh
-    // them and the attention still reads through the mapping, so the eager refresh stays.
+    // 1. Mark the blocks this step's tokens write: the marks feed the walk's counters
+    // (protected vs overflow) and the mirror's dedup is elsewhere - the write-time mirror
+    // (§4.10.26) is a launch after each layer's write and copies every resident written
+    // block, bypassed or not, so nothing here has to refresh anything. The table is never
+    // written, so a span entry is a block id and needs no indirection.
     // The table is never written, so a span entry is a block id and needs no indirection.
     for (int i = tid; i < (sh_local ? 0 : n_seqs * nt); i += RT) {
         int p = pos[i / nt] + i % nt;

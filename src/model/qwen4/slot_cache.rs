@@ -1181,6 +1181,10 @@ struct Ledger {
     /// The slot pool's committed GiB while the cache is live and idle (G4's idle number:
     /// committed-but-serving-nothing bytes; zero while the pool is released).
     slots_idle_gib: f64,
+    /// The two inputs of the idle number, held so every transition's line carries a fresh
+    /// one and not the last poll_local's.
+    slots: u64,
+    block_gib: f64,
 }
 
 /// The controller's state (one worker thread polls; the lock is the formality).
@@ -1197,7 +1201,21 @@ static LEDGER: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger {
     used: 0,
     cap: 0,
     slots_idle_gib: 0.0,
+    slots: 0,
+    block_gib: 0.0,
 });
+
+/// Recompute the idle number from the held inputs and the current state (§4.10.40): both
+/// feeds that can move it call this, so a transition line never carries a stale number.
+fn refresh_idle(st: &mut Ledger) {
+    st.slots_idle_gib = if st.dormant {
+        0.0
+    } else if st.local_on || st.bypass_on {
+        st.slots as f64 * st.block_gib
+    } else {
+        0.0
+    };
+}
 
 fn ledger_line(st: &Ledger, what: &str) {
     tracing::info!(
@@ -1312,16 +1330,12 @@ pub(crate) fn poll_local(used: u64, cap: u64, slots: u64, slot_block_gib: f64) {
     let mut st = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
     st.used = used;
     st.cap = cap;
+    st.slots = slots;
+    st.block_gib = slot_block_gib;
     // G4's idle number, held on the ledger so every transition line carries it: the slot
     // pool's committed GiB while the cache is live and serving nothing. Released pool = 0
     // (the bytes are gone, not idle); bypass keeps them and pages nothing = fully idle.
-    st.slots_idle_gib = if st.dormant {
-        0.0
-    } else if st.local_on || st.bypass_on {
-        slots as f64 * slot_block_gib
-    } else {
-        0.0
-    };
+    refresh_idle(&mut st);
     let want = local_want(st.local_on, used, cap);
     if want == st.local_on {
         return;
@@ -1353,6 +1367,7 @@ pub(crate) fn poll_lend(prefill_busy: bool, decode_busy: bool) {
             if st.lend_streak >= LEND_POLLS {
                 st.lend_streak = 0;
                 st.dormant = false;
+                refresh_idle(&mut st);
                 set_dormant(false);
                 ledger_line(&st, "kv slot cache: decode returned - the slot pool's VRAM is back");
             }
@@ -1366,6 +1381,7 @@ pub(crate) fn poll_lend(prefill_busy: bool, decode_busy: bool) {
         if st.lend_streak >= LEND_POLLS {
             st.lend_streak = 0;
             st.dormant = true;
+            refresh_idle(&mut st);
             set_dormant(true);
             ledger_line(
                 &st,
