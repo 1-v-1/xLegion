@@ -124,14 +124,14 @@ struct Slots {
     Seg* slot_segs = nullptr;          // (n_segs) the slot pool's destination bases (§4.10.22)
     void* slot_pool = nullptr;         // the one device allocation the slot pool lives in
     int32_t* mirror_count = nullptr;   // the write-time mirror's entries (§4.10.26)
-    int32_t* mirror_list = nullptr;    // (copy_max) (block, slot) pairs to mirror
+    int2* mirror_list = nullptr;        // (copy_max) (block, slot) pairs to mirror
     int32_t* mig_count = nullptr;      // (copy_max) the migration's pairs, its own bucket
     int2* mig_list = nullptr;          // (§4.10.30: sharing the mirror's bucket let a
                                        // migration's ids stand in for the previous walk's
                                        // entries in the mark-clear loop, and the walk's
                                        // blocks then kept their marks set - skipped for
                                        // good. Separate buckets, separate fates.)
-    u32* seg_layer = nullptr;          // (n_segs/2) the global layer id of each K/V pair
+    uint32_t* seg_layer = nullptr;          // (n_segs/2) the global layer id of each K/V pair
     int seg_from = 0;                  // the copy kernel's segment window, set per launch
     int seg_to = 0;
     int dormant = 0;                   // §4.10.28: the pool's VRAM is released; every kernel idles
@@ -767,9 +767,11 @@ void legion_kv_slots_copy_pairs(int dev, const int2* pairs, int n, void* stream)
 }
 
 /// §4.10.28: release the slot pool's VRAM while a long prefill runs and the cache would
+/// (the pool-level twin of the per-id `legion_kv_slots_release` hook above: that one dies
+/// a block's mapping, this one gives the whole pool's bytes back).
 /// sit idle - free the physical buffer, retire every mapping, mark the state dormant so
 /// every kernel idles. `all` releases every registered device.
-void legion_kv_slots_release(int all) {
+void legion_kv_slots_release_pool(int all) {
     std::lock_guard<std::mutex> lock(g_mu);
     for (auto& kv : g_slots) {
         Slots& s = kv.second;
