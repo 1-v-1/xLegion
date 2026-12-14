@@ -1178,6 +1178,9 @@ struct Ledger {
     served: f64,
     used: u64,
     cap: u64,
+    /// The slot pool's committed GiB while the cache is live and idle (G4's idle number:
+    /// committed-but-serving-nothing bytes; zero while the pool is released).
+    slots_idle_gib: f64,
 }
 
 /// The controller's state (one worker thread polls; the lock is the formality).
@@ -1193,6 +1196,7 @@ static LEDGER: std::sync::Mutex<Ledger> = std::sync::Mutex::new(Ledger {
     served: 0.0,
     used: 0,
     cap: 0,
+    slots_idle_gib: 0.0,
 });
 
 fn ledger_line(st: &Ledger, what: &str) {
@@ -1203,6 +1207,7 @@ fn ledger_line(st: &Ledger, what: &str) {
         local_only = st.local_on,
         bypass = st.bypass_on,
         slot_pool_released = st.dormant,
+        slots_idle_gib = (st.slots_idle_gib * 100.0).round() / 100.0,
         "{}",
         what
     );
@@ -1299,7 +1304,7 @@ const LOCAL_EXIT: (u64, u64) = (19, 20);
 
 /// Feed one stats poll's blocks-in-use and the device range's blocks. Cheap arithmetic;
 /// a transition writes the pinned flag and logs a ledger line.
-pub(crate) fn poll_local(used: u64, cap: u64) {
+pub(crate) fn poll_local(used: u64, cap: u64, slots: u64, slot_block_gib: f64) {
     if cap == 0 || !active() {
         // No device range, or no slot state at all (the cache off): nothing to idle.
         return;
@@ -1307,6 +1312,16 @@ pub(crate) fn poll_local(used: u64, cap: u64) {
     let mut st = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
     st.used = used;
     st.cap = cap;
+    // G4's idle number, held on the ledger so every transition line carries it: the slot
+    // pool's committed GiB while the cache is live and serving nothing. Released pool = 0
+    // (the bytes are gone, not idle); bypass keeps them and pages nothing = fully idle.
+    st.slots_idle_gib = if st.dormant {
+        0.0
+    } else if st.local_on || st.bypass_on {
+        slots as f64 * slot_block_gib
+    } else {
+        0.0
+    };
     let want = local_want(st.local_on, used, cap);
     if want == st.local_on {
         return;

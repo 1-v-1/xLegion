@@ -7922,6 +7922,8 @@ impl Worker {
                 crate::model::qwen4::slot_cache::poll_local(
                     s.kv_blocks_used as u64,
                     self.exec.kv_device_blocks() as u64,
+                    self.exec.kv_slot_blocks() as u64,
+                    self.exec.kv_slot_block_bytes() as f64 / (1u64 << 30) as f64,
                 );
                 // §4.10.28: the prefill-period lending - a long prefill with decode idle
                 // releases the slot pool's VRAM; decode returning takes it back.

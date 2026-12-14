@@ -713,6 +713,8 @@ pub struct Executor {
     /// §4.10). With it on, each stage's pool registers its state on the next
     /// [`Self::resize_kv`].
     kv_slots: usize,
+    /// Bytes one slot-pool block costs across every segment (set where `register` is).
+    kv_slot_block_bytes: usize,
     /// The sequence count the slot cache sizes its table-cell mark array for.
     kv_slots_seqs: usize,
     /// The checkpoint's indexer `top_k` and the largest per-step prompt token count,
@@ -1079,6 +1081,7 @@ impl Executor {
             mtp_spare: None,
             max_seq_blocks: kv_blocks.max(1),
             kv_slots: 0,
+            kv_slot_block_bytes: 0,
             kv_slots_seqs: 0,
             kv_slots_top_k: 0,
             kv_slots_prompt_tokens: 0,
@@ -1490,6 +1493,7 @@ impl Executor {
                         });
                     }
                 }
+                self.kv_slot_block_bytes = segs.iter().map(|x| x.bytes).sum();
                 crate::model::qwen4::slot_cache::register(
                     t.device,
                     self.kv_slots,
@@ -2436,6 +2440,12 @@ impl Executor {
     }
 
     /// Blocks per sequence slot of the KV pools (see [`Self::set_kv_slot_blocks`]).
+    /// Bytes one block of the slot pool costs across every segment (§4.10.33: the ledger
+    /// line's idle number is in GiB, and the split is the one `register` was given).
+    pub fn kv_slot_block_bytes(&self) -> usize {
+        self.kv_slot_block_bytes
+    }
+
     pub fn kv_slot_blocks(&self) -> usize {
         self.kv_slot_blocks
     }

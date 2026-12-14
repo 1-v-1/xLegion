@@ -570,6 +570,14 @@ local_only、bypass、slot_pool_released——"每 regime 报三个数"从此是
   （pinned+mapped）；前缀缓存/warm/kept 块（R2 的顺序与 R4b 的迁回与它交互）；ledger（R4a）；
   迁移（R4b）；census（R5）。
 
+### 4.10.33 账本行带 idle 数（G4 的读数补齐，2026-12-14）
+
+G4 的验收是"每 regime 报三个数、idle 阈值制"。账本行（§4.10.29）此前带的是状态位与
+blocks/served；现在加 `slots_idle_gib`：槽池在"活着但没活干"（local-only 或 bypass）期间
+承诺着的 GiB；dormant（让渡）期间为 0——字节不在了，不叫 idle。`exec.kv_slot_block_bytes()`
+（register 时求和的每块字节）供 worker 换算。判据从此在日志里：`slots_idle_gib` 持续高于
+阈值 = G4 没满足；为 0 或低于阈值 = 满足。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，
