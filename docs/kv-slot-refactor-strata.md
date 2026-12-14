@@ -124,7 +124,7 @@ greedy 逐字节对拍。
 四条不变量对应的机制：G1 = R1 的写时镜像 + verify 改职；G2 = R2 顺序 + R2b 迁回 + R5 定容；
 G3 = host tier 原样（pinned+mapped，ledger 不碰它）；G4 = R3 让渡 + R4a 账本行。
 
-**还欠的验收**（用户 Linux 机）：`cargo test --lib qwen4::slot_cache`（13 用例）、整机构建、
+**还欠的验收**（用户 Linux 机）：`cargo test --lib qwen4::slot_cache`（15 用例）、整机构建、
 700K 复跑 kind=6 回 0、bench 三格、greedy 对关窗逐字节一致、census/账本行读数抽查。
 
 ## 8. 开放问题

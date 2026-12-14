@@ -461,6 +461,29 @@ mod tests {
         );
     }
 
+    /// §4.10.29/4.10.23: the local-only hysteresis, tested as the rule: on holds below
+    /// the exit mark, off takes hold at the enter mark, between the marks nothing moves.
+    /// The 700K log's flip-flop (60% load reading as both "turn on" and "turn off") is
+    /// the regression this test exists for.
+    #[test]
+    fn local_only_holds_between_the_marks() {
+        let cap = 1000u64;
+        // 60% of the device range: both sides agree the cache should idle.
+        assert!(local_want(true, cap * 6 / 10, cap), "on holds at 60%");
+        assert!(local_want(false, cap * 6 / 10, cap), "off enters at 60%");
+        // 96%: both sides agree it should page.
+        assert!(!local_want(true, cap * 96 / 100, cap), "on exits at 96%");
+        assert!(!local_want(false, cap * 96 / 100, cap), "off stays off at 96%");
+        // Between the marks (90%..95%) the state holds: whichever side is on, it stays.
+        for pct in [90u64, 92, 95] {
+            let used = cap * pct / 100;
+            assert!(local_want(true, used, cap), "on holds at {pct}%");
+            assert!(local_want(false, used, cap) == (pct <= 90), "off moves only at the enter mark ({pct}%)");
+        }
+        // The enter mark sits below the exit mark, or the marks would contradict.
+        assert!(LOCAL_ENTER.1 * LOCAL_EXIT.0 < LOCAL_EXIT.1 * LOCAL_ENTER.0);
+    }
+
     /// §4.10.24: with the whole pool host-backed (`hbm = 0`, mode 1's layout), every
     /// selection is a first touch - nothing is "already device memory", so every block
     /// the step selects is claimed: the resolve's claim is the only way in.
@@ -1255,6 +1278,18 @@ pub(crate) fn bypassed() -> bool {
     LEDGER.lock().map_or(false, |st| st.bypass_on)
 }
 
+/// The local-only hysteresis as a pure predicate, so the rule the 700K log disproved
+/// (the on-side asking the off-side's question, flipping every poll at 60% load) has a
+/// test of its own: on holds until the exit mark, off takes hold at the enter mark, and
+/// between the two marks the state does not move.
+fn local_want(on: bool, used: u64, cap: u64) -> bool {
+    if on {
+        used * LOCAL_EXIT.1 < cap * LOCAL_EXIT.0
+    } else {
+        used * LOCAL_ENTER.1 <= cap * LOCAL_ENTER.0
+    }
+}
+
 /// §4.10.23: local-only mode - the slot cache idles while every block in use fits the
 /// device range (the mode-0 shape on the same pool: the attention reads canonical blocks
 /// locally and the cache has nothing to claim). Hysteresis so a load hovering at the
@@ -1272,15 +1307,7 @@ pub(crate) fn poll_local(used: u64, cap: u64) {
     let mut st = LEDGER.lock().unwrap_or_else(|e| e.into_inner());
     st.used = used;
     st.cap = cap;
-    let want = if st.local_on {
-        // Stay on until the load grows past the exit mark; between the two marks the
-        // state holds. (The first cut asked the on-side the wrong question - "is the
-        // load above the exit mark" - which read a 60% load as both "turn on" and
-        // "turn off" and flipped every poll.)
-        used * LOCAL_EXIT.1 < cap * LOCAL_EXIT.0
-    } else {
-        used * LOCAL_ENTER.1 <= cap * LOCAL_ENTER.0
-    };
+    let want = local_want(st.local_on, used, cap);
     if want == st.local_on {
         return;
     }
