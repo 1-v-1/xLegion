@@ -198,7 +198,6 @@ impl SlotState {
         let cap = sel_nb1.saturating_sub(1);
         debug_assert_eq!(sel_nb1, cap + 1);
         self.epoch = self.epoch.wrapping_add(1);
-        let epoch = self.epoch;
         let mut held = vec![false; self.w];
 
         // 1. Mark the blocks this step writes. A written block stamps its write epoch
@@ -1336,6 +1335,23 @@ pub(crate) fn poll_lend(prefill_busy: bool, decode_busy: bool) {
     }
 }
 
+/// §4.10.30: queue `pairs` (old block -> new block) as whole-block copies over every
+/// segment, on the default stream. No state needed beyond the registration's segment
+/// tables; a device with none registers nothing and the call is a no-op there.
+pub(crate) fn copy_pairs(dev: usize, pairs: &[(u32, u32)]) {
+    #[cfg(feature = "cuda")]
+    {
+        let p: Vec<[i32; 2]> = pairs
+            .iter()
+            .map(|&(o, n)| [o as i32, n as i32])
+            .collect();
+        // SAFETY: plain C; the pair list outlives the call.
+        unsafe { legion_kv_slots_copy_pairs(dev as i32, p.as_ptr() as *const [i32; 2], p.len() as i32) };
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (dev, pairs);
+}
+
 #[cfg(feature = "cuda")]
 fn set_dormant(on: bool) {
     // SAFETY: plain C; the next launch reads the state's fields.
@@ -1639,6 +1655,9 @@ unsafe extern "C" {
     /// Local-only mode (§4.10.23): a pinned write every state's ring; the next resolve
     /// launch reads it and idles the walk, the marks and the clock while it holds.
     fn legion_kv_slots_set_local_only(on: i32);
+    /// §4.10.30: the migration's block-to-block copies over every segment, queued from a
+    /// host pair list on the default stream (blocking: it orders with the step launches).
+    fn legion_kv_slots_copy_pairs(dev: i32, pairs: *const [i32; 2], n: i32);
     /// §4.10.28: release the slot pool's VRAM (all devices) while a long prefill runs and
     /// the cache would sit idle; `acquire` takes it back when decode returns.
     fn legion_kv_slots_release(all: i32);

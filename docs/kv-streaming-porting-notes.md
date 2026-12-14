@@ -515,6 +515,20 @@ local_only、bypass、slot_pool_released——"每 regime 报三个数"从此是
 未做（记在案）：活块 host→device 迁回（R4b，chunk/块粒度的拷贝加表重写）；旗标降级为
 上下限在 R5。
 
+### 4.10.30 活块迁回：设备段空出来时把在用的块搬回家（R4b，2026-12-14）
+
+重构 R2 的第二半（[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md) T3）：设备段会因为
+会话结束、R2 的冷 kept 驱逐而空出来，而在用的块可能还住在 host 层。现在每个 stats 轮询
+看一眼：设备段空闲 > 0 时，从 host 层取"单一所有者（ref_count == 1）且被活会话的块表引用"
+的块，`allocate` 一个设备段块号、整块拷贝（`copy_pairs`：全段、旧号→新号、默认流排队，
+下一个 step 的发射排在它后面）、改写每条会话块表里的旧号、`decref` 旧块（释放环顺带清掉
+它的槽映射）。每轮上限 256 块，且只动单一所有者的块——radix 共享块要等节点重写，是后一刀。
+
+- `force` 字段让迁移拷贝在 dormant（槽池让渡）期间照跑：迁移搬的是池内块→块，与槽池无关。
+- 块号即住址（< fast 是显存物理、≥ fast 是 host 物理），所以"迁回" = 拷贝 + 改表 + 放旧块，
+  不需要 VMM 重映射；VMM 那套留给真正的物理段伸缩。
+- 日志：debug 一行 migrated/free_fast。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

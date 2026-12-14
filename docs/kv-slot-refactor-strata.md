@@ -85,7 +85,8 @@ Strata：`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_q8.cu`、
 - **R1 = T1**：写时镜像 + 退役 epoch/pin/lazy + verify 改职。风险最高（写 kernel 逐字节），
   先做先验：模型镜像用例 + 700K 复跑。
 - **R2 = T3**：放置顺序（先驱逐冷 kept 再 spill）+ 活块迁回。验：碎片格 blocks% 上升。
-  状态：第一半（顺序）已落，§4.10.27；活块迁回归 R4 的账本（chunk 粒度 VMM 重映射）。
+  状态：两半都已落：顺序 §4.10.27；活块迁回 §4.10.30（拷贝 + 改表 + 放旧块，块号即住址，
+  不走 VMM 重映射；单一所有者块，共享块待 radix 重写）。
 - **R3 = T4**：prefill 让渡。验：200K 单发 prefill ≥ 现最佳。
   状态：已落（§4.10.28，整段释放/收回 + 滞回 + decode 并发不让）；"让给专家缓存"的
   分支未做（专家缓存在 prefill 期本来是出借方），记在案。

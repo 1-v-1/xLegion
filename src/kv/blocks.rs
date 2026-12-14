@@ -95,6 +95,12 @@ impl BlockPool {
         self.slot_blocks
     }
 
+    /// The device range's block count (`with_fast`'s `fast`): ids below it are device
+    /// memory's, ids at or above it are the host tier's (§4.10.30's migration reads it).
+    pub fn fast_blocks(&self) -> u32 {
+        self.fast
+    }
+
     /// Free blocks among the fast ones.
     pub fn free_fast_blocks(&self) -> u32 {
         self.free.len() as u32
@@ -315,6 +321,13 @@ impl BlockTable {
             blocks: blocks.to_vec(),
             num_tokens: blocks.len() as u32 * pool.block_size(),
         }
+    }
+
+    /// Re-point one entry at `b` (§4.10.30's migration rewrites a block's home; the
+    /// reference counts are the caller's book, this is the table's).
+    pub fn replace(&mut self, i: usize, b: BlockId) {
+        assert!(i < self.blocks.len(), "table index out of range");
+        self.blocks[i] = b;
     }
 
     pub fn blocks(&self) -> &[BlockId] {

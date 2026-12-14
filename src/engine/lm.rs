@@ -7895,6 +7895,9 @@ impl Worker {
                         .any(|seq| seq.prompt.len() - seq.n_past >= 2048),
                     !decoding.is_empty(),
                 );
+                // §4.10.30: bring live blocks home while the device range has room.
+                let n_stages = self.exec.n_stages();
+                Self::migrate_live_blocks(&mut self.pool, n_stages, &mut decoding, &mut prefilling);
                 if let Some((w, c)) = slot_stats {
                     s.kv_slot_window = w;
                     s.kv_slot_hits = c.hits;
@@ -8333,6 +8336,79 @@ impl Worker {
             );
         }
         freed
+    }
+
+    /// §4.10.30 (R4b): bring live blocks home. The device range can free up (a session
+    /// ended, cold kept blocks evicted by R2's order) while live sessions still hold
+    /// their blocks in the host tier - copy them home, re-point the tables, free the old
+    /// blocks. Bounded per poll and to single-owner blocks (`ref_count == 1`): shared
+    /// blocks wait for a radix rewrite, a later cut's problem. The copies run on the
+    /// default stream, so the next step's launches order behind them.
+    fn migrate_live_blocks(
+        pool: &mut BlockPool,
+        n_stages: usize,
+        decoding: &mut [Seq],
+        prefilling: &mut [Seq],
+    ) -> usize {
+        const BOUND: usize = 256;
+        let free_fast = pool.free_fast_blocks() as usize;
+        if free_fast == 0 {
+            return 0;
+        }
+        let fast = pool.fast_blocks() as usize;
+        let mut live: Vec<u32> = Vec::new();
+        for seq in decoding.iter().chain(prefilling.iter()) {
+            live.extend(seq.table.blocks().iter().map(|b| b.0));
+        }
+        live.sort_unstable();
+        live.dedup();
+        let candidates: Vec<u32> = pool
+            .slow_used()
+            .into_iter()
+            .filter(|b| *b >= fast as u32)
+            .filter(|b| pool.ref_count(crate::kv::BlockId(*b)) == 1)
+            .filter(|b| live.binary_search(b).is_ok())
+            .take(BOUND.min(free_fast))
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for &old in &candidates {
+            let Some(new) = pool.allocate() else { break };
+            if new.0 as usize >= fast {
+                // The fast list ran dry mid-loop: hand the block back and stop.
+                pool.decref(new);
+                break;
+            }
+            pairs.push((old, new.0));
+        }
+        if pairs.is_empty() {
+            return 0;
+        }
+        for dev in 0..n_stages {
+            crate::model::qwen4::slot_cache::copy_pairs(dev, &pairs);
+        }
+        for &(old, new) in &pairs {
+            let old_id = crate::kv::BlockId(old);
+            let new_id = crate::kv::BlockId(new);
+            for seq in decoding.iter_mut().chain(prefilling.iter_mut()) {
+                let n = seq.table.blocks().len();
+                for i in 0..n {
+                    if seq.table.blocks()[i].0 == old {
+                        seq.table.replace(i, new_id);
+                    }
+                }
+            }
+            // The copy is queued; the old block's last owner is gone.
+            pool.decref(old_id);
+        }
+        tracing::debug!(
+            migrated = pairs.len(),
+            free_fast,
+            "kv pool: live blocks copied home from the host tier"
+        );
+        pairs.len()
     }
 
     fn evict_warm(&mut self) -> bool {

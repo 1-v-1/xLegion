@@ -132,6 +132,7 @@ struct Slots {
     int seg_from = 0;                  // the copy kernel's segment window, set per launch
     int seg_to = 0;
     int dormant = 0;                   // §4.10.28: the pool's VRAM is released; every kernel idles
+    int force = 0;                     // §4.10.30: the migration's copies run even when dormant
     int n_segs = 0;
     int copy_max = 0;          // the claim list's cap (the caller bounds it per graph)
     long long copy_stride = 0; // bytes one copy CTA moves per segment
@@ -490,7 +491,9 @@ __device__ __forceinline__ bool seg_differs(const Seg& sg, long long a, long lon
 /// layer's K and V (§4.10.26). `count` and `list` name the queue this launch serves.
 __global__ void copy_kernel(Slots s, const int32_t* __restrict__ count,
                             const int2* __restrict__ list) {
-    if (s.dormant != 0) return;  // §4.10.28
+    // §4.10.28 idles the copy with the pool; §4.10.30's migration copies block to block
+    // inside the pool and runs even while the slot pool is released.
+    if (s.dormant != 0 && s.force == 0) return;
     const int c = blockIdx.y;
     const int nc = *count;
     if (c < nc) {
@@ -754,6 +757,24 @@ int legion_kv_slots_read(int dev, unsigned long long* ctl) {
 void legion_kv_slots_set_bypass(int on) {
     std::lock_guard<std::mutex> lock(g_mu);
     for (auto& kv : g_slots) kv.second.ring->bypass = on ? 1 : 0;
+}
+
+/// §4.10.30: the migration's block-to-block copies - every segment, over the whole pool -
+/// queued from a host pair list while the worker holds the pool between steps.
+void legion_kv_slots_copy_pairs(int dev, const int2* pairs, int n, void* stream) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const auto it = g_slots.find(dev);
+    if (it == g_slots.end()) return;
+    Slots& s = it->second;
+    if (n <= 0 || n > s.copy_max) return;
+    s.seg_from = 0;
+    s.seg_to = s.n_segs;
+    s.force = 1;
+    cudaMemcpy(s.mirror_list, pairs, n * sizeof(int2), cudaMemcpyHostToDevice);
+    cudaMemcpy(s.mirror_count, &n, 4, cudaMemcpyHostToDevice);
+    copy_kernel<<<dim3(s.copy_chunks, n), 128, 0, (cudaStream_t)stream>>>(
+        s, s.mirror_count, s.mirror_list);
+    s.force = 0;
 }
 
 /// §4.10.28: release the slot pool's VRAM while a long prefill runs and the cache would
