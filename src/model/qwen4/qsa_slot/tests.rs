@@ -1,6 +1,9 @@
 //! The CPU resolve and the cell map against hand-built steps (docs/kv-slot-cache.md §4.4-4.5):
 //! the map's invariants (+1 bias, stamps, counters) and the copies' bytes. The rigs are local
-//! to each test, as the attention tests' are: every tensor borrows its `Context`.
+//! to each test, as the attention tests' are: every tensor borrows its `Context`, and a
+//! Context's memory is handed out by one `alloc_graph` — so every test allocates first and
+//! fills after, and a multi-phase test computes one graph several times (the attention tests'
+//! `rerun` pattern), refilling between runs.
 
 use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
@@ -28,7 +31,7 @@ fn the_readers_derive_the_pool_size_from_the_tensors() {
     // `pool_and_slots` is how the ops learn the pool's block count at graph time (the CUDA
     // side does the same arithmetic): the map's length carries two block-sized arrays, so
     // the derivation has to invert them exactly (a regression here mis-places every map
-    // array but `slot_of_block`).
+    // array but `slot_of_block`). No memory is touched: shapes only.
     let ctx = Context::new(8, 8);
     let (nb, ns) = (8, 4);
     let map = ctx
@@ -53,14 +56,6 @@ fn resolve_places_misses_and_copies() {
     let v = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
     let sel = input(types::I32, &[5, 1]);
     let table = input(types::I32, &[nb as i64, 1]);
-    let (kdat, vdat) = pool_data(nb);
-    map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
-    k.set_f32(&kdat);
-    v.set_f32(&vdat);
-    table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
-    // One token selecting blocks 1 (twice — deduped), 3 and 5: three lookups, three blocks.
-    sel.set_i32(&[3, 66, 70, 200, 322]);
-
     let mut graph = ctx.new_graph(8);
     let node = ctx.external_with(
         &RESOLVE,
@@ -73,6 +68,14 @@ fn resolve_places_misses_and_copies() {
     let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
+
+    // One token selecting blocks 1 (twice — deduped), 3 and 5: three lookups, three blocks.
+    let (kdat, vdat) = pool_data(nb);
+    map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
+    k.set_f32(&kdat);
+    v.set_f32(&vdat);
+    table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
+    sel.set_i32(&[3, 66, 70, 200, 322]);
     backend.compute(&graph).unwrap();
     let got = map.to_i32();
 
@@ -147,32 +150,31 @@ fn resolve_stamps_hits_on_the_next_epoch() {
     let v = input(types::F16, &[ROW, (nb * KV_BLOCK) as i64]);
     let sel = input(types::I32, &[5, 1]);
     let table = input(types::I32, &[nb as i64, 1]);
+    let mut graph = ctx.new_graph(8);
+    let node = ctx.external_with(
+        &RESOLVE,
+        types::I32,
+        [1, 1, 1, 1],
+        &[map, sk, sv, k, v, sel, table],
+        &[nb as i32, ns as i32, 0],
+    );
+    graph.expand(node);
+    let mut backend = cpu();
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
     let (kdat, vdat) = pool_data(nb);
     map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
     k.set_f32(&kdat);
     v.set_f32(&vdat);
     table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
 
-    let mut backend = cpu();
-    let sel_t = sel;
+    // One graph, several runs: blocks 1 and 3, then the same blocks again — hits keep their
+    // slots and take the new epoch.
     let mut run = |rows: &[i32]| {
-        sel_t.set_i32(rows);
-        let mut graph = ctx.new_graph(8);
-        let node = ctx.external_with(
-            &RESOLVE,
-            types::I32,
-            [1, 1, 1, 1],
-            &[map, sk, sv, k, v, sel_t, table],
-            &[nb as i32, ns as i32, 0],
-        );
-        graph.expand(node);
-        ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
-            .unwrap();
+        sel.set_i32(rows);
         backend.compute(&graph).unwrap();
         map.to_i32()
     };
-
-    // Blocks 1 and 3, then the same blocks again: hits keep their slots, take the new epoch.
     let first = run(&[2, 66, 200, -1, -1]);
     let b1 = first[m.slot_of_block + 1];
     let b3 = first[m.slot_of_block + 3];
@@ -200,80 +202,67 @@ fn resolve_reloads_a_dirtied_block() {
     let table = input(types::I32, &[nb as i64, 1]);
     let cells = [66i32, 70];
     let cells_t = input(types::I32, &[cells.len() as i64]);
+
+    // One graph of both ops: the resolve, then the write-through's cell map. The map node
+    // takes the resolve's output as an (unused) input so the graph runs them in that order —
+    // a step's mirror follows its write, and the next step's resolve follows that.
+    let resolve = ctx.external_with(
+        &RESOLVE,
+        types::I32,
+        [1, 1, 1, 1],
+        &[map, sk, sv, k, v, sel, table],
+        &[nb as i32, ns as i32, 0],
+    );
+    let mark = ctx.external_with(
+        &SLOT_CELLS,
+        types::I32,
+        [cells.len() as i64, 1, 1, 1],
+        &[cells_t, map, resolve],
+        &[nb as i32, ns as i32],
+    );
+    let mut graph = ctx.new_graph(8);
+    graph.expand(resolve);
+    graph.expand(mark);
+    let mut backend = cpu();
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+
+    // The first run loads block 1 (generation 1); the mark then dirties it, as a step's
+    // write-through does.
     let (kdat, vdat) = pool_data(nb);
     map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
     k.set_f32(&kdat);
     v.set_f32(&vdat);
     table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
     cells_t.set_i32(&cells);
-
-    let mut backend = cpu();
-    let mut compute = |graph_nodes: Vec<Tensor<'_>>| {
-        let mut graph = ctx.new_graph(8);
-        for t in graph_nodes {
-            graph.expand(t);
-        }
-        ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
-            .unwrap();
-        backend.compute(&graph).unwrap();
-    };
-    let resolve_node = |rows: &[i32]| {
-        sel.set_i32(rows);
-        ctx.external_with(
-            &RESOLVE,
-            types::I32,
-            [1, 1, 1, 1],
-            &[map, sk, sv, k, v, sel, table],
-            &[nb as i32, ns as i32, 0],
-        )
-    };
-
-    // One resolve loads block 1 (generation 1 on its slot).
-    let first = {
-        compute(vec![resolve_node(&[1, 66, -1, -1, -1])]);
-        map.to_i32()
-    };
+    sel.set_i32(&[1, 66, -1, -1, -1]);
+    backend.compute(&graph).unwrap();
+    let first = map.to_i32();
     let sl = first[m.slot_of_block + 1];
     assert!((1..=ns as i32).contains(&sl), "block 1 placed: {sl}");
     assert_eq!(first[m.slot_gen + (sl - 1) as usize], 1);
-    assert_eq!(first[m.blk_dirty + 1], 0, "a load leaves the bit clear");
-
-    // The write-through marks the block: its cells land in the slot, the bit goes up.
-    compute(vec![ctx.external_with(
-        &SLOT_CELLS,
-        types::I32,
-        [cells.len() as i64, 1, 1, 1],
-        &[cells_t, map],
-        &[nb as i32, ns as i32],
-    )]);
-    assert_eq!(
-        map.to_i32()[m.blk_dirty + 1],
-        1,
-        "the mirror marked the block"
-    );
+    assert_eq!(first[m.blk_dirty + 1], 1, "the mark dirtied the block");
 
     // A new life writes different data under the same block number.
     let fresh: Vec<f32> = kdat.iter().map(|x| *x + 11.0).collect();
     k.set_f32(&fresh);
 
-    // The next resolve takes the block as a miss: the slot reloads every cell, so the block
+    // The next run takes the block as a miss: the slot reloads every cell, so the block
     // reads only its new life's data (docs §4.7-3).
-    let second = {
-        compute(vec![resolve_node(&[1, 66, -1, -1, -1])]);
-        map.to_i32()
-    };
-    assert_eq!(second[m.blk_dirty + 1], 0, "the reload cleared the bit");
+    backend.compute(&graph).unwrap();
+    let second = map.to_i32();
+    assert_eq!(second[m.blk_dirty + 1], 1, "the mark dirtied it again");
     assert_eq!(second[m.ctl], 2, "the epoch advanced");
+    let sl2 = second[m.slot_of_block + 1];
+    assert!(
+        (1..=ns as i32).contains(&sl2),
+        "block 1 placed again: {sl2}"
+    );
     let c = counters(&map, &m);
     assert_eq!(
         (c.stale, c.calls, c.misses, c.evicted),
         (1, 2, 2, 0),
         "the heal's reload counted; the freed slot was free, so nothing was evicted"
-    );
-    let sl2 = second[m.slot_of_block + 1];
-    assert!(
-        (1..=ns as i32).contains(&sl2),
-        "block 1 placed again: {sl2}"
     );
     let sk2 = sk.to_f32();
     for r in 0..ROW as usize {
@@ -297,11 +286,8 @@ fn slot_cells_map_residents_and_pad() {
     // Block 1 resident in slot 2; blocks 3 and 4 not.
     let mut mapdat = vec![0i32; MapLayout::len_with(nb, ns)];
     mapdat[1] = 3; // slot 2, +1-biased
-    map.set_i32(&mapdat);
     let cells = [66i32, 70, 200, 260, 999];
     let cells_t = input(types::I32, &[cells.len() as i64]);
-    cells_t.set_i32(&cells);
-
     let mut graph = ctx.new_graph(8);
     let node = ctx.external_with(
         &SLOT_CELLS,
@@ -314,6 +300,8 @@ fn slot_cells_map_residents_and_pad() {
     let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
+    map.set_i32(&mapdat);
+    cells_t.set_i32(&cells);
     backend.compute(&graph).unwrap();
     let pad = (ns * KV_BLOCK) as i32;
     assert_eq!(
