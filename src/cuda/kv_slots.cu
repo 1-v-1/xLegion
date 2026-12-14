@@ -89,6 +89,13 @@ constexpr int N_CTL = 7;
 constexpr long long DECAY_EVERY = 4096;
 constexpr int HOT_BAR = 8;
 
+/// The registration's segment table, host-side: `acquire` rebuilds the slot pool's
+/// segment bases from it after a release freed the old pool (§4.10.28).
+struct HostSegs {
+    std::vector<Seg> segs;
+};
+static std::map<int, HostSegs> g_host_segs;
+
 struct Slots {
     int dev = -1;
     long long w = 0, n_blocks = 0;
@@ -124,6 +131,7 @@ struct Slots {
     u32* seg_layer = nullptr;          // (n_segs/2) the global layer id of each K/V pair
     int seg_from = 0;                  // the copy kernel's segment window, set per launch
     int seg_to = 0;
+    int dormant = 0;                   // §4.10.28: the pool's VRAM is released; every kernel idles
     int n_segs = 0;
     int copy_max = 0;          // the claim list's cap (the caller bounds it per graph)
     long long copy_stride = 0; // bytes one copy CTA moves per segment
@@ -185,6 +193,7 @@ constexpr long long COPY_STRIDE = 64 * 1024;
 __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int32_t* __restrict__ tab,
                                long long tab_nb1, const int* __restrict__ pos, int rows, int n_tok,
                                int seqs, Slots s) {
+    if (s.dormant != 0) return;  // §4.10.28: the pool is released; nothing to resolve
     const int tid = threadIdx.x;
     const int nt = max(n_tok, 1);
     const int n_seqs = max(seqs, 1);
@@ -481,6 +490,7 @@ __device__ __forceinline__ bool seg_differs(const Seg& sg, long long a, long lon
 /// layer's K and V (§4.10.26). `count` and `list` name the queue this launch serves.
 __global__ void copy_kernel(Slots s, const int32_t* __restrict__ count,
                             const int2* __restrict__ list) {
+    if (s.dormant != 0) return;  // §4.10.28
     const int c = blockIdx.y;
     const int nc = *count;
     if (c < nc) {
@@ -520,6 +530,7 @@ __global__ void copy_kernel(Slots s, const int32_t* __restrict__ count,
 /// happened at all. A separate launch after the copy kernel, on the same stream: the check
 /// must not run beside the copies it checks (§4.10.21).
 __global__ void verify_kernel(Slots s) {
+    if (s.dormant != 0) return;  // §4.10.28
     const int vi = blockIdx.y;
     if (vi >= *s.verify_count) return;
     int3 p = s.verify_list[vi];
@@ -653,6 +664,7 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
         cudaMemcpy(s.segs, segs, n_segs * sizeof(Seg), cudaMemcpyHostToDevice);
         if (n_pairs > 0)
             cudaMemcpy(s.seg_layer, layers, n_pairs * 4, cudaMemcpyHostToDevice);
+        g_host_segs[dev].segs.assign(segs, segs + n_segs);
         std::lock_guard<std::mutex> lock(g_mu);
         Slots& into = g_slots[dev];
         // Drop the previous pool's entries by owner, not by re-reading its segments: `segs`
@@ -744,6 +756,49 @@ void legion_kv_slots_set_bypass(int on) {
     for (auto& kv : g_slots) kv.second.ring->bypass = on ? 1 : 0;
 }
 
+/// §4.10.28: release the slot pool's VRAM while a long prefill runs and the cache would
+/// sit idle - free the physical buffer, retire every mapping, mark the state dormant so
+/// every kernel idles. `all` releases every registered device.
+void legion_kv_slots_release(int all) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (auto& kv : g_slots) {
+        Slots& s = kv.second;
+        if (s.dormant) continue;
+        cudaFree(s.slot_pool);
+        s.slot_pool = nullptr;
+        cudaMemset(s.residency, 0xff, s.n_blocks * 4);
+        cudaMemset(s.refreshed_mark, 0, s.n_blocks * 4);
+        s.dormant = 1;
+    }
+}
+
+/// §4.10.28: take the slot pool's VRAM back when decode returns - re-allocate it, rebuild
+/// the segment bases from the registration's host-side table, wake the kernels.
+void legion_kv_slots_acquire(int all) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (auto& kv : g_slots) {
+        Slots& s = kv.second;
+        if (!s.dormant) continue;
+        auto it = g_host_segs.find(kv.first);
+        if (it == g_host_segs.end()) continue;
+        const std::vector<Seg>& hs = it->second.segs;
+        unsigned long long total = 0;
+        for (size_t i = 0; i < hs.size(); i++)
+            total += (unsigned long long) s.w * hs[i].bytes;
+        cudaMalloc(&s.slot_pool, total);
+        std::vector<Seg> sd(hs.size());
+        unsigned long long off = 0;
+        for (size_t i = 0; i < hs.size(); i++) {
+            sd[i].base = (uintptr_t)s.slot_pool + off;
+            sd[i].bytes = hs[i].bytes;
+            off += (unsigned long long) s.w * hs[i].bytes;
+        }
+        cudaMemcpy(s.slot_segs, sd.data(), sd.size() * sizeof(Seg), cudaMemcpyHostToDevice);
+        cudaMemset(s.residency, 0xff, s.n_blocks * 4);
+        s.dormant = 0;
+    }
+}
+
 /// Local-only mode (§4.10.23): a pinned write to every state's ring; the next resolve
 /// launch reads it and idles the walk, the marks and the clock while it holds.
 void legion_kv_slots_set_local_only(int on) {
@@ -758,6 +813,7 @@ void legion_kv_slots_set_local_only(int on) {
 /// that follows moves the bytes over the one layer's K and V segments.
 __global__ void mirror_walk_kernel(Slots s, const int32_t* __restrict__ cells,
                                    long long cells_nb1, int n_seqs, int n_tok) {
+    if (s.dormant != 0) return;  // §4.10.28
     const int tid = threadIdx.x;
     for (int i = tid; i < *s.mirror_count; i += blockDim.x) {
         int32_t b = s.mirror_list[i].x;

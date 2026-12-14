@@ -485,6 +485,20 @@ Strata 模式 1 的布局：正本全在 pinned + 映射的 host，显存只放�
 - **未做（记在案）**：活块 host→device 迁回（设备段空出来时把在用的 host 块搬回来）——
   它要 chunk 粒度的 VMM 重映射加拷贝，归 R4 的账本统一做；这一半只改顺序。
 
+### 4.10.28 prefill 期槽池让渡（R3，2026-12-14）
+
+重构 R3（[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md) T4）：长 prefill 且 decode
+空闲时，槽池的显存整段让出——`legion_kv_slots_release` 释放物理缓冲、`residency` 全清、
+状态标 `dormant`，resolve/copy/verify/mirror 四个 kernel 各加一行早退；decode 回来
+`acquire` 重新 cudaMalloc 并按注册期的 host 侧段表重建槽基址。
+
+- 副本是可弃的：写时镜像按需重填、claim 重拷，让渡不丢任何"必须留着"的字节。
+- 滞回：两侧各连续 3 个 stats 轮询才动；**decode 并发时不让**（缓存还在干活）。
+- 触发在 worker 的 stats 轮询：`prefill_busy = 任一 prefilling 序列剩余 ≥ 2048`、
+  `decode_busy = decoding 非空`，喂 `poll_lend`。两次转换各打一条 info。
+- 与 local-only 的关系：local-only 是"缓存有事但不用做"（空转），让渡是"缓存整段没活干"
+  （释放）。两者互不覆盖：dormant 期间 local-only 的读退路径也无副本可错。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

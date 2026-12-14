@@ -1270,6 +1270,65 @@ pub(crate) fn poll_local(used: u64, cap: u64) {
     );
 }
 
+/// §4.10.28: the prefill-period lending. A long prefill with no decode in flight leaves
+/// the slot pool's VRAM idle - the copies serve nothing and the physical bytes serve
+/// nothing - so release them (the copies are discardable: the write-time mirror refills
+/// on demand, claims re-copy). Decode returning takes the pool back. Three consecutive
+/// polls on each side, and only with decode idle: a concurrent decode keeps the cache.
+const LEND_POLLS: u32 = 3;
+
+static LEND: std::sync::Mutex<(bool, u32)> = std::sync::Mutex::new((false, 0));
+
+/// Feed one stats poll's phase counts. Cheap arithmetic; a transition logs once.
+pub(crate) fn poll_lend(prefill_busy: bool, decode_busy: bool) {
+    if !active() {
+        return;
+    }
+    let mut st = LEND.lock().unwrap_or_else(|e| e.into_inner());
+    if st.0 {
+        if decode_busy {
+            st.1 += 1;
+            if st.1 >= LEND_POLLS {
+                st.1 = 0;
+                st.0 = false;
+                set_dormant(false);
+                tracing::info!("kv slot cache: decode returned - the slot pool's VRAM is back");
+            }
+        } else {
+            st.1 = 0;
+        }
+        return;
+    }
+    if prefill_busy && !decode_busy {
+        st.1 += 1;
+        if st.1 >= LEND_POLLS {
+            st.1 = 0;
+            st.0 = true;
+            set_dormant(true);
+            tracing::info!(
+                "kv slot cache: long prefill with decode idle - the slot pool's VRAM is                  released until decode returns"
+            );
+        }
+    } else {
+        st.1 = 0;
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn set_dormant(on: bool) {
+    // SAFETY: plain C; the next launch reads the state's fields.
+    unsafe {
+        if on {
+            legion_kv_slots_release(1);
+        } else {
+            legion_kv_slots_acquire(1);
+        }
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn set_dormant(_on: bool) {}
+
 #[cfg(feature = "cuda")]
 fn set_local_only(on: bool) {
     // SAFETY: plain C; a pinned write the next resolve launch reads.
@@ -1558,6 +1617,10 @@ unsafe extern "C" {
     /// Local-only mode (§4.10.23): a pinned write every state's ring; the next resolve
     /// launch reads it and idles the walk, the marks and the clock while it holds.
     fn legion_kv_slots_set_local_only(on: i32);
+    /// §4.10.28: release the slot pool's VRAM (all devices) while a long prefill runs and
+    /// the cache would sit idle; `acquire` takes it back when decode returns.
+    fn legion_kv_slots_release(all: i32);
+    fn legion_kv_slots_acquire(all: i32);
     /// A device's live hot-block count (the resolve's decaying per-block heat, the number
     /// above the bar, mirrored every decay period). Pinned read, no CUDA call.
     fn legion_kv_slots_hot(dev: i32) -> u64;

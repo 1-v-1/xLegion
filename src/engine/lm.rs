@@ -7887,6 +7887,14 @@ impl Worker {
                     s.kv_blocks_used as u64,
                     self.exec.kv_device_blocks() as u64,
                 );
+                // §4.10.28: the prefill-period lending - a long prefill with decode idle
+                // releases the slot pool's VRAM; decode returning takes it back.
+                crate::model::qwen4::slot_cache::poll_lend(
+                    prefilling
+                        .iter()
+                        .any(|seq| seq.prompt.len() - seq.n_past >= 2048),
+                    !decoding.is_empty(),
+                );
                 if let Some((w, c)) = slot_stats {
                     s.kv_slot_window = w;
                     s.kv_slot_hits = c.hits;
