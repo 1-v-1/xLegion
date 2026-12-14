@@ -1472,7 +1472,9 @@ impl Executor {
                     continue;
                 }
                 let mut segs: Vec<crate::model::qwen4::slot_cache::Seg> = Vec::new();
+                let mut layers: Vec<u32> = Vec::new();
                 for il in KvPool::attention_layers(&self.model.hp, s.layers.clone()) {
+                    layers.push(il as u32);
                     // Rings are their own VRAM pools (not tiered, not block-addressed):
                     // only the full-attention caches the host tier covers are copied.
                     if s.kv.is_ring(il) {
@@ -1498,6 +1500,7 @@ impl Executor {
                     self.kv_slots_seqs,
                     self.kv_slots_top_k,
                     self.kv_slots_prompt_tokens,
+                    &layers,
                 );
                 // The drafter's cache runs on the last stage's GPU (`new_tiered(&[n_layer])`
                 // above) and reaches the same hook. Record it as deliberately unwindowed:

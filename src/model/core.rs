@@ -4990,6 +4990,15 @@ impl Model {
             let eps = hp.rms_eps;
             let node = norm_rope::kv_append(ctx, k, w, pos, v, kc, vc, cells, eps, &rope);
             pass.graph.borrow_mut().expand(node);
+            // §4.10.26: the write-time mirror - the slot copies of the blocks just
+            // written are refreshed over the writer's own cells, after the write.
+            if let Some(dev) = k.cuda_device() {
+                if let Some(m) = crate::model::qwen4::slot_cache::mirror_node(
+                    ctx, cells, dev as usize, il,
+                ) {
+                    pass.graph.borrow_mut().expand(m);
+                }
+            }
             return Ok(None);
         }
         // The cache writes and ggml's norm chain read contiguous rows.
@@ -5003,6 +5012,14 @@ impl Model {
         let k = self.norm_rope(ctx, k, w, pos);
         pass.kv
             .write(ctx, &mut pass.graph.borrow_mut(), il, k, v, cells);
+        // §4.10.26: the write-time mirror (see the fused path above).
+        if let Some(dev) = k.cuda_device() {
+            if let Some(m) = crate::model::qwen4::slot_cache::mirror_node(
+                ctx, cells, dev as usize, il,
+            ) {
+                pass.graph.borrow_mut().expand(m);
+            }
+        }
         Ok(Some((k, v)))
     }
 

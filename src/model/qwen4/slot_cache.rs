@@ -80,20 +80,9 @@ pub struct SlotState {
     pub slot_ref: Vec<u8>,
     /// The clock hand.
     pub hand: usize,
-    /// This resolve's epoch, one per call (the kernel's `meta[1]`): the pin stamps and the
-    /// victims' "written in this step or the last one" test count with it.
+    /// This resolve's epoch, one per call (the kernel's `meta[1]`): the victims'
+    /// "read this step" test counts with it.
     pub epoch: u32,
-    /// slot -> the epoch that last wrote the slot's block's bytes *by a write* (the
-    /// write-through refresh, or a claim of a block this step writes). A slot whose pin is
-    /// this epoch or the one before is a growing block's: the clock leaves it alone (§4.10.19).
-    pub pin_epoch: Vec<u32>,
-    /// block -> the epoch that last wrote the block's bytes by a step's write (§4.10.20's
-    /// lazy write-through). 0: never written since the state was built.
-    pub written_epoch: Vec<u32>,
-    /// slot -> the epoch the slot's bytes were last copied at (0: never copied). A block
-    /// whose `written_epoch` is newer than its slot's copy is stale: the walk queues the
-    /// refresh where the block is read, not where it is written.
-    pub copied_epoch: Vec<u32>,
     /// Counters carried on the device `ctl` beside the arrays (hit/miss/evict/protect/
     /// overflow, cumulative; read back by the reporter, the Phase 0 pattern).
     pub ctl: SlotCtl,
@@ -139,9 +128,6 @@ impl SlotState {
             slot_ref: vec![0; w],
             hand: 0,
             epoch: 0,
-            pin_epoch: vec![0; w],
-            written_epoch: vec![0; n_blocks],
-            copied_epoch: vec![0; w],
             ctl: SlotCtl::default(),
         }
     }
@@ -149,6 +135,38 @@ impl SlotState {
     /// §4.10.6: the blocks freed since last step lose their slots. The slot's bytes stay
     /// (harmless), only the mapping dies — a re-allocated id re-claims (and re-copies)
     /// before anything reads it.
+    /// §4.10.26: the write-time mirror's list - every block the writer's cells name that
+    /// is resident, once each, with the slot holding it. The copy kernel moves those bytes
+    /// canonical -> slot after the write op, so a slot never holds stale bytes and the
+    /// walk's hits need no freshness protocol.
+    pub fn mirror_step(
+        &self,
+        cells: &[i32],
+        cells_nb1: usize,
+        n_seqs: usize,
+        n_tok: usize,
+    ) -> Vec<(u32, u32)> {
+        let mut seen = vec![false; self.n_blocks];
+        let mut out = Vec::new();
+        for sq in 0..n_seqs {
+            for t in 0..n_tok {
+                let Some(&e) = cells.get(sq * cells_nb1 + t) else {
+                    continue;
+                };
+                let b = e as usize;
+                if b >= self.n_blocks || seen[b] {
+                    continue;
+                }
+                seen[b] = true;
+                let v = self.residency[b];
+                if v >= 0 {
+                    out.push((b as u32, v as u32));
+                }
+            }
+        }
+        out
+    }
+
     pub fn drain_released(&mut self, released: &[u32]) {
         for &b in released {
             if let Some(r) = self.residency.get_mut(b as usize) {
@@ -203,13 +221,9 @@ impl SlotState {
                 if std::mem::replace(&mut protected[b], true) {
                     continue;
                 }
-                self.written_epoch[b] = epoch;
-                let r = self.residency[b];
-                if r >= 0 {
-                    // A block this step writes is a growing one: its slot is pinned for
-                    // this step and the next (§4.10.19).
-                    self.pin_epoch[r as usize] = epoch;
-                }
+                // §4.10.26: the write-time mirror (mirror_step, over the writer's own
+                // cells, after the write op) keeps the slot copies fresh; this phase only
+                // records which blocks the step writes, for the walk's counters.
             }
         }
 
@@ -219,7 +233,6 @@ impl SlotState {
         // host-backed miss claims one.
         let mut claim: Vec<usize> = Vec::new();
         let mut claiming = vec![false; self.n_blocks];
-        let mut lazy: Vec<(u32, u32)> = Vec::new();
         // A prompt step does not page (see the kernel for the reasoning: it is the
         // bandwidth-bound phase, its selections are consumed inside the prompt, and a
         // 3072-token stride would rewrite the window with rows decode never asks for again).
@@ -250,17 +263,11 @@ impl SlotState {
                 last_blk = b;
                 let v = self.residency[b];
                 if v >= 0 {
-                    // Served from the slot: stale only when a write has not reached it yet
-                    // (§4.10.20). Unsigned arithmetic keeps the epoch wrap a small difference.
-                    let w = self.written_epoch[b];
-                    let d = w.wrapping_sub(self.copied_epoch[v as usize]);
-                    let stale = w != 0 && d != 0 && d < 0x8000_0000;
+                    // Served from the slot: the write-time mirror (§4.10.26) keeps a
+                    // resident slot equal to the authority, so a hit needs no freshness
+                    // test - verify's job is to prove the mirror landed.
                     held[v as usize] = true;
                     self.slot_ref[v as usize] = 1;
-                    if stale {
-                        self.copied_epoch[v as usize] = epoch;
-                        lazy.push((b as u32, v as u32));
-                    }
                     self.ctl.hits += 1;
                     continue;
                 }
@@ -281,10 +288,6 @@ impl SlotState {
             }
         }
 
-        // The lazy refreshes lead the copy list (as the eager ones did): the claims below
-        // can never drop one - a refreshed slot is held by this step's epoch anyway.
-        copies.append(&mut lazy);
-
         // 3. Victims: second chance, never a slot this step reads (its copy is queued, or its
         // attention is about to ask for it) or already handed out. A window with nothing
         // freeable leaves the miss uncached: correct, counted, and no stall.
@@ -298,14 +301,6 @@ impl SlotState {
                     continue;
                 }
                 if held[v] {
-                    continue;
-                }
-                // Pinned (§4.10.19): this slot's block was written in this step or the one
-                // before - a growing tail block, which every later step selects again. The
-                // grace is one step: when the block stops growing, the pin leaves with it.
-                if self.pin_epoch[v] != 0
-                    && self.epoch.wrapping_sub(self.pin_epoch[v]) <= 1
-                {
                     continue;
                 }
                 if let Some(old) = self.slot_block[v].checked_sub(1) {
@@ -326,14 +321,10 @@ impl SlotState {
                     self.slot_block[v] = b as u32 + 1;
                     self.slot_ref[v] = 1;
                     held[v] = true;
-                    // The copy is ordered after this step's writes: the slot receives the
-                    // bytes they produced, so it starts out fresh (§4.10.20).
-                    self.copied_epoch[v as usize] = epoch;
                     if protected[b] {
                         // The tail block of a sequence: written this step, selected again
                         // by every later one. Its slot leaves the clock's reach for the
                         // step and the one after (§4.10.19).
-                        self.pin_epoch[v] = epoch;
                     }
                     self.ctl.misses += 1;
                     copies.push((b as u32, v as u32));
@@ -399,6 +390,14 @@ mod tests {
             let pos = [write_pos];
             self.st
                 .resolve_step(&mut self.table, table_nb1, &sel, sel_nb1, 1, 1, &pos)
+        }
+
+        /// The writer's cells for a step writing `n_tok` tokens at `write_pos`: the block
+        /// ids the write path's own tensors are written through (§4.10.26).
+        fn cells(&self, write_pos: i32, n_tok: usize) -> Vec<i32> {
+            (0..n_tok)
+                .map(|t| self.table[(((write_pos + t as i32) / 64) as usize) % self.table.len()])
+                .collect()
         }
 
         /// What a read of each position answers: the authority block, unless the remap sends
@@ -508,19 +507,21 @@ mod tests {
     fn written_blocks_are_counted_by_where_their_bytes_actually_come_from() {
         let mut s = Sim::new(W);
         s.st.hbm = 2; // block 0 is device memory; block 2 is host-backed
-        // Warm block 4 first: being host-backed, that is a claim.
-        assert_eq!(s.step_at(1024, &[128]).len(), 1);
-        // The step now writes that same block. It is resident, so its slot is refreshed from
-        // the new bytes and the read is served - a hit, where it used to be skipped entirely
+        // Warm block 2 first: being host-backed, that is a claim.
+        let slot = s.step_at(1024, &[128])[0].1;
+        // The step now writes that same block. It is resident, so the write-time mirror
+        // lists it and the read is served - a hit, where it used to be skipped entirely
         // and left out of the denominator.
         let copies = s.step_at(128, &[128]);
-        assert!(
-            copies.iter().any(|&(b, _)| b == 2),
-            "refreshed into its slot"
+        assert!(copies.is_empty(), "the mirror is not a copy-list entry");
+        assert_eq!(
+            s.st.mirror_step(&s.cells(128, 1), 1, 1, 1),
+            vec![(2, slot)],
+            "the written resident block is mirrored"
         );
         assert_eq!(
             s.st.ctl.hits, 1,
-            "a refreshed write-set block is a served read"
+            "a mirrored write-set block is a served read"
         );
         assert_eq!(s.st.ctl.protected_skips, 0);
         // A written block in device memory with no slot is neither served nor a link read:
@@ -600,15 +601,17 @@ mod tests {
         let copies = s.step(&[0]);
         assert_eq!(copies.len(), 1);
         let slot = copies[0].1;
-        // Now the step writes block 0 *and* selects it: no claim, but the slot is refreshed
-        // and the entry points at it.
+        // Now the step writes block 0 *and* selects it: no claim and no copy - the
+        // write-time mirror lists the block instead (§4.10.26).
         let copies = s.step_at(0, &[0]);
-        assert!(
-            copies.contains(&(0, slot)),
-            "the resident span block's copy is in this step's work list"
+        assert!(copies.is_empty(), "the mirror is not a copy-list entry");
+        assert_eq!(
+            s.st.mirror_step(&s.cells(0, 1), 1, 1, 1),
+            vec![(0, slot)],
+            "the written resident block is mirrored"
         );
         assert_eq!(s.st.residency[0], slot as i32, "still resident, same slot");
-        assert_eq!(s.reads(&[0]), vec![0], "read through the refreshed slot");
+        assert_eq!(s.reads(&[0]), vec![0], "read through the mirrored slot");
         assert_eq!(s.st.ctl.overflow, 0);
     }
 
@@ -619,46 +622,40 @@ mod tests {
         let mut s = Sim::new(1);
         let copies = s.step(&[0]); // block 0 owns the only slot
         assert_eq!(copies.len(), 1);
-        // The step writes block 0 (refresh) and misses on block 1: the one slot is taken by
-        // the refresh, so block 1 overflows rather than evicting it.
+        // The step writes block 0 (the mirror refreshes its slot) and misses on block 1:
+        // the one slot is held by this step's read, so block 1 overflows rather than
+        // evicting it.
         let copies = s.step_at(0, &[0, 64]);
-        assert_eq!(
-            copies.iter().filter(|&&(b, _)| b == 0).count(),
-            1,
-            "block 0 refreshed"
-        );
-        assert!(
-            copies.iter().all(|&(b, _)| b != 1),
-            "block 1 claims nothing"
-        );
-        assert_eq!(s.st.residency[0], 0, "the refreshed slot survived");
+        assert!(copies.is_empty(), "block 0 is mirrored, not copied again");
+        assert_eq!(s.st.ctl.protected_skips, 1, "block 1 finds no victim");
+        assert_eq!(s.st.residency[0], 0, "the held slot survived");
         assert_eq!(s.st.residency[1], -1);
     }
 
-    /// §4.10.19: a block a step writes is pinned - its slot survives the clock for this
-    /// step and the one after, so a growing tail block is never spent between the steps
-    /// that select it again. The grace ends with the growth: one step past the last write
-    /// the slot is an ordinary victim again.
+    /// §4.10.26: the write-time mirror lists every resident written block, once each -
+    /// the replacement for the pin and the lazy refresh protocol alike.
     #[test]
-    fn a_written_block_stays_pinned_for_one_step_after_it_stops_growing() {
+    fn a_written_block_appears_in_the_mirror_once() {
         let mut s = Sim::new(1);
         // e1: write block w (position 0) and select it: claimed, and the claim pins it.
         let copies = s.step_at(0, &[0]);
         assert_eq!(copies.len(), 1);
         assert_eq!(s.st.ctl.misses, 1);
-        // e2: the step grows it again: the write-through refreshes it, the pin is e2.
+        // e2: the step grows it again: the mirror lists it, the walk hits it.
         let copies = s.step_at(0, &[0]);
-        assert_eq!(copies.iter().filter(|&&(b, _)| b == 0).count(), 1);
+        assert!(copies.is_empty(), "the mirror is not a copy-list entry");
+        assert_eq!(
+            s.st.mirror_step(&s.cells(0, 1), 1, 1, 1),
+            vec![(0, 0)],
+            "the written resident block is mirrored once"
+        );
         assert_eq!(s.st.ctl.hits, 1);
-        // e3: the step grows a different block (position 64) and selects only it. The old
-        // tail's slot is inside the pin's grace (written at e2, now e3): the new block
-        // overflows rather than spending it.
+        // e3: the step grows a different block and selects only it: the held slot survives.
         let copies = s.step_at(64, &[64]);
-        assert!(copies.is_empty(), "the pinned slot survives the grace");
-        // The new block is a written one with no slot to have: the counter for that side.
+        assert!(copies.is_empty(), "the held slot survives");
         assert_eq!(s.st.ctl.protected_skips, 1);
         assert_eq!(s.st.residency[1], -1);
-        // e4: two epochs past the last write: the grace is over, the slot is a victim.
+        // e4: with the held read gone, the clock is free again.
         let copies = s.step_at(128, &[128]);
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].0, 2);
@@ -667,23 +664,26 @@ mod tests {
         assert_eq!(s.st.residency[2], 0);
     }
 
-    /// §4.10.20: a block a step writes costs no copy while it is written - the refresh is
-    /// queued where it is read again. This is what took a whole-block, all-layer copy off
-    /// every written block of every prompt step (48 of them at 3072 tokens), on the
-    /// bandwidth-bound phase.
+    /// §4.10.26: the mirror lists the resident written blocks after the write op - a
+    /// block that is not resident costs nothing, and a hit copies nothing.
     #[test]
-    fn a_written_block_is_refreshed_only_when_it_is_read_again() {
+    fn a_mirror_lists_only_resident_written_blocks() {
         let mut s = Sim::new(2);
         // e1: select (and claim) block 3 (position 64).
         let copies = s.step_at(1024, &[64]);
         assert_eq!(copies, vec![(1, 0)], "the miss claims");
-        // e2: the step writes block 1 and selects only block 0: the written block costs
-        // no copy now - only the new claim does.
+        // e2: the step writes block 1 (resident, from e1) and selects only block 0: the
+        // mirror lists block 1; the copy list carries only block 0's claim.
         let copies = s.step_at(64, &[0]);
-        assert_eq!(copies, vec![(0, 1)], "only the claim, no refresh");
-        // e3: reading block 1 again queues its refresh from the bytes written in e2.
+        assert_eq!(copies, vec![(0, 1)], "only the claim");
+        assert_eq!(
+            s.st.mirror_step(&s.cells(64, 1), 1, 1, 1),
+            vec![(1, 0)],
+            "the written resident block is mirrored"
+        );
+        // e3: reading block 1 again hits it; a hit copies nothing.
         let copies = s.step_at(1024, &[64]);
-        assert_eq!(copies, vec![(1, 0)], "the read refreshes it");
+        assert!(copies.is_empty(), "a hit copies nothing");
         assert_eq!(s.st.ctl.hits, 1);
     }
 
@@ -1002,6 +1002,7 @@ pub(crate) fn register(
     seqs: usize,
     top_k: usize,
     prompt_tokens: usize,
+    layers: &[u32],
 ) {
     // The floor keeps the cap above the window, as the old constant did; a too-small cap
     // would turn claims into overflows, the failure the note warned about.
@@ -1023,6 +1024,8 @@ pub(crate) fn register(
             segments.as_ptr(),
             segments.len() as i32,
             copy_max as i32,
+            layers.as_ptr(),
+            layers.len() as i32,
         )
     };
     if code != 0 {
@@ -1046,6 +1049,32 @@ pub(crate) fn register(
     crate::kv::BlockPool::set_free_observer(release);
     ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     WINDOW.store(w, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The write-time mirror's per-layer graph node (§4.10.26): built after the layer's KV
+/// write, it walks the writer's own `cells` and copies every resident written block's K
+/// and V bytes from the canonical pool into the slot pool, so a slot never holds stale
+/// bytes and the resolve's hits need no freshness protocol. `None` where no slot state is
+/// registered; `layer` is the global layer id (the kernel maps it to the K/V segment pair).
+#[cfg(feature = "cuda")]
+pub(crate) fn mirror_node<'a>(
+    ctx: &'a crate::ggml::Context,
+    cells: crate::ggml::Tensor<'a>,
+    dev: usize,
+    layer: usize,
+) -> Option<crate::ggml::Tensor<'a>> {
+    if !ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let n_seqs = cells.ne()[1];
+    let n_tok = cells.ne()[0];
+    Some(ctx.external_with(
+        &KV_MIRROR,
+        crate::ggml::types::I8,
+        [1, 1, 1, 1],
+        &[cells],
+        &[dev as i32 + 1, layer as i32 + 1],
+    ))
 }
 
 /// Whether any pool registered a slot state (set once, read on the release path and by no
@@ -1386,6 +1415,23 @@ pub(crate) fn node<'a>(
     None
 }
 
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn mirror_node<'a>(
+    _ctx: &'a crate::ggml::Context,
+    _cells: crate::ggml::Tensor<'a>,
+    _dev: usize,
+    _layer: usize,
+) -> Option<crate::ggml::Tensor<'a>> {
+    None
+}
+
+#[cfg(feature = "cuda")]
+static KV_MIRROR: crate::ggml::ExternalOp = crate::ggml::ExternalOp {
+    name: "qsa_kv_mirror",
+    cpu: cpu_mirror,
+    cuda: Some(cuda_mirror),
+};
+
 #[cfg(feature = "cuda")]
 static KV_SLOTS: crate::ggml::ExternalOp = crate::ggml::ExternalOp {
     name: "qsa_kv_slots",
@@ -1398,6 +1444,34 @@ static KV_SLOTS: crate::ggml::ExternalOp = crate::ggml::ExternalOp {
 /// tested above and mirrored by the CUDA kernel.
 #[cfg(feature = "cuda")]
 unsafe fn cpu_slots(_dst: &crate::ggml::ffi::ggml_tensor, _ith: usize, _nth: usize) {}
+
+/// The mirror's CPU body: nothing to mirror without a host tier.
+#[cfg(feature = "cuda")]
+unsafe fn cpu_mirror(_dst: &crate::ggml::ffi::ggml_tensor, _ith: usize, _nth: usize) {}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_mirror(
+    dst: &crate::ggml::ffi::ggml_tensor,
+    stream: *mut std::os::raw::c_void,
+) -> Result<(), String> {
+    // SAFETY: a node made by `mirror_node`: the write's own cells, and the two params.
+    unsafe {
+        let cells_t = &*dst.src[0];
+        let p = crate::ggml::external_params(dst);
+        let n_seqs = cells_t.ne[1];
+        let n_tok = cells_t.ne[0];
+        legion_kv_slots_mirror(
+            p[0] - 1,
+            p[1] - 1,
+            cells_t.data as *const i32,
+            cells_t.nb[1] as i64 / 4,
+            n_seqs as i32,
+            n_tok as i32,
+            stream,
+        );
+        Ok(())
+    }
+}
 
 #[cfg(feature = "cuda")]
 unsafe fn cuda_slots(
@@ -1439,7 +1513,21 @@ unsafe extern "C" {
         segs: *const Seg,
         n_segs: i32,
         copy_max: i32,
+        layers: *const u32,
+        n_pairs: i32,
     ) -> i32;
+    /// The write-time mirror for one layer (§4.10.26): walk the writer's cells, copy the
+    /// resident written blocks' K and V bytes canonical -> slot. Stream-ordered after the
+    /// write op; no host sync.
+    fn legion_kv_slots_mirror(
+        dev: i32,
+        layer: i32,
+        cells: *const i32,
+        cells_nb1: i64,
+        n_seqs: i32,
+        n_tok: i32,
+        stream: *mut std::os::raw::c_void,
+    );
     /// The resolve and the copy, on the attention call's stream. `seqs` is the table's own
     /// row count: the kernel must not derive it from `rows / n_tok`, which a step whose rows
     /// are not an exact multiple of it would read past `pos` and the mark arrays with.

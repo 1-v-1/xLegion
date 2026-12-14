@@ -451,6 +451,25 @@ Strata 模式 1 的布局：正本全在 pinned + 映射的 host，显存只放�
   （静态表、免 resolve）在"它掉 host"时才存在；在拿到"它真的掉 host 且 link 列里有
   它的份"的实测之前不做——查数命令与判据见 §4.10.22 第四刀的说明。
 
+### 4.10.26 写时镜像（R1，2026-12-14）
+
+重构第一刀（[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md) 的 T1）：镜像从"读时刷"
+改成"写时刷"，并且**跟着写者自己的 cells 走**。
+
+- 新 op `qsa_kv_mirror`：挂在每层 KV 写之后（`core.rs` 两条写路径都挂），单 block 走
+  cells 去重，把"本步写过且驻留"的块列进 `mirror_list`，再由 copy kernel 只拷该层 K/V
+  两段（`seg_from/seg_to`）。走的是写者经手的块号，不是从 pos 推导的范围——700K 那类
+  "漏盖章"的洞按构造消失。
+- **退役**：`written_epoch / copied_epoch / pin_epoch / lazy_list / refreshed_mark` 的旧语义、
+  phase-1 的写穿刷新、walk 的陈旧判定、pin 的宽限跳 victim。walk 的命中从此无条件；
+  verify 改职为"镜像落位"抽查（kind=6 仍在，含义变成镜像漏了）。
+- `register` 增加 `layers`（每 K/V 段对的全局层号），mirror 按层号查段窗。
+- 模型侧 `SlotState::mirror_step(cells, ...)` 与内核 `mirror_walk_kernel` 同语义；
+  用例改写：镜像只列驻留写块、命中不拷贝、held 槽仍免逐出。
+
+代价：每个写到的驻留块多一次 canonical→slot 拷贝（设备正本时是显存内拷、host 正本时过
+链路）。买到的：槽永不脏、无失效协议、无 pin。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

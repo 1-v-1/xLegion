@@ -119,6 +119,11 @@ struct Slots {
     Seg* segs = nullptr;               // (n_segs) the copy targets
     Seg* slot_segs = nullptr;          // (n_segs) the slot pool's destination bases (§4.10.22)
     void* slot_pool = nullptr;         // the one device allocation the slot pool lives in
+    int32_t* mirror_count = nullptr;   // the write-time mirror's entries (§4.10.26)
+    int32_t* mirror_list = nullptr;    // (copy_max) (block, slot) pairs to mirror
+    u32* seg_layer = nullptr;          // (n_segs/2) the global layer id of each K/V pair
+    int seg_from = 0;                  // the copy kernel's segment window, set per launch
+    int seg_to = 0;
     int n_segs = 0;
     int copy_max = 0;          // the claim list's cap (the caller bounds it per graph)
     long long copy_stride = 0; // bytes one copy CTA moves per segment
@@ -146,6 +151,7 @@ void free_state(Slots& s) {
     cudaFree(s.copy_count);  cudaFree(s.refresh_count); cudaFree(s.protected_mark);
     cudaFree(s.claimed_mark); cudaFree(s.ref_epoch); cudaFree(s.slot_set);
     cudaFree(s.pin_epoch);  cudaFree(s.heat);
+    cudaFree(s.mirror_count); cudaFree(s.mirror_list); cudaFree(s.seg_layer);
     cudaFree(s.slot_segs);  cudaFree(s.slot_pool);
     cudaFree(s.written_epoch); cudaFree(s.refreshed_mark);
     cudaFree(s.lazy_list);  cudaFree(s.lazy_count);
@@ -259,20 +265,9 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         if (atomicExch(&s.protected_mark[b], 1) != 0) continue;  // the first touch records it
         int at = atomicAdd(s.span_count, 1);
         if (at < s.copy_max) s.span_list[at] = (int32_t)b;
-        s.written_epoch[b] = epoch;
-        int r = s.residency[b];
-        if (r < 0) continue;
-        s.pin_epoch[r] = epoch;  // a growing block: out of the clock's reach (§4.10.19)
-        if (sh_bypass) {
-            s.ref_epoch[r] = epoch;  // read by this step's attention: off-limits to victims
-            int q = atomicAdd(s.refresh_count, 1);
-            if (q < s.copy_max) {
-                s.copy_list[q] = make_int2((int)b, r);
-                s.slot_set[r] = epoch;
-            } else {
-                s.residency[b] = -1;  // cannot refresh: drop the copy rather than read it
-            }
-        }
+        // §4.10.26: no write-time refresh here any more - the write-time mirror (a walk
+        // over the writer's own cells, after the write op) keeps the slot copies equal to
+        // the authority, so this phase only records which blocks the step writes.
     }
     __syncthreads();
 
@@ -321,35 +316,12 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
         int32_t v = s.residency[b];
         if (v >= s.w) bad(s, 3, b, v);
         if (v >= 0) {
-            // Served from the slot - refreshed from the authority first when a write has
-            // not reached it yet (§4.10.20): the copy is queued here, ordered after this
-            // step's writes and before the attention, so the slot receives exactly the
-            // bytes written. Unsigned arithmetic keeps the epoch wrap a small difference.
-            unsigned we = (unsigned)s.written_epoch[b];
-            unsigned d = we - (unsigned)s.slot_set[v];
-            bool stale = we != 0u && d != 0u && d < 0x80000000u;
-            // Stamp it: the second-chance bit alone is not enough, because the sweep clears
-            // it as it passes and the same slot can come round twice inside one call's
-            // `2 * w` tries. Without the epoch it evicted blocks this very step had just
-            // hit - which is why a run reported thousands of evictions a minute and `age 0`
-            // on every stale check: the slot the sample named had been refilled with
-            // someone else's bytes in the same call.
+            // Served from the slot. The write-time mirror (§4.10.26) keeps a resident
+            // slot's bytes equal to the authority's, so a hit needs no freshness test:
+            // the verify kernel's job is now to prove the mirror landed, not to catch a
+            // protocol that can miss a write.
             s.slot_ref[v] = 1;
             s.ref_epoch[v] = epoch;
-            if (stale && atomicExch(&s.refreshed_mark[b], 1) == 0) {
-                int at = atomicAdd(s.lazy_count, 1);
-                if (at < s.copy_max) {
-                    s.lazy_list[at] = make_int2((int)b, (int)v);
-                    s.slot_set[v] = epoch;
-                } else {
-                    // The list cannot hold it: the mapping dies and the read falls back to
-                    // the authority, counted on the side that says why.
-                    s.residency[b] = -1;
-                    s.refreshed_mark[b] = 0;
-                    atomicAdd(&s.ctl[s.protected_mark[b] ? C_PROTECTED : C_OVERFLOW], 1ULL);
-                    continue;
-                }
-            }
             if (s.heat[b] < 4095) atomicAdd(&s.heat[b], 1);  // reuse heat (§4.10.19)
             atomicAdd(&s.ctl[C_HITS], 1ULL);
             // Sample a fraction of the hits for the check in the verify kernel. This is the
@@ -403,23 +375,18 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // slot the live table points at, never one this call handed out. The walk's claims are
     // few (a warm step has none), and the first cold step pays one thread over the window.
     if (tid == 0 && !sh_local) {
-        int nr = min(*s.refresh_count, s.copy_max);  // eager refreshes (bypass only)
-        int nl = min(*s.lazy_count, s.copy_max - nr);  // lazy refreshes (§4.10.20)
+        int n_claims = min(*s.copy_count, s.copy_max);
         if (sh_bypass) {
             // Bypassed (§4.10.19): the window keeps what it holds, nothing is claimed and
-            // the clock does not move. The refreshes step 1 queued are the whole copy list.
-            *s.copy_count = nr;
+            // the clock does not move.
+            *s.copy_count = 0;
             sh_claims = 0;
         } else {
-            int n_claims = min(*s.copy_count, s.copy_max);
             // Nothing to clear and no table to scan: the walk already stamped every slot
             // this step reads with the epoch. The hand is the device's, so the clock
             // actually moves between calls.
             long long hand = s.meta[0];
-            // The refreshes lead the list (as the eager ones did): a claim can never drop
-            // one - their slots are held by this step's epoch anyway.
-            int out = nr + nl;
-            for (int i = 0; i < nl; i++) s.copy_list[i] = s.lazy_list[i];
+            int out = 0;
             for (int i = 0; i < n_claims; i++) {
                 long long b = s.claim_list[i];
                 long long taken = -1;
@@ -432,11 +399,6 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
                     }
                     // Held back on purpose: the walk, the refresh or the live table reads it.
                     if (s.ref_epoch[v] == epoch) continue;
-                    // Pinned (§4.10.19): this slot's block was written this call or the one
-                    // before - a growing tail block every later step selects again. Unsigned
-                    // arithmetic keeps the epoch's int32 wrap a small difference.
-                    if (s.pin_epoch[v] != 0 && (unsigned)(epoch - s.pin_epoch[v]) <= 1u)
-                        continue;
                     unsigned long long old = s.slot_block[v];
                     if (old != 0 && s.residency[old - 1] == (int32_t)v) {
                         s.residency[old - 1] = -1;
@@ -514,13 +476,17 @@ __device__ __forceinline__ bool seg_differs(const Seg& sg, long long a, long lon
 /// One CTA moves `copy_stride` bytes of one claimed block across all segments (a loop: the
 /// segment count is a few dozen at most), then checks the sampled hits. Exits on the device
 /// counts, so the fixed grid is free on a warm step.
-__global__ void copy_kernel(Slots s) {
+/// One CTA per (copy entry, chunk): copies one entry's bytes across the segment window
+/// `[seg_from, seg_to)` - the resolve's whole pool, or the write-time mirror's one
+/// layer's K and V (§4.10.26). `count` and `list` name the queue this launch serves.
+__global__ void copy_kernel(Slots s, const int32_t* __restrict__ count,
+                            const int2* __restrict__ list) {
     const int c = blockIdx.y;
-    const int nc = *s.copy_count;
+    const int nc = *count;
     if (c < nc) {
-        int2 w = s.copy_list[c];
+        int2 w = list[c];
         long long off = (long long)blockIdx.x * s.copy_stride;
-        for (int g = 0; g < s.n_segs; g++) {
+        for (int g = s.seg_from; g < s.seg_to; g++) {
             const Seg& sg = s.segs[g];
             const Seg& sd = s.slot_segs[g];
             if (off >= sg.bytes) continue;
@@ -593,7 +559,8 @@ extern "C" {
 /// copy segments (`segs`, `n_segs`: every tiered attention layer's K and V) and the
 /// claim-list cap. A CUDA error code, 0 for good.
 int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long hbm,
-                           long long cell_space, const Seg* segs, int n_segs, int copy_max) {
+                           long long cell_space, const Seg* segs, int n_segs, int copy_max,
+                           const unsigned* layers, int n_pairs) {
     // The copy and the hit check both move `uint4`: a block whose bytes are not a whole
     // number of vectors, a base that is not vector-aligned, or a window wider than the pool
     // would read out of step rather than fail. Refuse the build; the caller logs it.
@@ -636,6 +603,9 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
               cudaMalloc((void**)&s.refreshed_mark, n_blocks * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.lazy_list, copy_max * sizeof(int2)) == cudaSuccess &&
               cudaMalloc((void**)&s.lazy_count, 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.mirror_count, 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.seg_layer, (n_pairs > 0 ? n_pairs : 1) * 4) == cudaSuccess &&
+              cudaMalloc((void**)&s.mirror_list, copy_max * sizeof(int2)) == cudaSuccess &&
               cudaMalloc((void**)&s.heat, n_blocks * 4) == cudaSuccess &&
               cudaMalloc((void**)&s.meta, 12) == cudaSuccess &&
               cudaMalloc((void**)&s.segs, n_segs * sizeof(Seg)) == cudaSuccess &&
@@ -656,6 +626,7 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
          cudaMemset(s.written_epoch, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.refreshed_mark, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.lazy_count, 0, 4) == cudaSuccess &&
+         cudaMemset(s.mirror_count, 0, 4) == cudaSuccess &&
          cudaMemset(s.heat, 0, n_blocks * 4) == cudaSuccess &&
          cudaMemset(s.meta, 0, 12) == cudaSuccess;
     if (ok) {
@@ -680,6 +651,8 @@ int legion_kv_slots_ensure(int dev, long long w, long long n_blocks, long long h
         cudaMemcpy(s.slot_segs, sd.data(), n_segs * sizeof(Seg), cudaMemcpyHostToDevice);
         ok = s.slot_pool != nullptr && s.slot_segs != nullptr;
         cudaMemcpy(s.segs, segs, n_segs * sizeof(Seg), cudaMemcpyHostToDevice);
+        if (n_pairs > 0)
+            cudaMemcpy(s.seg_layer, layers, n_pairs * 4, cudaMemcpyHostToDevice);
         std::lock_guard<std::mutex> lock(g_mu);
         Slots& into = g_slots[dev];
         // Drop the previous pool's entries by owner, not by re-reading its segments: `segs`
@@ -732,7 +705,9 @@ void legion_kv_slots_graph(const int* sel, long long sel_nb1, int* tab, long lon
     resolve_kernel<<<1, RT, 0, (cudaStream_t)stream>>>(
         (int32_t*)sel, sel_nb1, tab, tab_nb1, pos, rows, n_tok, seqs, s);
     dim3 grid(s.copy_chunks, s.copy_max);
-    copy_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(s);
+    s.seg_from = 0;
+    s.seg_to = s.n_segs;
+    copy_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(s, s.copy_count, s.copy_list);
     // After the copies, on the same stream: the kernel boundary is the barrier the check
     // needs (§4.10.21). One extra launch per layer per step, empty when nothing was sampled.
     verify_kernel<<<dim3(1, s.copy_max), 128, 0, (cudaStream_t)stream>>>(s);
@@ -774,6 +749,55 @@ void legion_kv_slots_set_bypass(int on) {
 void legion_kv_slots_set_local_only(int on) {
     std::lock_guard<std::mutex> lock(g_mu);
     for (auto& kv : g_slots) kv.second.ring->local_only = on ? 1 : 0;
+}
+
+/// The write-time mirror's walk (§4.10.26): the writer's own cells, so the set of blocks
+/// mirrored is exactly the set the step wrote - a walk over positions could miss a writer
+/// the derivation does not cover, and that miss was the 700K kind=6. One block: clear the
+/// previous call's marks, then list every resident written block once; the copy launch
+/// that follows moves the bytes over the one layer's K and V segments.
+__global__ void mirror_walk_kernel(Slots s, const int32_t* __restrict__ cells,
+                                   long long cells_nb1, int n_seqs, int n_tok) {
+    const int tid = threadIdx.x;
+    for (int i = tid; i < *s.mirror_count; i += blockDim.x) {
+        int32_t b = s.mirror_list[i].x;
+        if (b >= 0 && b < s.n_blocks) s.refreshed_mark[b] = 0;
+    }
+    __syncthreads();
+    if (tid == 0) *s.mirror_count = 0;
+    for (int i = tid; i < n_seqs * n_tok; i += blockDim.x) {
+        int32_t b = cells[(i / n_tok) * cells_nb1 + (i % n_tok)];
+        if (b < 0 || b >= s.n_blocks) continue;
+        int32_t v = s.residency[b];
+        if (v < 0) continue;
+        if (atomicExch(&s.refreshed_mark[b], 1) != 0) continue;
+        int at = atomicAdd(s.mirror_count, 1);
+        if (at < s.copy_max) s.mirror_list[at] = make_int2(b, v);
+        else s.refreshed_mark[b] = 0;
+    }
+}
+
+/// The write-time mirror for one layer (§4.10.26): walk the writer's cells, then copy the
+/// resident written blocks' bytes from the canonical pool into the slot pool, over this
+/// layer's K and V segments only. No state, no host sync, stream-ordered after the write.
+void legion_kv_slots_mirror(int dev, int layer, const int32_t* cells, long long cells_nb1,
+                            int n_seqs, int n_tok, void* stream) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    const auto it = g_slots.find(dev);
+    if (it == g_slots.end()) return;
+    Slots& s = it->second;
+    int g0 = -1;
+    for (int i = 0; i < s.n_segs / 2; i++)
+        if (s.seg_layer[i] == (unsigned)layer) {
+            g0 = 2 * i;
+            break;
+        }
+    if (g0 < 0) return;  // a layer the window does not cover
+    s.seg_from = g0;
+    s.seg_to = g0 + 2;
+    mirror_walk_kernel<<<1, RT, 0, (cudaStream_t)stream>>>(s, cells, cells_nb1, n_seqs, n_tok);
+    copy_kernel<<<dim3(s.copy_chunks, s.copy_max), 128, 0, (cudaStream_t)stream>>>(
+        s, s.mirror_count, s.mirror_list);
 }
 
 /// A device's live hot-block count (the resolve's decayed per-block heat, mirrored every
