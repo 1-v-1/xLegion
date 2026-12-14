@@ -125,12 +125,24 @@ greedy 逐字节对拍。
 四条不变量对应的机制：G1 = R1 的写时镜像 + verify 改职；G2 = R2 顺序 + R2b 迁回 + R5 定容；
 G3 = host tier 原样（pinned+mapped，ledger 不碰它）；G4 = R3 让渡 + R4a 账本行。
 
-**还欠的验收**（用户 Linux 机）：`cargo test --lib qwen4::slot_cache`（15 用例）、整机构建、
-700K 复跑 kind=6 回 0、bench 三格、greedy 对关窗逐字节一致、census/账本行读数抽查。
+**还欠的验收**（用户 Linux 机），按顺序：
+
+```sh
+cargo test --lib qwen4::slot_cache          # 15 个用例（含滞回与迁移的回归用例）
+cargo build --release --features cuda       # kv_slots.cu 的真编译
+scripts/kv_evidence.sh cells target/release/legion <MODEL>   # 四格判决 + 全读数
+scripts/kv_docs_check.sh                    # 设计书无悬空引用
+# greedy 逐字节对拍（G1 的输出侧）：两次 serve，一次开窗口一次关：
+scripts/determinism.py run <URL_A> a.json && scripts/determinism.py run <URL_B> b.json \
+    && scripts/determinism.py compare a.json b.json
+```
+
+700K 那格是 G1 的主场：`kind=6` 计数应为 0、输出与关窗一致。
 
 ## 8. 开放问题
 
-- 写时镜像的 epilogue 放在 ggml external op 里还是替换 set_rows（R1 开工前定）。
+- ~~写时镜像的 epilogue 放哪~~：已决（R1）——写后拷贝 op（`qsa_kv_mirror`，external op），
+  不替换 set_rows：逐字节一致由"拷贝已落字节"天然成立，不用重做各类型写 kernel。
 - 槽池是否 per-stage 按负载不等分（先均分、测了再说）。
 - 账本与专家缓存争显存时的优先表（prefill 期谁先拿）。
 - 硬 refuse 定容（等 census 数据）；MTP 环（等 `mtp=` 读数）；物理段伸缩的 VMM 重映射。
