@@ -118,7 +118,10 @@ greedy)
     for arm in off on; do
         if [ "$arm" = on ]; then armflag="--kv-slot-cache=$SLOTS"; else armflag="--kv-slot-cache=0"; fi
         log=/tmp/kv_slot_greedy_$arm.log
-        pid=$(serve_bg "$log" --deterministic "$armflag")
+        # `--deterministic` requires prefix caching off (and the draft temperature at 0, which
+        # is the default); `--spec-fixed` per determinism.py's note for runs with drafts. The
+        # later `--prefix-cache-states 0` overrides the base 16 (clap: last wins).
+        pid=$(serve_bg "$log" --deterministic --prefix-cache-states 0 --spec-fixed "$armflag")
         wait_port "$pid" "$log"
         # shellcheck disable=SC2086  # the steps are words on purpose
         python3 scripts/determinism.py run "http://127.0.0.1:$PORT" \
