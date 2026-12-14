@@ -51,11 +51,16 @@ while IFS= read -r line; do
           host)   got=$(echo "$out" | sed -n 's/.*host=\([0-9]*\).*/\1/p' | head -1) ;;
           *) got="" ;;
         esac
+        # The invariant a rule judges is named by the field it reads.
+        case $name in
+          host) inv=G3 ;;
+          *) inv=G2 ;;
+        esac
         if [ -n "$got" ] && awk -v g="$got" -v w="$num" -v o="$op" 'BEGIN{
             if (o ~ />=/) exit !(g >= w); if (o ~ />/) exit !(g > w); exit 0 }'; then
             :
         else
-            verdict="$verdict FAIL(G2 $name=${got:-none} $op $num)"
+            verdict="$verdict FAIL($inv $name=${got:-none} $op $num)"
             fails=$((fails+1))
         fi
     done
