@@ -1,22 +1,22 @@
-# One command line per cell; $BIN and $MODEL expand inside. The lines below are the
-# shapes the refactor was judged on - replace the invocations with the real ones (the
-# flags live on `legion bench bandwidth` / `bench mixed` / `serve`), keep one cell per
-# regime: single-shot long prefill, concurrent decode, fits, spills. The script judges
-# G1 (kind=6 == 0) and G4 (slots_idle_gib under KV_IDLE_GIB, default 2.0) and prints
-# the census / ledger / phase lines under each header.
+# One command line per cell; $BIN and $MODEL expand inside the line (string
+# substitution by the script, so quote the line however bash would). A cell may
+# carry its floors/ceilings on the line above: `# expect decode>=2800 host>=1`
+# (decode is the run's phase-line tok/s, host is the census's host-tier tokens).
+# The script judges G1 (kind=6 == 0) and G4 (slots_idle_gib under KV_IDLE_GIB,
+# default 2.0) on every cell and the declared rules on its own; everything else
+# is printed for reading. Exit status 1 if any cell fails.
 #
-#   $BIN bench bandwidth --model $MODEL <single-shot 200K flags>
-#   $BIN bench mixed --chat-streams 4 <concurrent decode flags>
-#   $BIN bench bandwidth --model $MODEL <700K conversation flags>   # G1's home cell
+# Run it as:  scripts/kv_evidence.sh cells target/release/legion <MODEL GGUF>
 #
-# A cell may declare its floors (or ceilings, with <=) on the line above the command:
-#   # expect decode>=2800 host>=1
-#   # expect decode<=60          # a fits-in-VRAM cell must not pay a spill tax
-# The numbers are the machine's own: the baselines below are this rig's pre-refactor
-# measurements, kept as commented floors so a regression reads against them.
+# G1's home cell - the 700K conversation shape, long prompt, real decode:
+$BIN bench --workload bandwidth --model $MODEL --prompt-tokens 700000 --gen-tokens 8 --concurrency 1 --kv-cache-tokens 350000 --kv-slot-cache 150000 --kv-slot-cache-auto
+# G3's read: a spill cell must have host-tier tokens; G2's floor is this rig's
+# pre-refactor window-off decode as a commented baseline, kept above:
 #   pre-refactor, C=4: decode 99.58 (window off) / 49.52-53.10 (window on);
 #   200K single-shot prefill best 34.86 s (5738 tok/s), link 0.
-# decode is the run's phase-line tok/s (G2's weak cell); host is the load-time census's
-# host-tier tokens (G3's home: a spill cell must have some).
-# The script then fails the cell (G2) when the run's decode tok/s lands under the floor.
-#   $BIN bench bandwidth --model $MODEL <fits-in-vram flags>        # local-only cell
+# expect host>=1
+$BIN bench --workload bandwidth --model $MODEL --prompt-tokens 20000 --gen-tokens 256 --concurrency 4 --kv-cache-tokens 350000 --kv-slot-cache 150000 --kv-slot-cache-auto
+# expect decode>=90 host>=1
+$BIN bench --workload bandwidth --model $MODEL --prompt-tokens 20000 --gen-tokens 256 --concurrency 1 --kv-cache-tokens 350000 --kv-slot-cache 150000
+# expect host>=1
+$BIN bench --workload bandwidth --model $MODEL --prompt-tokens 200000 --gen-tokens 1 --concurrency 1 --kv-cache-tokens 350000 --kv-slot-cache 150000 --kv-slot-cache-auto --kv-host-canonical
