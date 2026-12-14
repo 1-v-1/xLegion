@@ -119,7 +119,8 @@ greedy 逐字节对拍。
 | R3 | prefill 期槽池让渡（dormant + 滞回） | a6d0a316 | G4 |
 | R4a | 统一 Ledger + 每转换一行账本行 | 49420c60 | G4 |
 | R5 | 普查定容 census 行 + clamp 必告警 + 旗标为上限 | 0e7c9733 | G2 |
-| R6 | 死数组清账 + MTP 探针进 census | 本笔 | G1/G3 |
+| R6 | 死数组清账 + MTP 探针进 census | d758cfea | G1/G3 |
+| 补强 | 滞回纯谓词+回归用例 b4772b37；迁移选择纯函数+用例 1aa056e9；账本行 idle 数 0b0fe681；取证脚本硬判决 1ec98177；G2/G3 读数+对照表 63389d07；共享块迁回 83493f85 | — | G1-G4 |
 
 四条不变量对应的机制：G1 = R1 的写时镜像 + verify 改职；G2 = R2 顺序 + R2b 迁回 + R5 定容；
 G3 = host tier 原样（pinned+mapped，ledger 不碰它）；G4 = R3 让渡 + R4a 账本行。
