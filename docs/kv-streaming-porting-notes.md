@@ -601,6 +601,17 @@ census 行 = WARN。任一格 FAIL 则退出码 1——矩阵跑完的退出码�
 - **G4**（无空转 regime）：每格账本行的 `slots_idle_gib` 低于阈值（脚本硬判，`KV_IDLE_GIB`
   默认 2.0）；dormant 格该字段为 0（字节让出，不叫 idle）。
 
+### 4.10.36 共享块也迁回（R2b 收尾，2026-12-14）
+
+迁移原来只动单一所有者的块（ref_count == 1）；共享块（radix 前缀被多条会话引用）要等
+节点重写。现在补上了：`RadixCache::rewrite(old, new)` 逐节点改指并**重排**被碰节点的块表
+（新号可能比表里已有号小，树按序读块）；活会话的表照旧逐条改；**saved tail 是唯一不动的
+引用**（`SavedStates::holds`），续轮按号读它，旧号的住址正要在它脚下变——所以它不是候选。
+
+- `migration_candidates` 去掉 ref 过滤、加 `saved_holds` 过滤；用例改四断言（共享进、
+  空闲数封顶、活表外不迁、saved tail 豁免）。
+- 至此 R2b 的开放项清零：单一与共享块都迁，VMM 重映射仍留给真正的物理段伸缩。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

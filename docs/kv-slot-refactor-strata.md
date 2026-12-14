@@ -132,4 +132,5 @@ G3 = host tier 原样（pinned+mapped，ledger 不碰它）；G4 = R3 让渡 + R
 - 写时镜像的 epilogue 放在 ggml external op 里还是替换 set_rows（R1 开工前定）。
 - 槽池是否 per-stage 按负载不等分（先均分、测了再说）。
 - 账本与专家缓存争显存时的优先表（prefill 期谁先拿）。
-- radix 共享块的迁回（要节点重写）；硬 refuse 定容（等 census 数据）；MTP 环（等 `mtp=` 读数）。
+- 硬 refuse 定容（等 census 数据）；MTP 环（等 `mtp=` 读数）；物理段伸缩的 VMM 重映射。
+  （radix 共享块的迁回已落，§4.10.36：rewrite 重排被碰节点、saved tail 豁免。）

@@ -165,6 +165,27 @@ impl RadixCache {
         freed
     }
 
+    /// §4.10.30 (the migration of shared blocks): re-point every node entry naming `old`
+    /// at `new`. The touched nodes' block lists are re-sorted after the rewrite: the new
+    /// id may sit below ids already in the list, and the tree reads them in order.
+    pub fn rewrite(&mut self, old: BlockId, new: BlockId) -> u32 {
+        let mut n = 0;
+        for node in self.nodes.values_mut() {
+            let mut hit = false;
+            for b in node.blocks.iter_mut() {
+                if *b == old {
+                    *b = new;
+                    hit = true;
+                    n += 1;
+                }
+            }
+            if hit {
+                node.blocks.sort_by_key(|b| b.0);
+            }
+        }
+        n
+    }
+
     /// Evicts every unlocked entry that holds a block from `first` on, and the longer cached
     /// prefixes under it (they cannot stay without it): a KV pool giving its blocks past
     /// `first` back (`--kv-vmm-keep`). Returns the blocks freed.

@@ -1474,12 +1474,15 @@ fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
 fn migration_takes_only_what_the_device_range_can_hold() {
     let fast = 100usize;
     let slow = vec![90u32, 100, 101, 102, 103, 104];
-    let two_owners = |b: u32| if b == 102 { 2 } else { 1 };
     let live = vec![100u32, 102, 104];
-    let got = Worker::migration_candidates(3, fast, &slow, two_owners, &live, 256);
-    assert_eq!(got, vec![100, 104], "host-side, single-owner, live, bound 3");
-    let got = Worker::migration_candidates(1, fast, &slow, |b| 1, &live, 256);
+    let none_saved = |b: &u32| false;
+    let got = Worker::migration_candidates(3, fast, &slow, &live, 256, none_saved);
+    assert_eq!(got, vec![100, 102, 104], "shared blocks join, bound 3");
+    let got = Worker::migration_candidates(1, fast, &slow, &live, 256, none_saved);
     assert_eq!(got, vec![100], "the free count caps the take");
-    let got = Worker::migration_candidates(10, fast, &slow, |b| 1, &[], 256);
+    let got = Worker::migration_candidates(10, fast, &slow, &[], 256, none_saved);
     assert!(got.is_empty(), "nothing live names a host block");
+    let holds_104 = |b: &u32| *b == 104;
+    let got = Worker::migration_candidates(10, fast, &slow, &live, 256, holds_104);
+    assert_eq!(got, vec![100, 102], "a saved tail is left alone");
 }

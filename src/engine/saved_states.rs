@@ -104,6 +104,13 @@ impl SavedStates {
         })
     }
 
+    /// Whether any saved entry's tail is `b` (§4.10.30: the migration leaves saved tails
+    /// alone - a resumed prompt reads them by id, and the old block's home is about to
+    /// change underneath it).
+    pub fn holds(&self, b: BlockId) -> bool {
+        self.slots.iter().flatten().any(|s| s.tail == Some(b))
+    }
+
     /// Removes `slot`'s entry after a prompt resumed from it with its tail block: the prompt
     /// writes on into that block. Returns the block, whose entry's reference the caller gives
     /// back.

@@ -7935,7 +7935,14 @@ impl Worker {
                 );
                 // §4.10.30: bring live blocks home while the device range has room.
                 let n_stages = self.exec.n_stages();
-                Self::migrate_live_blocks(&mut self.pool, n_stages, &mut decoding, &mut prefilling);
+                Self::migrate_live_blocks(
+                    &mut self.pool,
+                    n_stages,
+                    &mut self.radix,
+                    &self.saved,
+                    &mut decoding,
+                    &mut prefilling,
+                );
                 if let Some((w, c)) = slot_stats {
                     s.kv_slot_window = w;
                     s.kv_slot_hits = c.hits;
@@ -8391,15 +8398,18 @@ impl Worker {
         free_fast: usize,
         fast: usize,
         slow_used: &[u32],
-        ref_of: impl Fn(u32) -> u32,
         live: &[u32],
         bound: usize,
+        saved_holds: impl Fn(&u32) -> bool,
     ) -> Vec<u32> {
+        // Shared blocks join now (§4.10.30): the radix rewrite re-points every node entry
+        // and every live table does too. Saved tails are the one reference the migration
+        // leaves alone, so a block a saved entry tails is not a candidate.
         slow_used
             .iter()
             .copied()
             .filter(|b| (*b as usize) >= fast)
-            .filter(|b| ref_of(*b) == 1)
+            .filter(|b| !saved_holds(b))
             .filter(|b| live.binary_search(b).is_ok())
             .take(bound.min(free_fast))
             .collect()
@@ -8418,6 +8428,8 @@ impl Worker {
     fn migrate_live_blocks(
         pool: &mut BlockPool,
         n_stages: usize,
+        radix: &mut Option<RadixCache>,
+        saved: &SavedStates,
         decoding: &mut [Seq],
         prefilling: &mut [Seq],
     ) -> usize {
@@ -8433,13 +8445,14 @@ impl Worker {
         }
         live.sort_unstable();
         live.dedup();
+        let saved_holds = |b: &u32| saved.holds(crate::kv::BlockId(*b));
         let candidates = Self::migration_candidates(
             free_fast,
             fast,
             &pool.slow_used(),
-            |b| pool.ref_count(crate::kv::BlockId(b)),
             &live,
             BOUND,
+            saved_holds,
         );
         if candidates.is_empty() {
             return 0;
@@ -8470,6 +8483,10 @@ impl Worker {
             }
             for seq in prefilling.iter_mut() {
                 Self::retable(seq, old, new_id);
+            }
+            // The cached prefixes name the block too (§4.10.30): re-point them, sorted.
+            if let Some(cached) = &mut *radix {
+                cached.rewrite(old_id, new_id);
             }
             // The copy is queued; the old block's last owner is gone.
             pool.decref(old_id);
