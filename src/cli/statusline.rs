@@ -172,6 +172,9 @@ async fn run_periodic(engine: Arc<dyn Engine>, interval: Duration) {
             generated_tokens = s.generated_tokens,
             kv_used = s.kv_blocks_used,
             kv_total = s.kv_blocks_total,
+            kv_slot_lookups = s.kv_slot_lookups,
+            kv_slot_misses = s.kv_slot_misses,
+            kv_slot_stale = s.kv_slot_stale,
             expert_cache_hit_rate = expert_hit_rate(s),
             mtp_accepted_length = s.spec.mean_accepted_length(),
             "server stats"
