@@ -4,9 +4,12 @@ Legion builds the pinned ggml in `third_party/ggml` through `build.rs`. A CPU-on
 a C/C++ toolchain, cmake and git:
 
 ```sh
-git submodule update --init third_party/ggml
+git clone --recursive https://github.com/eelgaev/Legion.git
+cd Legion
 cargo build --release
 ```
+
+In a checkout made without `--recursive`, fetch ggml with `git submodule update --init third_party/ggml`.
 
 `rust-toolchain.toml` pins the Rust version, so `cargo clippy -- -D warnings` gives the same
 result on every machine; rustup fetches that version on first use (or run

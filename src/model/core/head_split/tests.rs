@@ -85,7 +85,7 @@ fn the_better_share_wins_by_value_then_tie_order() {
     assert_eq!(pick((7, -3.0), (u32::MAX, -f32::MAX)), 7);
     assert_eq!(pick((u32::MAX, 0.0), (u32::MAX, 0.0)), u32::MAX);
     assert_eq!(
-        join((&[1u32][..], &[1.0f32][..]), (&[2u32][..], &[][..])),
+        join((&[1u32][..], &[1.0f32][..]), (&[2u32][..], &[][..]), false),
         None
     );
 }
@@ -127,10 +127,60 @@ fn joined_shares_are_the_whole_rows_argmax() {
         (cols, vals)
     };
     let (a, b) = (share(1), share(2));
-    let got = join((&a.0[..], &a.1[..]), (&b.0[..], &b.1[..])).unwrap();
+    let got = join((&a.0[..], &a.1[..]), (&b.0[..], &b.1[..]), false).unwrap();
     for (r, row) in x.chunks(n).enumerate() {
         assert_eq!(got[r] as i32, argmax_row(row), "row {r}");
     }
     assert_eq!(got[4], u32::MAX);
     assert!(got[5] as usize >= first);
+}
+
+/// First-of-ties models (GLM-5.3-Flash, #1382): the larger value wins, and on equal values the
+/// share of lower columns (rank 0's), whatever the device argmax's tie order says.
+#[test]
+fn first_of_ties_shares_keep_the_lower_column() {
+    assert_eq!(pick_first((5, 1.0), (2000, 2.0)), 2000);
+    assert_eq!(pick_first((5, 2.0), (2000, 1.0)), 5);
+    // pick prefers 3072 here (its tie rank is lower); the first of ties is column 1.
+    assert_eq!(pick((1, 1.0), (3072, 1.0)), 3072);
+    assert_eq!(pick_first((1, 1.0), (3072, 1.0)), 1);
+    assert_eq!(
+        pick_first((7, f32::NEG_INFINITY), (9000, f32::NEG_INFINITY)),
+        7
+    );
+    assert_eq!(pick_first((u32::MAX, 0.0), (9, -3.0)), 9);
+    assert_eq!(pick_first((9, -3.0), (u32::MAX, 0.0)), 9);
+    let mine = ([1u32, 2, 3], [1.0f32, 5.0, 2.0]);
+    let theirs = ([3072u32, 4000, 5000], [1.0f32, 4.0, 2.5]);
+    assert_eq!(
+        join(
+            (&mine.0[..], &mine.1[..]),
+            (&theirs.0[..], &theirs.1[..]),
+            true
+        ),
+        Some(vec![1, 2, 5000])
+    );
+    assert_eq!(
+        join(
+            (&mine.0[..], &mine.1[..]),
+            (&theirs.0[..], &theirs.1[..]),
+            false
+        ),
+        Some(vec![3072, 2, 5000])
+    );
+}
+
+/// A step's output rows: one a greedy decode row, `n` a verify row of `n` picks (at most its
+/// tokens), none for a sequence without logits.
+#[test]
+fn rows_count_the_steps_output_rows() {
+    let t = [1u32, 2, 3];
+    let g = group(vec![
+        seq(&t[..1], Logits::Greedy),
+        seq(&t, Logits::FirstGreedy(3)),
+        seq(&t[..2], Logits::FirstGreedy(5)),
+        seq(&t, Logits::None),
+    ]);
+    assert_eq!(rows(std::slice::from_ref(&g)), 6);
+    assert_eq!(rows(&[]), 0);
 }

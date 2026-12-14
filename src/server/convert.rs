@@ -9,7 +9,8 @@ use crate::api::{anthropic, openai};
 use crate::engine::queue::Scheduling;
 use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
-    BUDGET_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS, Message, Prompt, Role,
+    BUDGET_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
+    MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, Prompt, PromptLogprobs, Role,
     SamplingParams, Tool, ToolCall,
 };
 
@@ -107,6 +108,7 @@ fn sampling(
         frequency_penalty: penalties.frequency.unwrap_or(d.frequency_penalty.value),
         repetition_penalty: penalties.repetition.unwrap_or(d.repetition_penalty.value),
         logprobs,
+        prompt_logprobs: None,
     }
 }
 
@@ -392,6 +394,43 @@ fn completion_logprobs(req: &openai::CompletionRequest) -> Result<Option<u32>, A
         .transpose()
 }
 
+/// `prompt_logprobs` (top alternatives per position) and `prompt_logprobs_last` (how many of the
+/// prompt's last tokens are scored; [`MAX_PROMPT_LOGPROBS_LAST`] when omitted), extensions of
+/// non-streaming completions.
+fn prompt_logprobs(req: &openai::CompletionRequest) -> Result<Option<PromptLogprobs>, ApiError> {
+    let Some(top) = req.prompt_logprobs else {
+        return match req.prompt_logprobs_last {
+            Some(_) => Err(ApiError::invalid_param(
+                "prompt_logprobs_last",
+                "prompt_logprobs_last needs prompt_logprobs",
+            )),
+            None => Ok(None),
+        };
+    };
+    if top > MAX_PROMPT_LOGPROBS_TOP {
+        return Err(ApiError::invalid_param(
+            "prompt_logprobs",
+            format!("prompt_logprobs must be between 0 and {MAX_PROMPT_LOGPROBS_TOP}, got {top}"),
+        ));
+    }
+    let last = req.prompt_logprobs_last.unwrap_or(MAX_PROMPT_LOGPROBS_LAST);
+    if !(1..=MAX_PROMPT_LOGPROBS_LAST).contains(&last) {
+        return Err(ApiError::invalid_param(
+            "prompt_logprobs_last",
+            format!(
+                "prompt_logprobs_last must be between 1 and {MAX_PROMPT_LOGPROBS_LAST}, got {last}"
+            ),
+        ));
+    }
+    if req.stream {
+        return Err(ApiError::invalid_param(
+            "prompt_logprobs",
+            "prompt_logprobs needs a non-streaming request",
+        ));
+    }
+    Ok(Some(PromptLogprobs { last, top }))
+}
+
 fn check_logprobs(n: u32, param: &str) -> Result<u32, ApiError> {
     if n > MAX_LOGPROBS {
         return Err(ApiError::invalid_param(
@@ -487,20 +526,23 @@ pub fn completion_request(
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Text(prompt),
-        sampling: sampling(
-            &state.sampling_defaults(&req.model)?,
-            req.temperature,
-            req.top_p,
-            req.top_k,
-            req.min_p,
-            req.seed,
-            penalties(
-                req.presence_penalty,
-                req.frequency_penalty,
-                req.repetition_penalty,
-            ),
-            completion_logprobs(req)?,
-        ),
+        sampling: SamplingParams {
+            prompt_logprobs: prompt_logprobs(req)?,
+            ..sampling(
+                &state.sampling_defaults(&req.model)?,
+                req.temperature,
+                req.top_p,
+                req.top_k,
+                req.min_p,
+                req.seed,
+                penalties(
+                    req.presence_penalty,
+                    req.frequency_penalty,
+                    req.repetition_penalty,
+                ),
+                completion_logprobs(req)?,
+            )
+        },
         max_tokens: max,
         stop: req.stop.clone().map(|s| s.into_vec()).unwrap_or_default(),
         ignore_eos: req.ignore_eos.unwrap_or(false),
@@ -965,6 +1007,9 @@ mod budget_tests;
 
 #[cfg(test)]
 mod sampling_tests;
+
+#[cfg(test)]
+mod prompt_logprobs_tests;
 
 #[cfg(test)]
 mod strict_tools_tests;

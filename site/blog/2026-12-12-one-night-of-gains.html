@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A night of gains: 38 to 62 tok/s for one user on one Spark · Legion</title>
+  <meta name="description" content="FP8 copies for NVFP4 checkpoints, a fast opt-in set for Qwen4-35B-A3B on a DGX Spark, grouped expert matmuls on the V100, Gemma 4 31B MTP on the AC922 and the RTX 4090 at full speed.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="A night of gains: 38 to 62 tok/s for one user on one Spark · Legion">
+  <meta property="og:description" content="FP8 copies for NVFP4 checkpoints, a fast opt-in set for Qwen4-35B-A3B on a DGX Spark, grouped expert matmuls on the V100, Gemma 4 31B MTP on the AC922 and the RTX 4090 at full speed.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-12 · release notes · <a href="./">all posts</a></p>
+      <h1>A night of gains: 38 &rarr; 62 tok/s for one user on one Spark</h1>
+      <p class="lede">One night of work on Legion, the night of 11-12 December: FP8 copies of the BF16 weights that NVFP4
+      checkpoints still read every step, a fast opt-in set for Qwen4-35B-A3B on a DGX Spark, grouped expert matmuls for
+      short prompts on the V100, cheaper draft-depth switches for Gemma 4 31B on the AC922, and the RTX 4090 back to full
+      speed. Every default kept its greedy output byte-identical; the big Spark gains are opt-in flags with a measured
+      quality cost.</p>
+
+      <div class="stats">
+        <div class="stat"><b>+62%</b><span>1 user, Qwen4-35B-A3B NVFP4 on one DGX Spark, fast set</span></div>
+        <div class="stat"><b>+44-46%</b><span>prefill at 8K and 32K, the same</span></div>
+        <div class="stat"><b>&minus;36-44%</b><span>time to first token, 0.4-2K prompts, AC922 2x V100</span></div>
+        <div class="stat"><b>+11%</b><span>1 user, Gemma 4 31B with MTP, AC922 2x V100</span></div>
+      </div>
+
+      <h2>FP8 copies for an NVFP4 checkpoint (<code>--head-fp8</code>, <code>--hc-fp8</code>)</h2>
+      <p>An NVFP4 checkpoint quantizes the routed experts, but everything else stays BF16: attention, the DeltaNet
+      layers, the shared expert, the hyper-connection mixers and the output head. With one user and 3B active parameters,
+      those BF16 bytes are most of what a decode step reads on a GB10. Legion already had <code>--dense-fp8</code>, which
+      makes FP8 copies of the dense projections at load (one scale per row). Two new flags extend it:</p>
+      <ul>
+        <li><code>--head-fp8</code> (<a href="https://github.com/eelgaev/Legion/pull/388">#388</a>): an FP8 copy of the BF16
+        output head for the steps that read the dense copies. With <code>--dense-fp8 --dense-fp8-prompt</code>, one user goes from
+        38.4 to 58.7 tok/s (+53%), 4 users from 113.4 to 143.4 (+26%), and prefill gains 6-13%.</li>
+        <li><code>--hc-fp8</code> (<a href="https://github.com/eelgaev/Legion/pull/390">#390</a>): FP8 copies of the
+        hyper-connection mixers' down and up matrices, for steps of 1-8 tokens. On top of the previous flags: one user 58.0 &rarr;
+        62.3 tok/s (+7.3%), 4 users +4%.</li>
+      </ul>
+      <p>Against the checkpoint as shipped, these four flags cost a mean KL of 0.051 nats at the first token and 0.018 at
+      decode positions (top-1 agreement 92.5% and 100%), and scored 91% on 100 exact-answer tasks (87% as shipped).</p>
+
+      <h2>The fast set for Qwen4-35B-A3B NVFP4</h2>
+      <p>Together with the existing prompt-step opt-ins (W4A4 routed experts on the FP4 tensor cores, BF16 hyper-connection
+      streams, BF16 expert rows and the stationary W4A4 GEMMs) the FP8 copies make one command, now in the
+      <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md#legion-fast-opt-in-output-moving">run docs</a>
+      (<a href="https://github.com/eelgaev/Legion/pull/397">#397</a>):</p>
+<pre><code>  --dense-fp8 --dense-fp8-prompt --head-fp8 --hc-fp8 \
+  --hc-bf16 --nvfp4-a4 experts --nvfp4-expert-rows-bf16 \
+  --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary</code></pre>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4, one DGX Spark: decode</h3>
+        <p class="note">tok/s; as shipped vs the fast set, no drafting, one server per row, the same client.</p>
+        <div class="legend"><span><i></i>as shipped</span><span><i class="after"></i>fast set</span></div>
+      <div class="bars">
+        <div class="bar-row">
+          <div class="lab">1 user<small>no drafting, mean of 3 chats</small></div>
+          <div class="track">
+            <div class="b"><i style="width:13.3%"></i><span>38.5</span></div>
+            <div class="b after"><i style="width:21.5%"></i><span>62.4 (+62%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">4 users<small>total</small></div>
+          <div class="track">
+            <div class="b"><i style="width:39.0%"></i><span>113.2</span></div>
+            <div class="b after"><i style="width:50.9%"></i><span>147.8 (+31%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">16 users<small>total</small></div>
+          <div class="track">
+            <div class="b"><i style="width:94.2%"></i><span>273.5</span></div>
+            <div class="b after"><i style="width:100.0%"></i><span>290.4 (+6%)</span></div>
+          </div>
+        </div>
+      </div>
+      </figure>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4, one DGX Spark: prefill</h3>
+        <p class="note">tok/s to the first token, one prompt each; the same servers.</p>
+        <div class="legend"><span><i></i>as shipped</span><span><i class="after"></i>fast set</span></div>
+      <div class="bars">
+        <div class="bar-row">
+          <div class="lab">8K prompt</div>
+          <div class="track">
+            <div class="b"><i style="width:67.3%"></i><span>4,465</span></div>
+            <div class="b after"><i style="width:98.0%"></i><span>6,500 (+46%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">32K prompt</div>
+          <div class="track">
+            <div class="b"><i style="width:69.2%"></i><span>4,593</span></div>
+            <div class="b after"><i style="width:100.0%"></i><span>6,633 (+44%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">123K prompt</div>
+          <div class="track">
+            <div class="b"><i style="width:64.5%"></i><span>4,279</span></div>
+            <div class="b after"><i style="width:87.2%"></i><span>5,781 (+35%)</span></div>
+          </div>
+        </div>
+      </div>
+      </figure>
+
+      <p>With drafting on top, the fast set reaches 79-96 tok/s on the three chats with the checkpoint's MTP head and
+      79.6-104.3 with RadixArk's DFlash 2 drafter, and 336.9 tok/s at 16 users with MTP. The price: a first-token KL of
+      0.094 and 0.030 at decode positions, with 88% on the tasks (87% as shipped). Most of the prefill gain, and most of
+      that first-token KL, comes from the W4A4 prompt experts. These are opt-in, so the README rows keep the checkpoint as
+      shipped.</p>
+      <p>Two exact changes helped the long prompts too. The sparse-attention indexer's prompt passes are now sized by the
+      real depth of the step (<a href="https://github.com/eelgaev/Legion/pull/396">#396</a>): 123K prefill with the fast set
+      goes from 5,807 to 6,033 tok/s (+3.8%), same bits, and the default gains 0.3-1.2%.</p>
+
+      <h2>RTX 4090: a lost fused path, found again</h2>
+      <p>An earlier change to the combine-and-norm step had quietly moved Qwen4-35B-A3B's Q8_0 hyper-connection mixers off
+      Legion's own matvec kernels (1,787 kernels per step instead of about 1,210).
+      <a href="https://github.com/eelgaev/Legion/pull/387">#387</a> puts them back: the fused kernel now also writes the Q8_1
+      copy the next matvec reads. Then <a href="https://github.com/eelgaev/Legion/pull/391">#391</a> fused the MoE tail and its
+      gate into one launch and prefetches the mixer's up weight into L2 on sm_89. Both are bit-exact.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Q5_K_M, one RTX 4090, experts in RAM</h3>
+        <p class="note">tok/s, one user, three chats.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+      <div class="bars">
+        <div class="bar-row">
+          <div class="lab">1 user, no drafting<small>#387 + #391</small></div>
+          <div class="track">
+            <div class="b"><i style="width:69.2%"></i><span>142</span></div>
+            <div class="b after"><i style="width:75.8%"></i><span>155.5 (+10%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">1 user, MTP<small>the docs command</small></div>
+          <div class="track">
+            <div class="b"><i style="width:94.5%"></i><span>194</span></div>
+            <div class="b after"><i style="width:100.0%"></i><span>205.2 (+6%)</span></div>
+          </div>
+        </div>
+      </div>
+      </figure>
+      <p>The README row for this PC is now 176-224 tok/s for one user with MTP, and prefill 7,482 tok/s at 8K and 7,764 at
+      32K (was 6,778 and 7,210). On the GB10 the same fix gives the Q5_K_M GGUF +2-3%, and the Spark run command now caps
+      MTP at one draft per step (<code>--spec-k 1</code>, <a href="https://github.com/eelgaev/Legion/pull/392">#392</a>),
+      which this model prefers there:</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Q5_K_M GGUF, one DGX Spark, MTP</h3>
+        <p class="note">tok/s.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+      <div class="bars">
+        <div class="bar-row">
+          <div class="lab">Chats, MTP<small>#387 + #392</small></div>
+          <div class="track">
+            <div class="b"><i style="width:22.7%"></i><span>65.2</span></div>
+            <div class="b after"><i style="width:23.9%"></i><span>68.7 (+5%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">4 users, MTP<small>#392</small></div>
+          <div class="track">
+            <div class="b"><i style="width:46.9%"></i><span>134.8</span></div>
+            <div class="b after"><i style="width:49.5%"></i><span>142.3 (+6%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">16 users, MTP<small>#392</small></div>
+          <div class="track">
+            <div class="b"><i style="width:97.0%"></i><span>278.7</span></div>
+            <div class="b after"><i style="width:100.0%"></i><span>287.2 (+3%)</span></div>
+          </div>
+        </div>
+      </div>
+      </figure>
+      <p>Also exact: the MTP replay windows are now stored at the verify step's own width
+      (<a href="https://github.com/eelgaev/Legion/pull/400">#400</a>), which takes 2.3% off a 16-user step at the default
+      depth cap of 8.</p>
+
+      <h2>AC922: grouped expert matmuls for short prompts (<code>--expert-grouped</code>)</h2>
+      <p>On the V100, a prompt step of a few hundred to two thousand tokens launched one expert matmul at a time. The new
+      opt-in <code>--expert-grouped</code> (<a href="https://github.com/eelgaev/Legion/pull/393">#393</a>,
+      <a href="https://github.com/eelgaev/Legion/pull/398">#398</a>) runs each layer's experts as one grouped op with the same
+      per-expert bits, on layers whose experts all sit in VRAM. Same replies, same decode speed, much sooner first token:</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B Q4_K_M, AC922 with 2x V100</h3>
+        <p class="note">Time to first token in seconds, lower is better.</p>
+        <div class="legend"><span><i></i>default</span><span><i class="after"></i><code>--expert-grouped</code></span></div>
+      <div class="bars">
+        <div class="bar-row">
+          <div class="lab">364-token prompt</div>
+          <div class="track">
+            <div class="b"><i style="width:38.4%"></i><span>0.96 s</span></div>
+            <div class="b after"><i style="width:24.4%"></i><span>0.61 s (&minus;36%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">956-token prompt</div>
+          <div class="track">
+            <div class="b"><i style="width:61.6%"></i><span>1.54 s</span></div>
+            <div class="b after"><i style="width:36.0%"></i><span>0.90 s (&minus;42%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">1,553-token prompt</div>
+          <div class="track">
+            <div class="b"><i style="width:84.0%"></i><span>2.10 s</span></div>
+            <div class="b after"><i style="width:48.4%"></i><span>1.21 s (&minus;42%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">1,976-token prompt</div>
+          <div class="track">
+            <div class="b"><i style="width:100.0%"></i><span>2.50 s</span></div>
+            <div class="b after"><i style="width:56.0%"></i><span>1.40 s (&minus;44%)</span></div>
+          </div>
+        </div>
+      </div>
+      </figure>
+
+      <h2>AC922: Gemma 4 31B with MTP under <code>--meta-co-init</code></h2>
+      <p>Gemma 4 31B runs tensor parallel over two V100s with its MTP head. Three exact changes:</p>
+      <ul>
+        <li><a href="https://github.com/eelgaev/Legion/pull/389">#389</a> (default): graph inputs on the meta backend are
+        queued on each GPU's stream instead of a copy and a synchronize per input, so the ~15 inputs of a verify step no
+        longer leave the GPUs idle. +2.1% at one user.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/394">#394</a>: with <code>--meta-co-init</code> the verify step and
+        the MTP passes alternate without re-initializing their graphs, but the depth policy priced the first steps after a
+        switch as if every step paid it, and drafted shallower. It now prices steady steps: mean accepted length 2.41 &rarr;
+        2.79.</li>
+        <li><a href="https://github.com/eelgaev/Legion/pull/399">#399</a>: one sequence's verify graphs stay filed together,
+        so a depth change finds the next graph ready. +2.5% per request at one user and +2.4-5% at four over #394.</li>
+      </ul>
+      <figure class="chart">
+        <h3>Gemma 4 31B QAT UD-Q4_K_XL + MTP, AC922 with 2x V100</h3>
+        <p class="note">tok/s; main without the flag vs these changes with <code>--meta-co-init</code>.</p>
+        <div class="legend"><span><i></i>before</span><span><i class="after"></i>after</span></div>
+      <div class="bars">
+        <div class="bar-row">
+          <div class="lab">1 user<small>total, #394 + co-init</small></div>
+          <div class="track">
+            <div class="b"><i style="width:58.3%"></i><span>85.2</span></div>
+            <div class="b after"><i style="width:64.5%"></i><span>94.3 (+11%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">4 users<small>total, #394 + co-init</small></div>
+          <div class="track">
+            <div class="b"><i style="width:92.5%"></i><span>135.1</span></div>
+            <div class="b after"><i style="width:100.0%"></i><span>146.1 (+8%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">Chats<small>#394 + #399 + co-init</small></div>
+          <div class="track">
+            <div class="b"><i style="width:61.3%"></i><span>89.6</span></div>
+            <div class="b after"><i style="width:69.7%"></i><span>101.9 (+14%)</span></div>
+          </div>
+        </div>
+        <div class="bar-row">
+          <div class="lab">1 user, default<small>#389 alone</small></div>
+          <div class="track">
+            <div class="b"><i style="width:58.2%"></i><span>85</span></div>
+            <div class="b after"><i style="width:59.4%"></i><span>86.8 (+2%)</span></div>
+          </div>
+        </div>
+      </div>
+      </figure>
+      <p><code>--meta-co-init</code> costs no prefill (8K: 1,047 vs 1,048 tok/s; 32K: 840 vs 849), and the
+      <code>--deterministic</code> hashes are identical with and without it.</p>
+
+      <h2>What did not make it</h2>
+      <ul>
+        <li><b>Faster expert kernels on the 4090.</b> A fused gate/up + down kernel was exact but 3-4% slower, L2 prefetch of
+        the down experts gave under 1%, and a faster router hides behind the shared-expert stream. The expert matvecs are
+        memory bound.</li>
+        <li><b>Lending prompts from 1K tokens on the V100.</b> It would take a 1,553-token prompt from 1.21 to 0.66 s, but it
+        changes the reply text, so it stays out.</li>
+        <li><b>W8A8 and W4A8 prompt GEMMs on the GB10.</b> Neither beat the fast set on speed and quality at once: the grouped
+        GEMMs are bound by their activation reads.</li>
+      </ul>
+
+      <p class="muted small">All requests at temperature 0 with prefix caching off. The Spark fast-set numbers are one
+      server per row against the as-shipped rows measured with the same client the day before; the other comparisons
+      are servers of both builds run back to back on the same machine. How each kind of number is measured is in the
+      <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/README.md">run docs</a>. Machines: an AC922 (2x V100 SXM2
+      16 GB, POWER9), a DGX Spark (GB10) and an RTX 4090 PC (Ryzen 9 7950X3D).</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

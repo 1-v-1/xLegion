@@ -97,6 +97,20 @@ impl KvRing {
 /// and (in the last cell of each pool) the pool's key, `[2 × indexer dim, cells + QSA_SCRATCH]`
 /// F16 as in llama.cpp's indexer cache. The scratch rows past the cells take the padding
 /// entries of a step's pool updates.
+///
+/// Where the arch asks for it ([`crate::model::core::arch::Arch::pool_key_rows`], qwen4exp) the
+/// pool keys live apart from the raw keys instead, packed (#1378): `cache_pkey-{il}`, F16 rows
+/// of `indexer dim / kpool` values, one per cell, the key of the pool whose last cell is `c`
+/// in the `kpool` rows from `c` (the keys of a sequence's pools back to back, one pool's rows
+/// on from the next one's first cell); the view [`Self::idx_rows`] gives is `[indexer dim,
+/// rows]` with that row stride, so pool key `c` is its row `c`. The last pool of a block
+/// reaches into the next block's rows, so these tensors are not lent per block
+/// ([`Self::block_tensors`] leaves them out). A decode step's indexer
+/// scores read every listed pool's key; packed, a 524K-position context's keys span ~33 MB a
+/// layer instead of ~268 MB, and the GPU's address translation no longer thrashes, which on a
+/// GB10 slowed every later kernel's weight reads by ~5% at that depth. The scratch cells are
+/// then the last of `kpool` cells each, so every pool key written keeps its own rows. The
+/// pooled half of the indexer cache stays (unused).
 pub struct KvPool {
     /// The tiered caches again, in the alias meta buffer over the same memory
     /// ([`KvTier::alias`]); the MTP head's slot views read them. Dropped before `tiers`.
@@ -127,6 +141,8 @@ pub struct KvPool {
     host: bool,
     /// Indexer key size, 0 without sparse attention.
     idx_dim: i64,
+    /// Cells per pool of the pool-key caches (`cache_pkey-{il}`, see [`KvPool`]), 0 without them.
+    pkey: usize,
     /// Blocks per sequence slot when each sequence's blocks are one contiguous range (see
     /// [`Self::slot_span`]); 0 otherwise.
     slot_blocks: usize,
@@ -185,6 +201,50 @@ pub const QSA_SCRATCH: usize = 256;
 
 /// A tiered cache tensor: name, type, values per cell and pad cells past the pool's.
 type CacheTensor = (String, crate::ggml::ffi::ggml_type, i64, i64);
+
+/// The tensors of a pool's `ctx` in allocation order as a [`crate::residency::ring_plan`]: the
+/// caches of the ring layers (`ring_layers`) with their `sets` rings, `hot`'s whole. Views and
+/// tensors that already have data take no room in the buffer and are left out.
+fn ring_plan_of(
+    ctx: &Context,
+    hp: &Hparams,
+    ring_layers: &[bool],
+    sets: usize,
+    hot: &[usize],
+) -> crate::residency::ring_plan::RingPlan {
+    use crate::ggml::ffi;
+    let mut tensors = Vec::new();
+    // SAFETY: walks a live context's tensors; their names are NUL-terminated.
+    unsafe {
+        let mut t = ffi::ggml_get_first_tensor(ctx.raw());
+        while !t.is_null() {
+            if (*t).view_src.is_null() && (*t).data.is_null() {
+                let name = std::ffi::CStr::from_ptr((*t).name.as_ptr()).to_string_lossy();
+                let cache = name
+                    .strip_prefix("cache_k-")
+                    .or_else(|| name.strip_prefix("cache_v-"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&il| il < hp.n_layer);
+                let il = cache.filter(|&il| ring_layers.get(il).copied().unwrap_or(false));
+                let ne0 = (*t).ne[0];
+                tensors.push(crate::residency::ring_plan::PlanTensor {
+                    ty: (*t).type_,
+                    ne0,
+                    rows: if ne0 > 0 {
+                        ffi::ggml_nelements(t) / ne0
+                    } else {
+                        0
+                    },
+                    heads: cache.map_or(0, |il| hp.kv_dims(il).1.max(1)),
+                    rings: if il.is_some() { sets } else { 0 },
+                    hot: il.is_some_and(|il| hot.contains(&il)),
+                });
+            }
+            t = ffi::ggml_get_next_tensor(ctx.raw(), t);
+        }
+    }
+    crate::residency::ring_plan::RingPlan { tensors }
+}
 
 /// Cells past a compact cache's last (`row` values per cell, `r` rotated values per head) for
 /// its V alias ([`KvPool`]): the alias ends `r` values past the cells, and CUDA zeroes a
@@ -277,10 +337,11 @@ impl KvPool {
         let host_blocks = tier.map_or(0, |t| n_blocks.saturating_sub(t.hbm_blocks));
         // An alias needs the split buffer even with every block in VRAM.
         let tier = tier.filter(|t| host_blocks > 0 || t.alias.is_some());
-        let ctx = Context::new(3 * layers.len().max(1), 0);
+        let ctx = Context::new(4 * layers.len().max(1), 0);
         let mut host_tensors: Vec<CacheTensor> = Vec::new();
         let cells = (n_blocks.max(1) * KV_BLOCK) as i64;
         let idx_dim = hp.arch.index_dim();
+        let pkey = Self::pkey_pool(hp);
         let top = layers.iter().copied().max().unwrap_or(0).max(hp.n_layer) + 1;
         let mut dims = vec![None; top];
         let mut ring_layers = vec![false; top];
@@ -343,8 +404,15 @@ impl KvPool {
                 }
             }
             if hp.arch.indexed(il) {
-                ctx.new_tensor(types::F16, &[2 * idx_dim, cells + QSA_SCRATCH as i64])
+                let scratch = (QSA_SCRATCH * pkey.max(1)) as i64;
+                ctx.new_tensor(types::F16, &[2 * idx_dim, cells + scratch])
                     .named(&format!("cache_idx-{il}"));
+                if pkey > 0 {
+                    // The last scratch key reaches `kpool - 1` rows past the scratch cells.
+                    let width = idx_dim / pkey as i64;
+                    ctx.new_tensor(types::F16, &[width, cells + scratch + pkey as i64])
+                        .named(&format!("cache_pkey-{il}"));
+                }
             }
         }
         // The staging slots, shared by the tiered layers (they run one after another).
@@ -369,8 +437,27 @@ impl KvPool {
                     .named("stage_v");
             }
         }
-        // Nothing to allocate (every cache tiered): 0 bytes, no buffer.
-        ctx.alloc_tensors(buft)?;
+        // Nothing to allocate (every cache tiered): 0 bytes, no buffer. With rings, a decode
+        // state that spills into host memory keeps its VRAM for the first rings (#1131).
+        let plan = if let Some(r) = ring {
+            let hot = if hp.arch.mtp_shares_kv() {
+                hp.arch.mtp_kv_layers(hp)
+            } else {
+                Vec::new()
+            };
+            Some(crate::residency::ring_plan::set(ring_plan_of(
+                &ctx,
+                hp,
+                &ring_layers,
+                r.sets,
+                &hot,
+            )))
+        } else {
+            None
+        };
+        let allocated = ctx.alloc_tensors(buft);
+        drop(plan);
+        allocated?;
         let (tiers, arena) = match tier {
             Some(KvTier {
                 split: Some(split), ..
@@ -422,6 +509,7 @@ impl KvPool {
             source: (0..top).map(|il| hp.kv_source(il)).collect(),
             host: buft.is_host(),
             idx_dim,
+            pkey,
             slot_blocks: 0,
             compact,
             k_only,
@@ -713,7 +801,11 @@ impl KvPool {
                 let idx = self
                     .ctx
                     .tensor(&format!("cache_idx-{il}"))
-                    .map_or(0, |_| 2 * self.idx_dim as usize * 2);
+                    .map_or(0, |_| 2 * self.idx_dim as usize * 2)
+                    + self
+                        .ctx
+                        .tensor(&format!("cache_pkey-{il}"))
+                        .map_or(0, |t| t.nb()[1]);
                 (self.cell_bytes(il, row) + idx) * KV_BLOCK
             })
             .sum()
@@ -739,6 +831,9 @@ impl KvPool {
             if self.ctx.tensor(&format!("cache_idx-{il}")).is_some() {
                 out.push(2 * self.idx_dim as usize * 2);
             }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                out.push(t.nb()[1]);
+            }
         }
         out
     }
@@ -759,7 +854,7 @@ impl KvPool {
     /// `n_layer`), which the counts over the model's layers leave out.
     pub fn layer_block_bytes(hp: &Hparams, il: usize, types: KvTypes) -> usize {
         let idx = if hp.arch.indexed(il) {
-            2 * hp.arch.index_dim() as usize * 2
+            Self::idx_cell_bytes(hp)
         } else {
             0
         };
@@ -816,27 +911,99 @@ impl KvPool {
         let f16 = KvTypes::default();
         let cells: usize = attn.iter().map(|&il| hp.kv_cell_bytes(il, f16)).sum();
         let n_idx = attn.iter().filter(|&&il| hp.arch.indexed(il)).count();
-        let idx_row = 2 * hp.arch.index_dim() as usize;
-        (cells + n_idx * idx_row * 2) * KV_BLOCK
+        (cells + n_idx * Self::idx_cell_bytes(hp)) * KV_BLOCK
     }
 
-    /// The indexer cache row of scratch entry `i` (see [`KvPool`]).
+    /// The indexer cache row of scratch entry `i` (see [`KvPool`]): with pool-key caches the
+    /// last of `kpool` rows each, so each scratch pool key has rows of its own.
     pub fn scratch_cell(&self, i: usize) -> usize {
         assert!(i < QSA_SCRATCH);
-        self.n_blocks * KV_BLOCK + i
+        match self.pkey {
+            0 => self.n_blocks * KV_BLOCK + i,
+            k => self.n_blocks * KV_BLOCK + k * i + k - 1,
+        }
     }
 
-    /// Layer `il`'s indexer cache as (raw keys, pool keys), both `[indexer dim, rows]` views.
+    /// Cells per pool of the packed pool-key caches for `hp`'s arch, 0 for none
+    /// ([`crate::model::core::arch::Arch::pool_key_rows`]): a pool must not straddle blocks and
+    /// a cell's share of a key must keep 16-byte rows.
+    fn pkey_pool(hp: &Hparams) -> usize {
+        let k = hp.arch.pool_key_rows();
+        let key_bytes = 2 * hp.arch.index_dim() as usize;
+        if k > 1 && KV_BLOCK % k == 0 && key_bytes % k == 0 && (key_bytes / k) % 16 == 0 {
+            k
+        } else {
+            0
+        }
+    }
+
+    /// Bytes per cell of an indexed layer's caches: the indexer cache row and, with the packed
+    /// pool keys, the cell's share of them.
+    fn idx_cell_bytes(hp: &Hparams) -> usize {
+        let row = 2 * hp.arch.index_dim() as usize * 2;
+        match Self::pkey_pool(hp) {
+            0 => row,
+            k => row + hp.arch.index_dim() as usize * 2 / k,
+        }
+    }
+
+    /// Layer `il`'s indexer cache as (raw keys, pool keys), both `[indexer dim, rows]` views: the
+    /// pool keys the packed `cache_pkey-{il}` where there is one (row `c` the key of the pool
+    /// whose last cell is `c`, rows overlapping: see [`KvPool`]), else the cache's other half.
     pub fn idx_rows<'a>(&'a self, ctx: &'a Context, il: usize) -> (Tensor<'a>, Tensor<'a>) {
         let t = self.tensor("idx", il);
         let [w, rows, ..] = t.ne();
         let d = w / 2;
         let nb1 = t.nb()[1];
         let half = d as usize * t.element_size();
+        let raw = ctx.view_2d(t, [d, rows], nb1, 0);
+        if self.pkey > 0 {
+            let (view, rows) = self.pkey_view(ctx, il);
+            // SAFETY: a view in `ctx` no graph has read yet; its rows stay inside the cache.
+            unsafe { (*view.raw()).ne[1] = rows };
+            return (raw, view);
+        }
+        (raw, ctx.view_2d(t, [d, rows], nb1, half))
+    }
+
+    /// Layer `il`'s packed pool keys as a `[indexer dim, rows]` view whose rows are `d / kpool`
+    /// values apart, made with fewer rows than it has, and the rows it has. Row r at r × (d /
+    /// kpool) values, d values long: the last row ends at the tensor's end. ggml sizes a new
+    /// view (and a view of a view, such as `set_rows`'s result) as if its rows did not overlap,
+    /// so the view is made with the rows that fit that way and given the rest afterwards
+    /// (`(rows - kpool) × nb1 + d values = rows × nb1` bytes).
+    fn pkey_view<'a>(&'a self, ctx: &'a Context, il: usize) -> (Tensor<'a>, i64) {
+        let pk = self.tensor("pkey", il);
+        let (rows, nb1) = (pk.ne()[1], pk.nb()[1]);
+        let k = self.pkey as i64;
         (
-            ctx.view_2d(t, [d, rows], nb1, 0),
-            ctx.view_2d(t, [d, rows], nb1, half),
+            ctx.view_2d(pk, [self.idx_dim, rows / k], nb1, 0),
+            rows - k + 1,
         )
+    }
+
+    /// `ctx.set_rows(pooled, keys, cells)` for layer `il`'s pool keys (`pooled` as
+    /// [`Self::idx_rows`] gives it): F32 `keys` `[indexer dim, n]` to rows `cells` (I64 `[n]`).
+    /// With packed pool keys the node is made on a fresh view with the rows ggml's size check
+    /// takes ([`Self::pkey_view`]), then it and the view are given all the rows.
+    pub fn set_pool_keys<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        keys: Tensor<'a>,
+        cells: Tensor<'a>,
+    ) -> Tensor<'a> {
+        if self.pkey == 0 {
+            return ctx.set_rows(self.idx_rows(ctx, il).1, keys, cells);
+        }
+        let (view, rows) = self.pkey_view(ctx, il);
+        let out = ctx.set_rows(view, keys, cells);
+        // SAFETY: nodes in `ctx` no graph has read yet; their rows stay inside the cache.
+        unsafe {
+            (*view.raw()).ne[1] = rows;
+            (*out.raw()).ne[1] = rows;
+        }
+        out
     }
 
     /// Layer `il`'s own K and V caches (`[head_dim × n_head_kv, cells]`) for a kernel that

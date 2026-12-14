@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blog · Legion</title>
+  <meta name="description" content="News from Legion, the MoE engine for GGUF and safetensors: achievements, new features and the numbers behind them.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Blog · Legion">
+  <meta property="og:description" content="News from Legion, the MoE engine for GGUF and safetensors: achievements, new features and the numbers behind them.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <h1>Blog</h1>
+    <p class="lede">Achievements, new features and the numbers behind them.</p>
+    <!-- New posts go first: copy one <li> and point it at the new page (see site/README.md). -->
+    <ul class="post-list">
+      <li>
+        <a class="card" href="2026-12-14-prompt-logprobs.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>Prompt log probabilities: perplexity and KL from the serving path</h3>
+          <p>/v1/completions can score a prompt's own tokens. Over 22,016 positions, the Basalt pack's per-group int8
+          activation scales cut KL by 23%, while perplexity stays the same for every setting.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-14-mtp-draft-vocab-list.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>MTP drafts over a 24,000-token list</h3>
+          <p>Basalt's draft vocabulary for the Qwen4 MTP head: a draft pass 2.0 &rarr; 0.8 ms on a DGX Spark, one
+          user 6-8% faster.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-14-ring-vram-by-ring.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>Gemma 4 31B at 16 sequences: the first rings stay in VRAM</h3>
+          <p>On two V100s, a spilled decode state now gives its VRAM to the rings the first users hold: 1 and 4 users
+          decode 5% faster, same output.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-14-basalt-packs.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>Legion reads Basalt's packs</h3>
+          <p>Basalt's single-file .basalt pack of Qwen4-35B-A3B loads as stored: 56 tok/s for one user on a DGX Spark,
+          47% above the NVFP4 safetensors.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-13-mtp-depth-measured.html">
+          <p class="post-meta">2026-12-13</p>
+          <h3>MTP drafting that prices each depth from what it measures</h3>
+          <p>Adaptive MTP depth now prices each depth from measured tokens and step times: up to +7% at 4 users on a
+          DGX Spark and on two V100s, one user the same or a bit faster.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-13-gemma-setup-behind-prompt.html">
+          <p class="post-meta">2026-12-13</p>
+          <h3>Gemma 4 31B: graph setup hidden behind the prompt</h3>
+          <p>On two V100s, the ~45 ms of per-request graph setup now runs while the prompt computes: short replies
+          +5-14%, chats +1%, byte-identical output.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-12-spark-long-prompt-prefill.html">
+          <p class="post-meta">2026-12-12</p>
+          <h3>Bigger prompt steps on a Spark, same output</h3>
+          <p>Qwen4-35B-A3B on one DGX Spark now prefills a long prompt in 16K steps with byte-identical output: +2.9% at
+          32K and +2.8% at 123K, with short prompts and decode unchanged.</p>
+        </a>
+      </li>
+      <li>
+        <a class="card" href="2026-12-12-one-night-of-gains.html">
+          <p class="post-meta">2026-12-12</p>
+          <h3>A night of gains: 38 &rarr; 62 tok/s for one user on one Spark</h3>
+          <p>FP8 copies of the output head and the hyper-connection mixers, a fast opt-in set for Qwen4-35B-A3B NVFP4,
+          grouped expert matmuls for short prompts on the V100, cheaper draft-depth switches for Gemma 4 31B, and the
+          RTX 4090 at 176-224 tok/s.</p>
+        </a>
+      </li>
+    </ul>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

@@ -58,6 +58,14 @@ __device__ __forceinline__ void topk_warp_picks(const float * l, int n_expert, i
                 be = oe;
             }
         }
+        // All logits NaN (no value ever beats -inf): no expert won, so take expert r, a valid
+        // and distinct id, instead of INT_MAX, which the expert matmuls would index with
+        // (#1266). The same on every lane; finite or -inf logits always pick an expert. Nothing
+        // is taken out then, so the next round picks r + 1.
+        const bool none = be == INT_MAX;
+        if (none) {
+            be = r;
+        }
         if (lane == 0) {
             ids[r] = be;
         }
@@ -65,7 +73,7 @@ __device__ __forceinline__ void topk_warp_picks(const float * l, int n_expert, i
             pick = bv;
         }
         // take it out
-        if (be % 32 == lane) {
+        if (!none && be % 32 == lane) {
 #pragma unroll
             for (int i = 0; i < MAX_PER_LANE; i++) {
                 if (lane + 32 * i == be) {

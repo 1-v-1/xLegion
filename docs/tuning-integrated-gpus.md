@@ -15,6 +15,7 @@ command line wins.
 | `--mtp-window` | 32768 for qwen4exp's head | 0 (all positions) | 32768 |
 | `--spec-draft-head-type` | `auto`: `q8_0` for qwen35 / qwen35moe heads and for a qwen4exp head shipped 16-bit (Flash-Next-NVFP4's own, #823), as shipped otherwise | `auto`: as shipped | `auto` |
 | `--spec-draft-vocab` | **0 (all rows) on every device** | 0 | **65536** for MTP, **131072** for DFlash, as a flag |
+| `--spec-draft-vocab-list` | none | none | **`builtin`** for the qwen4exp MTP head (Qwen4-35B-A3B on a GB10: 1 user +6-8%), as a flag |
 | `--spec-draft-lm-head` | `auto`: `q4` for the qwen4exp MTP head when the output head is 16-bit (Flash-Next-NVFP4, #823), `model` otherwise | `auto`: `model` | `auto`; **`q4`** on Qwen3.8-27B (DFlash and MTP), as a flag |
 
 ## Why it matters on the GB10

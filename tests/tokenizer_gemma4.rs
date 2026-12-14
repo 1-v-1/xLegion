@@ -154,7 +154,7 @@ fn fixture_metadata_bos_and_special_tokens() {
 
 /// `cargo test --release --test tokenizer_gemma4 encode_speed -- --ignored --nocapture`
 #[test]
-#[ignore]
+#[ignore = "a timing, not a check"]
 fn encode_speed() {
     let tok = load();
     let unit = "The quick brown fox jumps over the lazy dog. fn main() { println!(\"hello, world {}\", 42); }\n\

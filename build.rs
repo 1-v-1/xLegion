@@ -312,10 +312,13 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/l2_prefetch.cu")
         .file("src/cuda/mmq_preq.cu")
         .file("src/cuda/mmq_ids.cu")
+        .file("src/cuda/mmid_group.cu")
         .file("src/cuda/hc_up_mix.cu")
         .file("src/cuda/hc_down.cu")
         .file("src/cuda/hc_mix16.cu")
         .file("src/cuda/hc_chain.cu")
+        .file("src/cuda/hc_mv1.cu")
+        .file("src/cuda/hc_fp8.cu")
         .file("src/cuda/mma_peak.cu")
         .file("src/cuda/gate_q8.cu")
         .file("src/cuda/decode_fuse.cu")
@@ -346,6 +349,8 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/sm90/cluster_select.cu")
         .file("src/cuda/glm5next.cu")
         .file("src/cuda/deepseek41.cu")
+        .file("src/cuda/kimik3.cu")
+        .file("src/cuda/glm_dsa.cu")
         .file("src/cuda/inkling2.cu")
         .file("src/cuda/vision.cu")
         .file("src/cuda/glm_exchange.cu")
@@ -385,6 +390,11 @@ fn cuda_build(ggml: &Path, archs: &str) -> cc::Build {
         .flag("-std=c++17")
         .flag("-O3")
         .flag("--use_fast_math")
+        // No device debug code (cc passes nvcc -G whenever the profile has debug info, as the
+        // dev and test profiles do): -G kernels need more registers than their
+        // __launch_bounds__ allow and nvlink refuses them, so `cargo test --features cuda`
+        // never linked. Release builds have no debug info and are unchanged.
+        .debug(false)
         .warnings(false);
     for f in cuda_arch_flags(archs) {
         b.flag(&f);

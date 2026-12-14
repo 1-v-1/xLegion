@@ -577,6 +577,37 @@ pub fn mul_mat<'a>(ctx: &'a Context, ws: &[Tensor<'a>], x: Tensor<'a>) -> Vec<Te
         .collect()
 }
 
+/// The node parameter that marks [`mul_mat_act`]'s activation (1), the scale's bits after it.
+const ACT_PARAM: usize = 6;
+
+/// `silu(scale · (w @ x))` for one BF16 weight that [`fits`] with no chain weights, in one op
+/// (#1375): [`mul_mat`]'s result, then in the kernel's epilogue the expressions of qwen4exp's
+/// mixer gate activation kernel (`hc_lo_act`: ggml's scale then SiLU), so the same bits as
+/// [`mul_mat`] followed by that op. F32 `[m, n]`, contiguous.
+pub fn mul_mat_act<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>, scale: f32) -> Tensor<'a> {
+    assert!(
+        w.ty() == types::BF16 && chain_count(&[w], x) == Some(0),
+        "dense_mv: act shapes"
+    );
+    let mut params = [0i32; ACT_PARAM + 2];
+    params[ACT_PARAM] = 1;
+    params[ACT_PARAM + 1] = scale.to_bits() as i32;
+    let n = x.ne()[1];
+    ctx.external_with(
+        &DENSE_MV,
+        types::F32,
+        [w.ne()[1], n, 1, 1],
+        &[x, w],
+        &params,
+    )
+}
+
+/// [`mul_mat_act`]'s scale for a node of this op, if it has one.
+fn act_scale(dst: &ffi::ggml_tensor) -> Option<f32> {
+    let p = crate::ggml::external_params(dst);
+    (p[ACT_PARAM] != 0).then(|| f32::from_bits(p[ACT_PARAM + 1] as u32))
+}
+
 /// The `[m, n]` result of weight `i` of a node made by [`mul_mat`]: its offset in `dst.data`.
 fn out_offset(dst: &ffi::ggml_tensor, i: usize) -> usize {
     // SAFETY: a node made by `mul_mat`: src[0] the input, src[1..] the weights.
@@ -600,6 +631,7 @@ unsafe fn cpu_dense_mv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let x = &*dst.src[0];
         let (k, n) = (x.ne[0] as usize, x.ne[1] as usize);
+        let act = act_scale(dst);
         for i in 0..weights(dst) {
             let w = &*dst.src[1 + i];
             let m = w.ne[1] as usize;
@@ -617,6 +649,10 @@ unsafe fn cpu_dense_mv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                             f32::from_bits(u32::from(*(row as *const u16).add(c)) << 16)
                         };
                         s += wv * *col.add(c);
+                    }
+                    if let Some(scale) = act {
+                        let a = scale * s;
+                        s = a / (1.0 + (-a).exp());
                     }
                     *out.add(t * m + r) = s;
                 }
@@ -652,6 +688,9 @@ mod cuda {
         kgroup: i32,
         kmma: i32,
         kred: i32,
+        act: i32,
+        act_scale: f32,
+        act_bias: f32,
     }
 
     unsafe extern "C" {
@@ -746,6 +785,10 @@ mod cuda {
                 kgroup: params[3],
                 kmma: params[4],
                 kred: params[5],
+                // `mul_mat_act`'s activation (ggml_scale's bias 0, a kernel argument there too).
+                act: params[ACT_PARAM],
+                act_scale: f32::from_bits(params[ACT_PARAM + 1] as u32),
+                act_bias: 0.0,
             };
             for i in 0..nw {
                 let w = &*dst.src[1 + i];

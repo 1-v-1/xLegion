@@ -311,7 +311,9 @@ impl ResponsesStream {
         let mut out = Vec::new();
         match ev {
             // The Responses API ignores logprobs; the engine is never asked for them here.
-            TokenEvent::Started { .. } | TokenEvent::Logprobs(_) => {}
+            TokenEvent::Started { .. }
+            | TokenEvent::Logprobs(_)
+            | TokenEvent::PromptLogprobs(_) => {}
             TokenEvent::Reasoning(t) => {
                 if !matches!(self.open, Some(Open::Reasoning { .. })) {
                     self.close(&mut out);

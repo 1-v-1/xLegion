@@ -75,6 +75,7 @@ fn ple_params() -> PleParams {
         vocab_sizes: Vec::new(),
         blocks: None,
         fp8_scale: None,
+        table_type: None,
     }
 }
 

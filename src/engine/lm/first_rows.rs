@@ -22,7 +22,10 @@ impl Worker {
     /// Starts reading the table rows of `prompt`'s first chunk (a hint; nothing without a
     /// table read through a store). Called by an idle engine on a request's arrival.
     pub(super) fn prefetch_first(&self, prompt: &[u32]) {
-        let n = ahead_len(prompt.len(), self.prefill_chunk, self.max_batch_tokens);
+        // The first step's chunk: one grid cell under the big steps' default (#1375); its
+        // fill waits for these reads.
+        let chunk = super::grid::first_take(self.prefill_chunk, self.prompt_first_cell, false);
+        let n = ahead_len(prompt.len(), chunk, self.max_batch_tokens);
         if n == 0 {
             return;
         }

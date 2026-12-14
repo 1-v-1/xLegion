@@ -3,9 +3,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use clap::Parser as _;
-
-use super::super::Cli;
 use super::*;
 
 /// Creates a repo's cache directory (`models--<org>--<name>` with empty `refs/` and
@@ -294,13 +291,14 @@ fn spec_must_be_org_slash_name() {
 #[test]
 fn model_and_hfmodel_are_mutually_exclusive() {
     let err =
-        match Cli::try_parse_from(["legion", "serve", "--model", "m.gguf", "--hfmodel", "org/n"]) {
+        match crate::cli::try_parse(["legion", "serve", "--model", "m.gguf", "--hfmodel", "org/n"])
+        {
             Ok(_) => panic!("--model and --hfmodel must not parse together"),
             Err(err) => err.to_string(),
         };
     assert!(err.contains("cannot be used with"), "{err}");
     // The alias parses on its own.
-    Cli::try_parse_from(["legion", "serve", "--hf-model", "org/n@dev"]).unwrap();
+    crate::cli::try_parse(["legion", "serve", "--hf-model", "org/n@dev"]).unwrap();
 }
 
 #[test]

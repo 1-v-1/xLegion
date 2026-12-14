@@ -291,7 +291,7 @@ Legion: [4x V100](ac922/glm-53-flash-ud-q4-k-xl-4x.md).
 llama.cpp, 4x V100: the 16-sequence 2x V100 command above (environment and CPU flags) with the 4-GPU split of the
 4x V100 command and no `numactl` binding (the 4 GPUs span both sockets).
 `-sm tensor` stops at load (`LLAMA_SPLIT_MODE_TENSOR not implemented for architecture 'glm5-next'`), so the
-layers are split (`-sm layer`). The MTP layer is inside the GGUF. The 141 GB of weights run from unified memory
+layers are split (`-sm layer`). The MTP layer is inside the GGUF. The 200 GB of weights run from unified memory
 past the GPUs' 64 GB. C=1, C=4 and prefill each in a 20-minute session of their own (load about 6.5 minutes): C=1 3.6 per request, C=4
 3.4 total, prefill 8K 25 tok/s; the 32K request was half done when the session ended (25 tok/s throughout):
 
@@ -320,3 +320,22 @@ so the README has no llama.cpp row for Inkling-2-Mini.
 llama-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf --port 8090 --jinja \
   -ngl 99 -fa on -np 16 -kvu --no-cache-prompt -c 65536
 ```
+
+## Qwen4-35B-A3B
+
+Legion and vLLM, NVFP4 (RadixArk), 1x DGX Spark: [qwen4-35b-a3b-nvfp4-1x.md](spark/qwen4-35b-a3b-nvfp4-1x.md), both
+commands on one page. vLLM 0.34.0 does not have this checkpoint's architecture, so its rows use the nightly
+0.35.0rc1.dev329+gca91696c6, measured by a smaller client than the other models' rows (described on that page).
+
+Legion and llama.cpp, Q5_K_M GGUF, 1x DGX Spark: [qwen4-35b-a3b-q5-k-m-1x.md](spark/qwen4-35b-a3b-q5-k-m-1x.md), both
+commands on one page. llama.cpp b12062 needs `--override-kv tokenizer.ggml.pre=str:qwen35` for this file:
+
+```sh
+llama-server -m Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf --port 8090 --jinja \
+  -ngl 99 -fa on -np 16 -kvu --no-cache-prompt -c 131072 \
+  --override-kv tokenizer.ggml.pre=str:qwen35 \
+  --spec-type draft-mtp --spec-draft-n-max 3
+```
+
+Without drafting: the same without the last line, and without the `\` that ends the line before it. The MTP layer
+is in the same file, so there is no `-md`.

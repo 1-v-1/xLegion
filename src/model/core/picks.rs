@@ -26,6 +26,9 @@ use super::Logits;
 pub(crate) struct Picks<'s> {
     pub stop: &'s [u32],
     pub exact: bool,
+    /// The step's argmaxes are a split head's candidates (`head_split`), not tokens: a greedy
+    /// row never comes back for them.
+    pub split: bool,
 }
 
 /// How much of a logits row a step reads back.
@@ -41,11 +44,19 @@ pub(crate) enum Need {
 
 impl Need {
     /// What row `i` of a sequence's rows of kind `logits` needs, with device argmax `t`.
+    ///
+    /// A greedy row whose device argmax is not a token (-1, no value above `-FLT_MAX`: an
+    /// all-NaN row, or one of only -inf and `-FLT_MAX`) comes back whole and takes the host's
+    /// argmax, what sampling the row would pick (#1266). Rare; every other greedy row reads
+    /// nothing back.
     pub(crate) fn of(logits: Logits, i: usize, t: u32, n_vocab: usize, picks: Picks<'_>) -> Self {
         let masked = match logits {
             Logits::Pick => true,
             Logits::FirstPick(_, m) => i < m,
-            Logits::Greedy | Logits::FirstGreedy(_) => return Need::Nothing,
+            Logits::Greedy | Logits::FirstGreedy(_) if picks.split || (t as usize) < n_vocab => {
+                return Need::Nothing;
+            }
+            Logits::Greedy | Logits::FirstGreedy(_) => false,
             _ => return Need::Row,
         };
         let stopped = masked && picks.stop.contains(&t);

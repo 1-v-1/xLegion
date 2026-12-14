@@ -2,7 +2,7 @@
 
 [Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md).
 
-The unsloth UD-Q4_K_XL GGUF (141 GB, 6 shards); the MTP layer is inside the GGUF:
+The unsloth UD-Q4_K_XL GGUF (200 GB, 6 shards); the MTP layer is inside the GGUF:
 
 ```sh
 legion serve \
@@ -40,7 +40,7 @@ quadrants); this mmproj file and its speed are not measured yet.
 ## What each flag does
 
 - `--gpus` (`4`): Splits the model over this many GPUs. Used because the model does not fit in one 16 GB V100.
-- `--experts` (`cache`): Where a MoE model's routed experts live. `cache` keeps them in host memory and caches the most used ones in VRAM; used because the experts (about 130 GB) are far larger than the GPUs' 64 GB, and on the AC922 the GPUs read host memory over NVLink 2.0.
+- `--experts` (`cache`): Where a MoE model's routed experts live. `cache` keeps them in host memory and caches the most used ones in VRAM; used because the experts (about 190 GB) are far larger than the GPUs' 64 GB, and on the AC922 the GPUs read host memory over NVLink 2.0.
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
 - `--ctx-size` (`131072`): Maximum tokens per sequence (prompt plus output); covers the 123K prefill request. The KV cache is shared by the sequences and sized to one context (every GPU keeps every layer's latent cache); the rest of the VRAM goes to the expert cache. With the native 1048576 (the default when the flag is left out) the KV cache would take half of each GPU's free VRAM, so fewer experts would be cached.
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.

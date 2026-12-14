@@ -29,3 +29,22 @@ fn a_short_step_is_cut_without_a_taper() {
     assert_eq!(micro_sizes(6000, 3072, 1024), vec![3072, 2928]);
     assert_eq!(micro_sizes(6144, 3072, 1024), vec![3072, 2048, 1024]);
 }
+
+#[test]
+fn scored_tails_split_with_their_rows_in_each_micro_chunk() {
+    use crate::model::core::Logits;
+    assert!(splits(Logits::Last) && splits(Logits::None) && splits(Logits::Tail(3)));
+    assert!(!splits(Logits::All) && !splits(Logits::First(2)));
+    // 10 tokens in micro-chunks 0..4, 4..8, 8..10; the last 5 rows (positions 5..10) wanted.
+    let parts = [(0, 4), (4, 8), (8, 10)];
+    let got: Vec<_> = parts
+        .iter()
+        .map(|&(at, end)| micro_logits(Logits::Tail(5), 10, at, end))
+        .collect();
+    assert_eq!(got, [Logits::None, Logits::Tail(3), Logits::Tail(2)]);
+    // A tail longer than the chunk: every row.
+    assert_eq!(micro_logits(Logits::Tail(50), 10, 0, 4), Logits::Tail(4));
+    // Other kinds: the last micro-chunk only, as before.
+    assert_eq!(micro_logits(Logits::Greedy, 10, 4, 8), Logits::None);
+    assert_eq!(micro_logits(Logits::Greedy, 10, 8, 10), Logits::Greedy);
+}

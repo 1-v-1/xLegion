@@ -33,6 +33,7 @@ fn ple_params(conv_kernel: i64, ngram: usize) -> PleParams {
         vocab_sizes: Vec::new(),
         blocks: None,
         fp8_scale: None,
+        table_type: None,
     }
 }
 
@@ -335,4 +336,241 @@ fn the_qsa_share_cut_gives_the_later_tokens_fewer() {
     // Every share keeps at least 8 tokens.
     let c = qsa_share_cut(16, 64, 4);
     assert!(c == 0 || c == 8, "{c}");
+}
+
+/// The MTP head attends sparsely when its own layer's ratio is above 0 (Qwen4-35B-A3B's file
+/// gives block 40 of 41 ratio 4), not when it is 0 (Flash-Next's head file) or absent.
+#[test]
+fn the_mtp_head_is_sparse_by_its_own_ratio() {
+    use crate::gguf::{GgufFile, GgufWriter, Value};
+    let params = |ratios: &[u32], blocks: u32, nextn: Option<u32>| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        let mut g = GgufWriter::new();
+        let mut key = |k: &str, v: Value| {
+            g.set(&format!("qwen4exp.{k}"), &v).unwrap();
+        };
+        key("hyper_connection.count", Value::U32(4));
+        key("hyper_connection.low_rank", Value::U32(8));
+        key("attention.indexer.top_k", Value::U32(64));
+        key("attention.indexer.head_count", Value::U32(2));
+        key("attention.indexer.key_length", Value::U32(16));
+        key("block_count", Value::U32(blocks));
+        key(
+            "attention.compress_ratios",
+            Value::Array(ratios.iter().map(|&r| Value::U32(r)).collect()),
+        );
+        if let Some(n) = nextn {
+            key("nextn_predict_layers", Value::U32(n));
+        }
+        g.write(&path).unwrap();
+        parse_params(&GgufFile::open(&path).unwrap(), "qwen4exp").unwrap()
+    };
+    let sparse_head = params(&[0, 0, 0, 4, 4], 5, Some(1));
+    assert_eq!(sparse_head.qsa.as_ref().unwrap().head, 4);
+    assert!(sparse_head.mtp_sparse());
+    let dense_head = params(&[0, 0, 0, 4, 0], 5, Some(1));
+    assert!(!dense_head.mtp_sparse());
+    // No head in the file (Flash-Next's model file): the last layer is the target's.
+    let no_head = params(&[0, 0, 0, 4], 4, None);
+    assert_eq!(no_head.qsa.as_ref().unwrap().head, 4);
+    assert!(!no_head.mtp_sparse());
+}
+
+/// #1370: a pooled indexer key is rotated to its first member's M-RoPE position, `[t, row,
+/// col, t]` as llama.cpp's `set_input_kpool` does, not to the member's index in the sequence
+/// (the index and the position part after an image); text-only sequences keep `[p; 4]`.
+#[test]
+fn pool_rope_follows_mrope_after_images() {
+    use crate::model::core::{ImageSpan, Media};
+    assert_eq!(pool_rope(None, 0), [0; 4]);
+    assert_eq!(pool_rope(None, 4096), [4096; 4]);
+    // A 20 x 15 image at tokens 4..304: t = 4, the text after it from 4 + 20.
+    let rows: Vec<f32> = vec![0.0; 20 * 15];
+    let span = ImageSpan {
+        start: 4,
+        nx: 20,
+        ny: 15,
+        rows: rows.into(),
+    };
+    let m = Media::new(vec![span], 1);
+    assert_eq!(pool_rope(Some(&m), 0), [0; 4]);
+    assert_eq!(pool_rope(Some(&m), 4), [4; 4]);
+    assert_eq!(pool_rope(Some(&m), 4 + 20 + 3), [4, 5, 7, 4]);
+    assert_eq!(pool_rope(Some(&m), 308), [28; 4]);
+}
+
+#[test]
+fn a_step_with_draft_taps_skips_the_micro_batched_split() {
+    // `--tp-overlap`'s micro-batched layers hand no block inputs out (#1373): a step that
+    // taps for a draft model stays whole; one without (MTP's capture, plain steps) may split.
+    assert!(micro_with_taps(&[], false));
+    assert!(!micro_with_taps(&[1], true));
+    assert!(!micro_with_taps(&[0, 19, 39], true));
+    // A rank without the draft model (rank 0 alone drafts) stays whole like rank 0, so both
+    // issue the same exchanges.
+    assert!(!micro_with_taps(&[], true));
+    // Taps alone (no communicator told of them) still keep the step whole.
+    assert!(!micro_with_taps(&[1], false));
+}
+
+/// #1378: the packed pool keys (`cache_pkey-{il}`) of a model whose indexer keys are 128 wide:
+/// the pool-key view's row `c` is 64 bytes past row `c - 1`, the key of every pool's last cell
+/// and of every scratch cell has bytes of its own, all inside the view, and the bytes per block
+/// the fit counts are what the pool allocates.
+#[test]
+fn packed_pool_keys_do_not_overlap() {
+    use crate::model::core::{Hparams, KV_BLOCK, KvTypes};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let backend = Backend::cpu().unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let kpool = hp.arch.pool_key_rows();
+    assert_eq!(kpool, 4);
+    let n_blocks = 3;
+    let pool = KvPool::new_ring(
+        &hp,
+        backend.buffer_type(),
+        n_blocks,
+        &[il],
+        None,
+        KvTypes::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        KvPool::layer_block_bytes(&hp, il, KvTypes::default()),
+        pool.bytes_per_block()
+    );
+    let ctx = Context::new(4, 0);
+    let (raw, pooled) = pool.idx_rows(&ctx, il);
+    assert_eq!(raw.ne()[0], 128);
+    assert_eq!(pooled.ne()[0], 128);
+    assert_eq!(pooled.nb()[1], 64);
+    let key = 128 * 2;
+    let mut cells: Vec<usize> = (0..n_blocks * KV_BLOCK / kpool)
+        .map(|p| p * kpool + kpool - 1)
+        .collect();
+    cells.extend((0..QSA_SCRATCH).map(|i| pool.scratch_cell(i)));
+    let rows = pooled.ne()[1] as usize;
+    let mut spans: Vec<(usize, usize)> = cells
+        .iter()
+        .map(|&c| {
+            assert!(c < rows, "cell {c} past the view's {rows} rows");
+            assert!(c < raw.ne()[1] as usize, "cell {c} past the raw keys");
+            (c * 64, c * 64 + key)
+        })
+        .collect();
+    spans.sort_unstable();
+    for w in spans.windows(2) {
+        assert!(w[0].1 <= w[1].0, "pool keys {w:?} overlap");
+    }
+    // The keys run back to back from the first pool's, inside the view.
+    assert_eq!(spans[0].0, (kpool - 1) * 64);
+    assert!(spans.last().unwrap().1 <= (rows - 1) * 64 + key);
+}
+
+/// #1378: pool keys written through [`KvPool::set_pool_keys`] (ggml's `set_rows`, the path
+/// without `--kv-append`) into the packed pool-key cache read back whole from the view
+/// [`KvPool::idx_rows`] gives: neighbouring pools' keys, the last pool's and scratch cells',
+/// none clobbering another.
+#[test]
+fn packed_pool_keys_round_trip_through_set_rows() {
+    use crate::model::core::{Hparams, KV_BLOCK, KvTypes};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let mut backend = Backend::cpu().unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let kpool = hp.arch.pool_key_rows();
+    let n_blocks = 2;
+    let pool = KvPool::new_ring(
+        &hp,
+        backend.buffer_type(),
+        n_blocks,
+        &[il],
+        None,
+        KvTypes::default(),
+    )
+    .unwrap();
+    let ctx = Context::new(16, 16);
+    let rows = pool.idx_rows(&ctx, il).1.ne()[1] as usize;
+    let last_pool = n_blocks * KV_BLOCK - 1;
+    let cells = [
+        kpool - 1,
+        2 * kpool - 1,
+        last_pool,
+        pool.scratch_cell(0),
+        pool.scratch_cell(QSA_SCRATCH - 1),
+    ];
+    assert!(
+        cells.iter().all(|&c| c < rows),
+        "{cells:?} past the view's {rows} rows"
+    );
+    let d = 128usize;
+    let n = cells.len();
+    // Exact in F16: quarters below 64.
+    let vals: Vec<f32> = (0..d * n)
+        .map(|i| (i * 37 % 251) as f32 * 0.25 - 31.0)
+        .collect();
+    let keys = ctx.new_tensor(types::F32, &[d as i64, n as i64]).as_input();
+    let at = ctx.new_tensor(types::I64, &[n as i64]).as_input();
+    let ids = ctx.new_tensor(types::I32, &[n as i64]).as_input();
+    let written = pool.set_pool_keys(&ctx, il, keys, at);
+    assert_eq!(written.ne()[1] as usize, rows);
+    let read = ctx.get_rows(written, ids).as_output();
+    let mut graph = ctx.new_graph(16);
+    graph.expand(read);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    keys.set_f32(&vals);
+    let at_bytes: Vec<u8> = cells
+        .iter()
+        .flat_map(|&c| (c as i64).to_ne_bytes())
+        .collect();
+    at.set_bytes(&at_bytes);
+    ids.set_i32(&cells.iter().map(|&c| c as i32).collect::<Vec<_>>());
+    backend.compute(&graph).unwrap();
+    assert_eq!(read.to_f32(), vals);
+}
+
+/// #1375: a prompt group's depth class is the passes of its deepest position (so a 32K
+/// prompt's last chunk stays in one pass of 32,768 positions, and the class moves only every
+/// pass); decode and verify groups, and the passes off, have none.
+#[test]
+fn pass_depth_counts_the_deepest_positions_passes() {
+    let r = 32768;
+    let chunk = [0u32; 4096];
+    let mut g = pool_group(&chunk, 1, 0);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    // 32,730 positions at the step's end (a 32K prompt's last chunk): one pass.
+    let last = [0u32; 4058];
+    let mut g = pool_group(&last, 1, 28672);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    let mut g = pool_group(&chunk, 1, 28672);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    let mut g = pool_group(&chunk, 1, 28673);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 2);
+    // 122,217 positions: 4 passes; the deepest sequence of a group counts.
+    let mut g = pool_group(&chunk, 1, 122217 - 4096);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 4);
+    let mut g = pool_group(&chunk, 2, 0);
+    g.seqs[1].n_past = 70000;
+    assert_eq!(pass_depth(&g, r), 3);
+    // Passes off, and groups of at most 64 tokens (the decode kernels): none.
+    assert_eq!(pass_depth(&g, 0), 0);
+    let verify = [0u32; 4];
+    assert_eq!(pass_depth(&pool_group(&verify, 16, 100000), r), 0);
+    assert_eq!(pass_depth(&pool_group(&verify, 17, 100000), r), 4);
 }

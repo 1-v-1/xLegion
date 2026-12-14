@@ -160,6 +160,21 @@ impl MtpGraphs {
     }
 
     /// Bytes of the shared compute buffer (0 before the first graph).
+    /// The shared compute buffer's type (`None` before the first graph).
+    pub(super) fn buffer_type(&self) -> Option<BufferType> {
+        self.shared
+            .as_ref()
+            .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).base_type())
+    }
+
+    /// The kind's graphs from now on in a new shared buffer of `buft` (none kept).
+    pub(super) fn set_buffer_type(&mut self, buft: BufferType) {
+        self.kept.clear();
+        self.shared = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            ComputeAllocator::new(buft),
+        )));
+    }
+
     pub(super) fn buffer_size(&self) -> usize {
         self.shared.as_ref().map_or(0, |a| {
             a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size()

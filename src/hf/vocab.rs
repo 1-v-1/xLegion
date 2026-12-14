@@ -37,9 +37,18 @@ fn read_json(path: &Path) -> Result<Option<Json>, String> {
     }
 }
 
+/// `dir`'s `tokenizer.json`: Qwen4 checkpoints ship their own tokenizer code at the top and the
+/// `tokenizer.json` (same vocabulary) in `tokenizer-compat/`, so that one is read when the top has none.
+fn tokenizer_json(dir: &Path) -> Result<Option<Json>, String> {
+    match read_json(&dir.join("tokenizer.json"))? {
+        Some(t) => Ok(Some(t)),
+        None => read_json(&dir.join("tokenizer-compat").join("tokenizer.json")),
+    }
+}
+
 /// The id of the added token `content` in `dir`'s `tokenizer.json`.
 pub(super) fn added_token_id(dir: &Path, content: &str) -> Result<Option<u64>, String> {
-    let Some(tok) = read_json(&dir.join("tokenizer.json"))? else {
+    let Some(tok) = tokenizer_json(dir)? else {
         return Ok(None);
     };
     Ok(tok
@@ -68,7 +77,7 @@ pub(super) fn gpt2(
     vocab_size: u64,
     pre: &str,
 ) -> Result<(), String> {
-    let tok = read_json(&dir.join("tokenizer.json"))?
+    let tok = tokenizer_json(dir)?
         .ok_or("no tokenizer.json (only tokenizer.json vocabularies are supported)")?;
     let model = tok.get("model").ok_or("tokenizer.json: no `model`")?;
     if model.get("type").and_then(Json::as_str) != Some("BPE") {
@@ -278,19 +287,39 @@ pub(super) fn gpt2(
     }
 
     if template.is_none() {
-        template = match std::fs::read_to_string(dir.join("chat_template.jinja")) {
-            Ok(s) => Some(s),
-            Err(_) => read_json(&dir.join("chat_template.json"))?.and_then(|j| {
-                j.get("chat_template")
-                    .and_then(Json::as_str)
-                    .map(str::to_string)
-            }),
-        };
+        // Only Qwen4-35B-A3B's layout (`qwen4_moe`) puts its template in `tokenizer-compat/`.
+        let compat = matches!(
+            config.get("model_type").and_then(Json::as_str),
+            Some("qwen4_moe" | "qwen4_moe_text")
+        );
+        template = template_file(dir, compat)?;
     }
     if let Some(t) = template {
         b.set("tokenizer.chat_template", Value::String(t))?;
     }
     Ok(())
+}
+
+/// `dir`'s chat template file: `chat_template.jinja`, else `chat_template.json`'s, else, with
+/// `compat` (a Qwen4-35B-A3B checkpoint, laid out as for [`tokenizer_json`]),
+/// `tokenizer-compat/chat_template.jinja`.
+fn template_file(dir: &Path, compat: bool) -> Result<Option<String>, String> {
+    if let Ok(s) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
+        return Ok(Some(s));
+    }
+    let json = read_json(&dir.join("chat_template.json"))?.and_then(|j| {
+        j.get("chat_template")
+            .and_then(Json::as_str)
+            .map(str::to_string)
+    });
+    Ok(json.or_else(|| {
+        compat
+            .then(|| {
+                std::fs::read_to_string(dir.join("tokenizer-compat").join("chat_template.jinja"))
+                    .ok()
+            })
+            .flatten()
+    }))
 }
 
 /// The converter's `_parse_normalizer`.

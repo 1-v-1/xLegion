@@ -77,7 +77,11 @@ pub use mtp_graphs::set_kept as set_mtp_kept_graphs;
 pub use prompt_ahead::PromptNext;
 pub use prompt_ahead::set_enabled as set_prompt_build_ahead;
 pub use prompt_stats::set_logging as set_prompt_step_stats;
+pub use ready_buffers::enabled as prompt_buffer_reserve;
+pub use ready_buffers::kept_as_reserved as prompt_graphs_as_reserved;
+pub use ready_buffers::prompt_buffers;
 pub use ready_buffers::set_enabled as set_prompt_buffer_reserve;
+pub use ready_buffers::sharing as prompt_buffers_sharing;
 pub use remote::{Remote, from_wire, from_wire_with};
 pub use tp_lead::TpLead;
 pub use tp_media::MediaTable;
@@ -148,6 +152,12 @@ struct Stage {
     /// Compute buffers allocated at load for the kept prompt graphs, taken where a prompt
     /// graph would start a new allocator ([`ready_buffers`]).
     ready: Vec<ComputeAllocator>,
+    /// The reserved compute buffers the kept prompt graphs share instead (#836,
+    /// [`ready_buffers`]): each new prompt graph is allocated from one of them.
+    lanes: Vec<SharedAllocator>,
+    /// While a prompt graph is built beside the running one ([`prompt_ahead`]): the lane the
+    /// running graph is in, which the build must not plan or grow.
+    lane_running: Option<usize>,
     backend: Backend,
 }
 
@@ -187,9 +197,60 @@ impl Stage {
             flow_io_b: PinnedIo::default(),
             spare: None,
             ready: Vec::new(),
+            lanes: Vec::new(),
+            lane_running: None,
             layers,
             backend,
         })
+    }
+
+    /// The lane (index into `lanes`) kept graph `g` was allocated from, if any.
+    fn lane_of(&self, g: &KeptGraph) -> Option<usize> {
+        self.lanes.iter().position(|a| g.shares(a))
+    }
+
+    /// The lane a new prompt graph goes into: not the running graph's while one is built beside
+    /// it, else not the most recent prompt graph's. `None` without lanes.
+    fn pick_lane(&self) -> Option<usize> {
+        if self.lanes.len() < ready_buffers::PROMPT_BUFFERS {
+            return None;
+        }
+        let busy = self.lane_running.or_else(|| {
+            (self.mixed.iter().rev())
+                .filter(|(s, _)| !verify_kept::is_verify(s))
+                .find_map(|(_, g)| self.lane_of(g))
+        });
+        Some(match busy {
+            Some(b) => (b + 1) % self.lanes.len(),
+            None => 0,
+        })
+    }
+
+    /// Bytes kept graph `g`'s compute buffer counts for: its allocator's, none for a graph in a
+    /// lane (the lane counts once beside the graphs, [`Self::lanes_used_bytes`], #836).
+    fn graph_bytes(&self, g: &KeptGraph) -> usize {
+        if self.lane_of(g).is_some() {
+            0
+        } else {
+            g.allocator_size()
+        }
+    }
+
+    /// Bytes of the kept graphs' compute buffers: each graph's own, and each lane holding one
+    /// once (its graphs overlap in it, #836).
+    fn kept_bytes(&self) -> usize {
+        let graphs = || self.decode.iter().chain(&self.mixed);
+        let own: usize = graphs().map(|(_, g)| self.graph_bytes(g)).sum();
+        own + self.lanes_used_bytes()
+    }
+
+    /// Bytes of the lanes holding a kept graph, each once.
+    fn lanes_used_bytes(&self) -> usize {
+        let graphs = || self.decode.iter().chain(&self.mixed);
+        (self.lanes.iter())
+            .filter(|a| graphs().any(|(_, g)| g.shares(a)))
+            .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size())
+            .sum()
     }
 
     fn forget_graphs(&mut self) {
@@ -271,6 +332,16 @@ fn read_rows(
         }
         Some(via) => t.to_f32_via(via),
         None => t.to_f32(),
+    }
+}
+
+/// Issues the n-gram read-ahead `ahead` holds ([`Executor::prefetch_ngram_after_launch`]),
+/// emptying it.
+fn prefetch_ngram_ahead(model: &Model, ahead: &mut Vec<Vec<u32>>) {
+    for all in ahead.drain(..) {
+        if let Some((tok, before)) = all.split_last() {
+            model.prefetch_ngram(before, std::slice::from_ref(tok));
+        }
     }
 }
 
@@ -364,6 +435,39 @@ fn as_bytes_f32(values: &[f32]) -> &[u8] {
 
 type Kept = (Vec<GroupShape>, KeptGraph);
 
+/// Drops the kept graphs of `kept` allocated from `lane` (its buffer moved or was freed).
+fn drop_lane(kept: &mut Vec<Kept>, lane: &SharedAllocator) {
+    kept.retain(|(_, g)| !g.shares(lane));
+}
+
+/// After a lane failed to grow (#836): a stage's prompt graphs stop sharing. Its `lanes` go
+/// with the kept `mixed` graphs in them (a lane's memory is freed once no graph holds it, the
+/// running one's after it ran), and each prompt graph from now on takes a buffer of its own, no
+/// more of them than the KV fit charged ([`kept_as_charged`] on the executor's `prompt_kept`,
+/// `mixed_kept` and `lent`, at once, so the cap holds even when the build that left the lanes
+/// fails). Not one beside the lanes, which would hold a buffer more than the fit left room for.
+fn leave_lanes(
+    lanes: &mut Vec<SharedAllocator>,
+    mixed: &mut Vec<Kept>,
+    prompt_kept: &mut usize,
+    mixed_kept: &mut usize,
+    lent: bool,
+) {
+    for a in std::mem::take(lanes) {
+        drop_lane(mixed, &a);
+    }
+    kept_as_charged(prompt_kept, mixed_kept, lent);
+}
+
+/// [`Executor::keep_as_charged`] on its fields (`lent`: the expert cache is lent).
+fn kept_as_charged(prompt_kept: &mut usize, mixed_kept: &mut usize, lent: bool) {
+    let n = ready_buffers::kept_as_reserved(*prompt_kept, true, false);
+    *prompt_kept = n;
+    if !lent {
+        *mixed_kept = n;
+    }
+}
+
 fn kept_in<'k>(
     decode: &'k [Kept],
     mixed: &'k [Kept],
@@ -397,8 +501,9 @@ pub const LENT_SCRATCH: usize = 512 << 20;
 /// [`lent_scratch`]).
 fn step_hopeless(stage: &Stage, ctx: &Context, bytes: usize, lent: bool, before: usize) -> bool {
     let held = ctx.allocator_size();
+    // What dropping the kept graphs frees: not a lane (#836), whose graphs share its buffer.
     let kept = (stage.decode.iter().chain(&stage.mixed))
-        .map(|(_, g)| g.allocator_size())
+        .map(|(_, g)| stage.graph_bytes(g))
         .sum();
     let scratch = if lent && held <= before {
         LENT_SCRATCH
@@ -422,6 +527,18 @@ fn spill_type(stage: &Stage) -> Option<BufferType> {
 
 #[cfg(not(feature = "cuda"))]
 fn spill_type(_: &Stage) -> Option<BufferType> {
+    None
+}
+
+/// [`spill_type`] of a stage's backend.
+#[cfg(feature = "cuda")]
+fn backend_spill_type(backend: &Backend) -> Option<BufferType> {
+    let index = backend.name().strip_prefix("CUDA")?.parse().ok()?;
+    crate::residency::cuda::spill_type(index)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn backend_spill_type(_: &Backend) -> Option<BufferType> {
     None
 }
 
@@ -451,6 +568,55 @@ fn same_memory(had: BufferType, buft: BufferType) -> bool {
 #[cfg(not(feature = "cuda"))]
 fn same_memory(_: BufferType, _: BufferType) -> bool {
     true
+}
+
+/// VRAM a spilled step buffer leaves free beside itself when it moves back into VRAM
+/// ([`back_to_vram`]).
+#[cfg(feature = "cuda")]
+const BACK_TO_VRAM_ROOM: usize = 256 << 20;
+
+/// #1194: whether a step compute buffer of `bytes` in `had`, a spill type (built when VRAM ran
+/// short, so in host memory as far as it was), goes back to VRAM: `stage`'s device has it free
+/// now with [`BACK_TO_VRAM_ROOM`] beside. Asked at most every 250 ms per stage (a free-memory
+/// query); otherwise, or for a buffer in VRAM, `false` (reused as before). The bytes a step
+/// reads are the same wherever its buffer is.
+#[cfg(feature = "cuda")]
+fn back_to_vram(s: usize, backend: &Backend, had: BufferType, bytes: usize) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST: [AtomicU64; MAX_STAGES] = [const { AtomicU64::new(0) }; MAX_STAGES];
+    if !crate::residency::cuda::is_spill_type(had) {
+        return false;
+    }
+    let Some(last) = LAST.get(s) else {
+        return false;
+    };
+    let now = T0
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+        + 1;
+    let prev = last.load(Ordering::Relaxed);
+    if prev != 0 && now < prev + 250 {
+        return false;
+    }
+    last.store(now, Ordering::Relaxed);
+    let free = backend.device().memory().0;
+    let room = free >= bytes + BACK_TO_VRAM_ROOM;
+    if room {
+        tracing::info!(
+            stage = s,
+            mib = bytes >> 20,
+            free_mib = free >> 20,
+            "a spilled step compute buffer goes back to VRAM"
+        );
+    }
+    room
+}
+
+#[cfg(not(feature = "cuda"))]
+fn back_to_vram(_: usize, _: &Backend, _: BufferType, _: usize) -> bool {
+    false
 }
 
 /// Once a lent step's compute buffer is allocated, or when an allocation fails: the lent
@@ -583,6 +749,11 @@ pub struct Executor {
     par_mtp: Vec<par_mtp::ParMtpGraphs>,
     /// The take-in passes' compute buffer kept through an expert-cache lend ([`spare`]).
     mtp_spare: Option<ComputeAllocator>,
+    /// On a meta backend (`--tp` in one process): a second backend on the last stage's device
+    /// that runs the MTP passes, so the target's step graph and the head's pass graphs stay
+    /// built on a backend each instead of being rebuilt every time the other ran
+    /// ([`Backend::sibling`]). Work moves between the two only after the other is idle.
+    mtp_backend: Option<Backend>,
     /// Paged attention's block-table width: the most blocks one sequence can have.
     max_seq_blocks: usize,
     /// Layers whose outputs every step returns ([`Self::capture_hidden`]).
@@ -613,6 +784,11 @@ pub struct Executor {
     prompt_kept: usize,
     /// A long prompt borrows the expert cache ([`Self::lend_experts`]): one kept mixed graph.
     cache_lent: bool,
+    /// `--expert-grouped` (#1369): the expert cache's [`ExpertResidency::home_gen`] the kept
+    /// prompt graphs were built under ([`Self::experts_home_graphs`]).
+    ///
+    /// [`ExpertResidency::home_gen`]: crate::residency::experts::ExpertResidency::home_gen
+    home_gen: u64,
     /// The bounded host tier (#37): lent steps' buffers pad as staged passes
     /// ([`ComputeAllocator::pass`]; [`Self::set_tier_passes`]).
     tier_passes: bool,
@@ -700,6 +876,10 @@ pub struct Executor {
     step_laps: Option<crate::tp_net::StepLaps>,
     /// The host time the last stage launch spent writing its late n-gram rows (`launch_stage`).
     late_rows_took: std::time::Duration,
+    /// N-gram rows to read ahead once the next MTP pass is launched or a step starts
+    /// ([`Self::prefetch_ngram_after_launch`]): per entry a sequence's tokens, the last one's
+    /// rows asked for.
+    ngram_ahead: Vec<Vec<u32>>,
     /// See [`Self::set_mtp_ahead`].
     mtp_ahead: bool,
     /// The inputs the last MTP pass queued for the next one ([`mtp_ahead`]), until the next
@@ -934,6 +1114,7 @@ impl Executor {
             mtp_mixed: MtpGraphs::new(mtp_graphs::kept()),
             par_mtp: Vec::new(),
             mtp_spare: None,
+            mtp_backend: None,
             max_seq_blocks: kv_blocks.max(1),
             hidden: Vec::new(),
             spare_rows: rows_out::Spare::default(),
@@ -947,6 +1128,7 @@ impl Executor {
             mixed_kept: MIXED_KEPT,
             prompt_kept: MIXED_KEPT,
             cache_lent: false,
+            home_gen: 0,
             tier_passes: false,
             exact_steps: false,
             mixed_aside: 0,
@@ -986,6 +1168,7 @@ impl Executor {
             front_clock: Default::default(),
             step_laps: None,
             late_rows_took: std::time::Duration::ZERO,
+            ngram_ahead: Vec::new(),
             mtp_ahead: false,
             mtp_staged: None,
             mtp_pipe_rows: 0,
@@ -1018,6 +1201,20 @@ impl Executor {
 
     fn last(&self) -> &Stage {
         self.stages.last().expect("at least one stage")
+    }
+
+    /// Whether the MTP passes get a backend of their own ([`Self::mtp_backend`]): one stage on
+    /// a meta backend with `--meta-co-init` (without it the step's graphs are initialized
+    /// again every step, so each run rebuilds anyway), an architecture that asks for it, and
+    /// no pass that overlaps other work on the stage's stream (staged or piped passes).
+    fn mtp_sibling_wanted(&self) -> bool {
+        crate::ggml::co_init::on()
+            && self.stages.len() == 1
+            && self.last().backend.is_meta()
+            && self.model.hp.arch.mtp_own_backend()
+            && self.remote.is_none()
+            && !self.mtp_ahead()
+            && !self.par.every_step
     }
 
     /// The weight bytes and time of the steps run since start, by kind of step (#391): what
@@ -1402,8 +1599,24 @@ impl Executor {
         self.prompt_kept
     }
 
+    /// After a stage left its lanes ([`leave_lanes`], #836) or a lend dropped them
+    /// ([`Self::lend_experts`]): as many kept prompt graphs as the KV fit charged shared
+    /// buffers for, each in a buffer of its own ([`ready_buffers::kept_as_reserved`]), as at
+    /// a load whose lanes did not form. Fresh plans, so the same bits; the graphs kept go on
+    /// as kept.
+    fn keep_as_charged(&mut self) {
+        kept_as_charged(&mut self.prompt_kept, &mut self.mixed_kept, self.cache_lent);
+    }
+
+    /// Whether the kept prompt graphs share the buffers [`Self::reserve_prompt_buffers`]
+    /// reserved (#836, [`ready_buffers`]).
+    pub fn prompt_buffers_shared(&self) -> bool {
+        self.stages.iter().any(|s| !s.lanes.is_empty())
+    }
+
     /// Allocates now, on each stage that keeps its prompt graphs' buffers with headroom (an
-    /// integrated GPU's), one compute buffer per kept mixed graph, as big as a prompt step of
+    /// integrated GPU's), one compute buffer per kept mixed graph (with fresh plans on one
+    /// stage at most two, which the kept prompt graphs then share, #836), as big as a prompt step of
     /// `tokens` tokens after `n_past` needs ([`Self::measure_prompt_step`]), and writes each
     /// once ([`ready_buffers`]). Per stage: the buffers reserved and the bytes measured
     /// (`(0, 0)` where none is wanted). A buffer that does not fit is skipped with a warning.
@@ -1417,11 +1630,13 @@ impl Executor {
         // Not where a byte budget bounds the kept graphs (`set_compute_budget`): bigger
         // buffers would count against it.
         let budgeted = |s: usize| self.compute_budget.get(s).is_some_and(|&b| b > 0);
+        // Shared by the kept prompt graphs only where every graph is planned afresh (#836).
+        let sharing = ready_buffers::sharing(self.stages.len() == 1, crate::ggml::fresh_plans());
         let wanted: Vec<usize> = (self.stages.iter().enumerate())
             .map(|(s, st)| {
                 let kind = st.backend.device().kind();
                 let meta = st.backend.is_meta();
-                let n = ready_buffers::wanted(on, kind, meta, lent, self.mixed_kept);
+                let n = ready_buffers::wanted(on, kind, meta, lent, self.mixed_kept, sharing);
                 if budgeted(s) { 0 } else { n }
             })
             .collect();
@@ -1459,6 +1674,12 @@ impl Executor {
                 }
             }
             out.push((st.ready.len(), if wanted[s] > 0 { bytes } else { 0 }));
+            // Shared by the kept prompt graphs, each planned afresh (#836).
+            if ready_buffers::shared(sharing, st.ready.len()) {
+                st.lanes = (st.ready.drain(..))
+                    .map(|a| std::sync::Arc::new(std::sync::Mutex::new(a.with_fresh_plans(true))))
+                    .collect();
+            }
         }
         Ok(out)
     }
@@ -1487,11 +1708,12 @@ impl Executor {
         // The buffers reserved for the kept prompt graphs stay out of a measurement (its
         // graphs are dropped, and their buffers with them).
         let ready: Vec<_> = (self.stages.iter_mut())
-            .map(|s| std::mem::take(&mut s.ready))
+            .map(|s| (std::mem::take(&mut s.ready), std::mem::take(&mut s.lanes)))
             .collect();
         let out = self.measure_groups_now(parts);
-        for (s, r) in self.stages.iter_mut().zip(ready) {
+        for (s, (r, l)) in self.stages.iter_mut().zip(ready) {
             s.ready = r;
+            s.lanes = l;
         }
         out
     }
@@ -1658,11 +1880,17 @@ impl Executor {
                 .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size())
                 .sum()
         } else {
+            // The lanes once (#836), the graphs in them not again.
+            let lanes: usize = (st.lanes.iter())
+                .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size())
+                .sum();
             st.decode
                 .iter()
                 .chain(&st.mixed)
+                .filter(|(_, k)| st.lane_of(k).is_none())
                 .map(|(_, k)| k.allocator_size())
-                .sum()
+                .sum::<usize>()
+                + lanes
         };
         let piped = st.piped_shared.as_ref().map_or(0, |a| {
             a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size()
@@ -1699,12 +1927,13 @@ impl Executor {
         self.stages[0].saved.n_slots()
     }
 
-    /// Moves every stage's saved states ([`Pool::Saved`], prefix caching's) into pinned host
-    /// memory (#441), empty: a save or a resume then copies one state over the host link, and
-    /// the VRAM they took is free for what is sized after them (the expert cache's slots). A
-    /// stage whose device has no pinned host memory keeps its pool. Returns the bytes moved per
-    /// stage.
-    pub fn saved_states_to_host(&mut self) -> Result<Vec<usize>, ModelError> {
+    /// Puts every stage's saved states ([`Pool::Saved`], prefix caching's) in pinned host
+    /// memory (#441), `slots` empty ones: a save or a resume then copies one state over the
+    /// host link, and VRAM is free for what is sized after them (the expert cache's slots, or a
+    /// context, #1263). Built with no saved slots, the executor never holds them in VRAM. A
+    /// stage whose device has no pinned host memory keeps them in its own (`slots` of them).
+    /// Returns the bytes put in host memory per stage.
+    pub fn saved_states_to_host(&mut self, slots: usize) -> Result<Vec<usize>, ModelError> {
         self.wait_commit();
         // GLM's parallel steps keep each GPU's share of the states ([`Executor::new_glm_par`]):
         // the host pool takes the same shapes, or a save or resume copies across mismatched
@@ -1716,16 +1945,16 @@ impl Executor {
         let hp = shard.as_ref().unwrap_or(&self.model.hp);
         let mut moved = Vec::with_capacity(self.stages.len());
         for s in &mut self.stages {
-            let host = match s.backend.device().host_buffer_type() {
-                Some(buft) if !s.saved.is_host() => buft,
-                _ => {
+            let (buft, host) = match s.backend.device().host_buffer_type() {
+                Some(buft) if !s.saved.is_host() => (buft, true),
+                _ if s.saved.n_slots() == slots => {
                     moved.push(0);
                     continue;
                 }
+                _ => (s.backend.buffer_type(), false),
             };
-            let n = s.saved.n_slots();
-            s.saved = StatePool::new_layers(hp, host, n, s.layers.clone())?;
-            moved.push(s.saved.bytes());
+            s.saved = StatePool::new_layers(hp, buft, slots, s.layers.clone())?;
+            moved.push(if host { s.saved.bytes() } else { 0 });
         }
         Ok(moved)
     }
@@ -1866,6 +2095,14 @@ impl Executor {
     /// [`Model::has_mtp`]), laid out like the target's: same block ids.
     pub fn enable_mtp(&mut self) -> Result<(), ModelError> {
         assert!(self.model.has_mtp(), "the model has no MTP head");
+        if !self.mtp_enabled {
+            // A capture of the last layer changes with it (`StepOpts::mtp`: qwen4exp's
+            // residual streams instead of a draft model's tap): no target graph built before
+            // is reused.
+            for s in &mut self.stages {
+                s.forget_graphs();
+            }
+        }
         self.mtp_enabled = true;
         // The head's wide matrices requantized, so each draft pass reads fewer bytes (drafts
         // only: the output stays exact).
@@ -1902,6 +2139,9 @@ impl Executor {
                 "MTP drafts with a copy of the output head's picked rows"
             );
         }
+        if self.mtp_backend.is_none() && self.mtp_sibling_wanted() {
+            self.mtp_backend = Some(self.last().backend.sibling()?);
+        }
         if self.model.hp.arch.mtp_shares_kv() {
             // The head reads the target's cache.
             return Ok(());
@@ -1933,6 +2173,13 @@ impl Executor {
     /// target's last, see [`crate::model::core::Arch::mtp_shares_kv`]).
     pub fn mtp_shares_kv(&self) -> bool {
         self.model.hp.arch.mtp_shares_kv()
+    }
+
+    /// Whether the last stage runs on a meta backend with `--meta-co-init`: a verify step of
+    /// another shape than the step before initializes the step's graphs again, so it costs far
+    /// more than one in a run ([`crate::spec::depth::DepthModel::steady_prices`]).
+    pub fn meta_co_init(&self) -> bool {
+        crate::ggml::co_init::on() && self.last().backend.is_meta()
     }
 
     /// The width of the residual rows an MTP pass reads and returns.
@@ -2239,7 +2486,20 @@ impl Executor {
         ahead: Ahead<'_, '_>,
     ) -> Result<Pass, ModelError> {
         let t = std::time::Instant::now();
+        // On the head's own backend (`mtp_backend`): the stage's work done first, the pass
+        // done before the stage's next work, so the two streams run one after the other, in
+        // the order one stream ran them.
+        if let Some(b) = self.mtp_backend.as_mut() {
+            let stage = self.stages.last_mut().expect("at least one stage");
+            stage.backend.synchronize();
+            std::mem::swap(&mut stage.backend, b);
+        }
         let out = self.mtp_pass_run(groups, h, ahead);
+        if let Some(b) = self.mtp_backend.as_mut() {
+            let stage = self.stages.last_mut().expect("at least one stage");
+            std::mem::swap(&mut stage.backend, b);
+            b.synchronize();
+        }
         // The commit launches it started (or, failing early, held): queued before anything
         // else uses their GPUs.
         self.par.join_held();
@@ -2401,15 +2661,45 @@ impl Executor {
                 )
             });
             slot.evict_for_one();
+            // #1194: a buffer that spilled into host memory goes back to VRAM once there is
+            // room (its graphs are built again).
+            if slot
+                .buffer_type()
+                .is_some_and(|t| back_to_vram(last_stage, backend, t, slot.buffer_size()))
+            {
+                slot.clear();
+            }
             let before = slot.buffer_size();
             let size = graph_size(shape.len());
+            let mut spilled = false;
             let (ctx, parts) = loop {
                 let ctx = Context::new(size, size);
                 let parts = {
                     let (graph, g) = self.model.build_mtp(&ctx, kv, rec, &shape)?;
-                    match slot.alloc(&ctx, &graph, backend.buffer_type()) {
+                    let buft = slot.buffer_type().unwrap_or_else(|| backend.buffer_type());
+                    match slot.alloc(&ctx, &graph, buft) {
                         // As for the step graphs: the graphs a restore hands its thread.
                         Err(GgmlError::Alloc { .. }) if self.freeing.wait() => continue,
+                        // #1194: out of VRAM, the kind's buffer spills into host memory (VRAM
+                        // first) as the step graphs' do, instead of failing the step.
+                        Err(GgmlError::Alloc { bytes, .. }) if !spilled => {
+                            let Some(spill) = backend_spill_type(backend) else {
+                                return Err(GgmlError::Alloc {
+                                    bytes,
+                                    buffer: backend.name(),
+                                }
+                                .into());
+                            };
+                            tracing::warn!(
+                                need_mib = bytes >> 20,
+                                "out of VRAM for an MTP pass's compute buffer: allocating it in \
+                                 unified memory (VRAM, then host memory)"
+                            );
+                            spilled = true;
+                            slot.clear();
+                            slot.set_buffer_type(spill);
+                            continue;
+                        }
                         r => r?,
                     }
                     let mut list = g.inputs.list();
@@ -2531,6 +2821,13 @@ impl Executor {
             }
         }
         let t_launched = t_pass.elapsed();
+        // While the head computes: the n-gram read-ahead out since the last pass is taken in
+        // (its reads were issued a pass ago), then the one the last pass's picks asked for is
+        // issued (#1375). Host work only, the same rows.
+        if !self.ngram_ahead.is_empty() {
+            self.model.settle_ngram();
+            prefetch_ngram_ahead(&self.model, &mut self.ngram_ahead);
+        }
         // The other GPUs' commit launches, held for this (`commit_par`): beside the head.
         self.par.start_held();
         let reads = (n_out > 0).then(|| {
@@ -2897,6 +3194,19 @@ impl Executor {
         if touched {
             self.flush_commits()?;
         }
+        // A pool that defers lays its replay windows out at the step's width (#1371,
+        // `SpecPool::before_verify`): one width a step.
+        let width = |g: &Group<'_>| g.seqs.first().map_or(0, |q| q.tokens.len());
+        let mut verify = groups.iter().filter(|g| g.verify).map(width);
+        let compact = |s: &Stage| s.spec.as_ref().is_some_and(|p| p.compact());
+        if self.stages.iter().any(compact)
+            && let Some(w) = verify.next()
+        {
+            assert!(
+                verify.all(|v| v == w),
+                "verify groups of different widths in one step"
+            );
+        }
         for s in &mut self.stages {
             if let Some(p) = s.spec.as_ref() {
                 for g in groups.iter().filter(|g| g.verify) {
@@ -3069,6 +3379,8 @@ impl Executor {
     /// micro-chunk.
     pub fn step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         self.applied.clear();
+        // The last draft pass's read-ahead, before this step's fill asks for its rows.
+        self.issue_ngram_ahead();
         if self.tp.is_some() {
             self.prompt_next = None;
             // A DFlash prompt step's first row read back goes to every rank (`tp_step`): each
@@ -3190,6 +3502,31 @@ impl Executor {
     /// Only the next step reads it.
     pub fn set_hidden_from(&mut self, row: usize) {
         self.hidden_from = row;
+    }
+
+    /// Reads the n-gram rows of `tokens`' last token ahead (its predecessors before it), as
+    /// [`Model::prefetch_ngram`] does, once the next MTP pass is launched rather than now: an
+    /// MTP draft round asks for each pick's rows, and issuing them right after a pass (page
+    /// reads submitted per sequence, ~0.3-0.7 ms of host time at 16 sequences on a GB10) kept
+    /// the GPU idle before the next pass (#1375). The round's last asks go out at its end
+    /// ([`Self::issue_ngram_ahead`]). The reads only fill the n-gram store's cache: the same
+    /// rows either way.
+    pub fn prefetch_ngram_after_launch(&mut self, tokens: Vec<u32>) {
+        if !tokens.is_empty() {
+            self.ngram_ahead.push(tokens);
+        }
+    }
+
+    /// Issues the read-ahead [`Self::prefetch_ngram_after_launch`] holds now, after taking in
+    /// the read-ahead still out (its AIO slots come free, so the new batches go out as AIO
+    /// rather than to the I/O threads): the end of a draft round, whose last picks the next
+    /// verify step's fill reads (#1375). Nothing when none is held.
+    pub fn issue_ngram_ahead(&mut self) {
+        if self.ngram_ahead.is_empty() {
+            return;
+        }
+        self.model.settle_ngram();
+        prefetch_ngram_ahead(&self.model, &mut self.ngram_ahead);
     }
 
     /// The last step's host laps (`--tp-profile`), if it ran as one round of one stage (a
@@ -3795,8 +4132,9 @@ impl Executor {
 
     /// The step as micro-chunks (see [`Self::step`]): itself, unless it gathers more than the
     /// budget ([`Self::budget_chunks`]), or it is one prompt chunk (one sequence, not a verify)
-    /// longer than the micro-chunk on several stages and its logits are the last token's or
-    /// none, or such a chunk after other groups ([`Self::set_pipeline_riders`]).
+    /// longer than the micro-chunk on several stages and its logits are the last token's, none
+    /// or a scored tail ([`taper::splits`]), or such a chunk after other groups
+    /// ([`Self::set_pipeline_riders`]).
     fn micro_chunks<'g>(&self, groups: &[Group<'g>]) -> Vec<Vec<Group<'g>>> {
         let chunks = self.budget_chunks(groups);
         if chunks.len() > 1 {
@@ -3814,7 +4152,7 @@ impl Executor {
             && micro > 0
             && seq.tokens.len() > micro
             && !lead.verify
-            && seq.logits.last_only()
+            && taper::splits(seq.logits)
         {
             let mut out = vec![riders.to_vec()];
             out.extend(self.micro_chunks(std::slice::from_ref(lead)));
@@ -3849,8 +4187,12 @@ impl Executor {
         }
         let [seq] = &g.seqs[..] else { return whole };
         let n = seq.tokens.len();
-        let last_only = seq.logits.last_only();
-        if self.stages.len() < 2 || micro == 0 || n <= micro || g.verify || !last_only {
+        if self.stages.len() < 2
+            || micro == 0
+            || n <= micro
+            || g.verify
+            || !taper::splits(seq.logits)
+        {
             return whole;
         }
         let mut sizes = taper::micro_sizes(n, micro, self.micro_taper);
@@ -3876,7 +4218,7 @@ impl Executor {
                         n_past: seq.n_past + at,
                         blocks: seq.blocks,
                         ring: seq.ring,
-                        logits: if end == n { seq.logits } else { Logits::None },
+                        logits: taper::micro_logits(seq.logits, n, at, end),
                         media: seq.media,
                     }],
                     verify: false,
@@ -3892,10 +4234,11 @@ impl Executor {
             return Vec::new();
         }
         let layers = &self.stages[s].layers;
+        let (arch, n_layer) = (&self.model.hp.arch, self.model.hp.n_layer);
         self.hidden
             .iter()
             .copied()
-            .filter(|il| layers.contains(il))
+            .filter(|&il| layers.contains(&arch.capture_runs_in(il, n_layer)))
             .collect()
     }
 
@@ -3930,6 +4273,17 @@ impl Executor {
             ..
         } = &mut self.stages[s];
         if let Some(kept) = kept_in(decode, mixed, shape) {
+            // One sequence's decode and verify graphs (a graph per draft depth) stay filed
+            // together under `--meta-co-init`: a change of depth runs the next one as it is.
+            if shape.iter().map(|g| g.n_seqs).sum::<usize>() == 1
+                && shape.iter().all(|g| g.verify || g.n_tok == 1)
+            {
+                backend.pin_kept(kept);
+            }
+            // A prompt step's graph: initialized alone, the step's graphs behind its launch.
+            if shape.iter().any(|g| !g.verify && g.n_tok > 1) {
+                backend.solo_kept(kept);
+            }
             backend.ready_kept(kept)?;
         }
         Ok(())
@@ -3937,6 +4291,20 @@ impl Executor {
 
     /// [`Self::prepare`] without making the graph ready.
     fn build_kept(&mut self, s: usize, shape: &[GroupShape]) -> Result<(), ModelError> {
+        // #1194: a kept graph whose buffer spilled into host memory is built again in VRAM once
+        // its device has the room (not while the cache is lent: its steps' buffers differ).
+        if !self.cache_lent {
+            let st = &mut self.stages[s];
+            let spilled = st
+                .kept(shape)
+                .and_then(|g| Some((g.allocator_type()?, g.allocator_size())))
+                .is_some_and(|(t, bytes)| back_to_vram(s, &st.backend, t, bytes));
+            if spilled {
+                for list in [&mut st.mixed, &mut st.decode] {
+                    list.retain(|(x, _)| x != shape);
+                }
+            }
+        }
         if self.stages[s].kept(shape).is_some() {
             // Most recent last.
             let st = &mut self.stages[s];
@@ -4056,11 +4424,21 @@ impl Executor {
                 })
                 .clone()
         });
-        let allocator = match shared {
-            Some(_) => None,
-            None => Some(
+        // A prompt graph where the kept prompt graphs share the reserved buffers (#836): the
+        // lane it goes into ([`Stage::pick_lane`]).
+        let mut lane = (!meta && !lent && !decode && !verify_kept::is_verify(shape))
+            .then(|| stage.pick_lane())
+            .flatten();
+        let allocator = match (&shared, lane) {
+            (Some(_), _) | (None, Some(_)) => None,
+            (None, None) => Some(
                 old.and_then(|(_, g)| g.into_allocator())
                     .filter(|a| same_memory(a.base_type(), buft))
+                    // #1194: a spilled buffer is not reused once its VRAM is free again.
+                    .filter(|a| {
+                        lent || a.base_type() == buft
+                            || !back_to_vram(s, &stage.backend, a.base_type(), a.buffer_size())
+                    })
                     // The first graph after an expert-cache restore: the buffer kept for it.
                     .or_else(|| {
                         let a = if lent { None } else { stage.spare.take() }?;
@@ -4090,7 +4468,10 @@ impl Executor {
             ),
         };
         let mut allocator = allocator;
-        let before = allocator.as_ref().map_or(0, ComputeAllocator::buffer_size);
+        let before = match lane {
+            Some(l) => (stage.lanes[l].lock().unwrap_or_else(|e| e.into_inner())).buffer_size(),
+            None => allocator.as_ref().map_or(0, ComputeAllocator::buffer_size),
+        };
         let t_build = std::time::Instant::now();
         // Out of memory with other graphs kept: once more without them (#430); then, where
         // there is unified memory, once more in a buffer that spills into host memory.
@@ -4235,7 +4616,45 @@ impl Executor {
                         }
                         Err(e) => return Err(e.into()),
                     },
-                    (None, None) => unreachable!(),
+                    // A prompt graph in a lane (#836).
+                    (None, None) => {
+                        let Some(l) = lane else { unreachable!() };
+                        let a = stage.lanes[l].clone();
+                        match ctx.alloc_graph_shared(&graph, &a) {
+                            // The buffer moved: the lane's other kept graphs point into the old
+                            // one (none of them runs: see `pick_lane`).
+                            Ok(moved) => {
+                                if moved {
+                                    drop_lane(&mut stage.mixed, &a);
+                                }
+                            }
+                            // A failed plan may have freed the lane's buffer: the stage leaves its
+                            // lanes (their graphs go with them), and this graph is built in a
+                            // buffer of its own as without lanes, not kept beside the other lane.
+                            Err(GgmlError::Alloc { .. }) => {
+                                // By field: `opts` holds the stage's other parts. The kept
+                                // count drops now, before an error below can return.
+                                leave_lanes(
+                                    &mut stage.lanes,
+                                    &mut stage.mixed,
+                                    &mut self.prompt_kept,
+                                    &mut self.mixed_kept,
+                                    lent,
+                                );
+                                tracing::debug!(
+                                    stage = s,
+                                    lane = l,
+                                    "out of memory in a shared prompt compute buffer: the \
+                                     shared buffers dropped, built in a buffer of its own"
+                                );
+                                lane = None;
+                                allocator =
+                                    Some(headroom::step_allocator(buft, padded, roomy, passes));
+                                continue;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                 }
                 KeptParts::new(&graph, &inputs.list())
             };
@@ -4448,6 +4867,7 @@ impl Executor {
         let picks = super::Picks {
             stop: &self.stop_tokens,
             exact,
+            split: shape.first().is_some_and(|g| g.head_half != 0),
         };
         // Every captured layer an F32 matrix on that device, or all are read back.
         let on_device = stay_on.and_then(|dev| {
@@ -4516,8 +4936,12 @@ impl Executor {
                 // vocabulary, and its value.
                 half => {
                     let off = super::head_split::range(n_vocab, half).0 as u32;
-                    let (cols, vals) =
-                        crate::model::cluster_select::join_best(&o.argmax, o.rows.len());
+                    let arch = &self.model.hp.arch;
+                    let (cols, vals) = arch
+                        .head_share_best(&o.argmax, o.rows.len())
+                        .unwrap_or_else(|| {
+                            crate::model::cluster_select::join_best(&o.argmax, o.rows.len())
+                        });
                     out.argmax.extend(
                         cols.into_iter()
                             .map(|c| if c == u32::MAX { c } else { c + off }),
@@ -4549,6 +4973,15 @@ impl Executor {
         }
         self.keep_spares();
         self.drop_mixed();
+        // The shared prompt buffers too (#836): the lend wants their memory. Graphs kept after
+        // the restore take buffers of their own, no more than the KV fit charged.
+        let shared = self.prompt_buffers_shared();
+        for s in &mut self.stages {
+            s.lanes.clear();
+        }
+        if shared {
+            self.keep_as_charged();
+        }
         // A long prompt's steps share one graph shape but the last: one compute buffer per
         // stage, not one per shape kept.
         self.mixed_kept = LENT_MIXED_KEPT;
@@ -4560,6 +4993,44 @@ impl Executor {
             .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))?;
         self.alloc_spares();
         Ok(true)
+    }
+
+    /// Makes the next [`Self::lend_experts`] lean ([`ExpertResidency::set_lean_lend`], #1369):
+    /// slot tails its staging does not take stay mapped. Nothing without an expert cache.
+    ///
+    /// [`ExpertResidency::set_lean_lend`]: crate::residency::experts::ExpertResidency::set_lean_lend
+    pub fn set_lean_lend(&mut self, on: bool) {
+        if let Some(r) = self.model.experts_mut() {
+            r.set_lean_lend(on);
+        }
+    }
+
+    /// Per CUDA device, the bytes of the slot tails a lean lend left mapped
+    /// ([`ExpertResidency::lean_left_bytes`]).
+    ///
+    /// [`ExpertResidency::lean_left_bytes`]: crate::residency::experts::ExpertResidency::lean_left_bytes
+    pub fn lean_left_bytes(&self) -> Vec<(usize, u64)> {
+        self.model
+            .experts()
+            .map_or_else(Vec::new, |r| r.lean_left_bytes())
+    }
+
+    /// After a lean lend: lends the slot tails it left mapped ([`ExpertResidency::lend_rest`]),
+    /// for what needs the VRAM a full lend frees (a long prompt's steps, the KV pools' tail).
+    /// The bytes freed.
+    ///
+    /// [`ExpertResidency::lend_rest`]: crate::residency::experts::ExpertResidency::lend_rest
+    pub fn lend_rest(&mut self) -> Result<u64, ModelError> {
+        if !self.model.experts().is_some_and(|r| r.lean_left()) {
+            return Ok(0);
+        }
+        self.wait_commit();
+        self.flush_deferred()?;
+        self.model
+            .experts_mut()
+            .expect("checked above")
+            .lend_rest()
+            .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))
     }
 
     /// Marks the lend as a short prompt's, or not ([`ExpertResidency::set_short_lend`], #37):
@@ -4672,6 +5143,14 @@ impl Executor {
         self.restore_experts_leaving(&[])
     }
 
+    /// The last restore's refill thread is still mapping the slots' VRAM: hold a lend off
+    /// until it lands ([`ExpertResidency::refill_in_flight`]).
+    ///
+    /// [`ExpertResidency::refill_in_flight`]: crate::residency::experts::ExpertResidency::refill_in_flight
+    pub fn expert_refill_in_flight(&self) -> bool {
+        self.model.experts().is_some_and(|r| r.refill_in_flight())
+    }
+
     /// [`Self::restore_experts`] that leaves `(CUDA index, bytes)` of each device's lent slots
     /// without VRAM ([`ExpertResidency::restore_leaving`]): the KV pools' tail holds it
     /// (`--kv-vmm-keep`, #814). [`Self::refill_experts`] gives them VRAM again.
@@ -4747,6 +5226,31 @@ impl Executor {
                 .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}")))),
             None => Ok(()),
         }
+    }
+
+    /// `--expert-grouped` (#1369), before a step: once a refill brought layers' experts back to
+    /// their VRAM slots ([`ExpertResidency::home_gen`]), drops the kept prompt graphs, so the
+    /// next ones take the grouped op that graphs built while those experts were read from host
+    /// memory left out. Both run ggml's bits: the outputs do not change. Nothing to do with the
+    /// op off, while lent, or with no change.
+    ///
+    /// [`ExpertResidency::home_gen`]: crate::residency::experts::ExpertResidency::home_gen
+    pub fn experts_home_graphs(&mut self) -> Result<(), ModelError> {
+        if !super::mmid_group::on() {
+            return Ok(());
+        }
+        let Some(r) = self.model.experts().filter(|r| !r.is_lent()) else {
+            return Ok(());
+        };
+        let generation = r.home_gen();
+        if generation == self.home_gen {
+            return Ok(());
+        }
+        self.home_gen = generation;
+        self.wait_commit();
+        self.flush_deferred()?;
+        self.drop_mixed();
+        Ok(())
     }
 
     /// Refills the expert slots [`Self::restore_experts_leaving`] left without VRAM, while the

@@ -22,6 +22,10 @@
 //!   each expert's whole down matrix is read and its columns repacked ([`nvfp4_cols`]).
 //! - Everything else (embeddings, hyper-connection mixers, norms, the output head, the MTP
 //!   block's `nextn.*`): mirrored.
+//! - **`--dense-fp8` copies** ([`crate::hf::dense_fp8`], #1382): cut as the weight they copy
+//!   ([`copy_piece`]): the codes as the weight, the per-row scales by the same rows where the
+//!   weight's rows are cut and whole where its columns are (each row keeps its whole row's
+//!   scale), as Flash-Next's ([`super::qwen4::copy_piece`]).
 
 #[cfg(test)]
 mod tests;
@@ -246,6 +250,68 @@ pub fn piece(
     })
 }
 
+/// How the `--dense-fp8` copy of a weight cut as `weight` is cut (#1382): its codes (I8, the
+/// weight's shape) as the weight; its row scales (F32, one per output row) by the same items
+/// where the weight's output rows are cut ([`Piece::Outer`] of a matrix), whole where its input
+/// columns are or it is mirrored. A row then keeps its whole row's scale on every rank, so a
+/// rank's codes are the one-machine copy's codes of its columns.
+pub fn copy_piece(weight: Piece, scales: bool) -> Result<Piece, String> {
+    Ok(match (weight, scales) {
+        (Piece::Rows(..), _) => return Err("an FP8 copy of a stack of experts".into()),
+        (p, false) => p,
+        (p @ Piece::Outer(..), true) => p,
+        (Piece::Cols(..) | Piece::Mirrored, true) => Piece::Mirrored,
+    })
+}
+
+/// [`piece`] for `t`, the codes or row scales (`scales`) of the `--dense-fp8` copy of `weight`
+/// ([`super::qwen4::copy_of`]), cut by [`copy_piece`] from the weight's cut. A copy whose shape
+/// is not the weight's (codes) or one value per its rows (scales), or whose share of a column
+/// cut is not a multiple of 64 columns (what the FP8 matmuls take), is refused.
+#[allow(clippy::too_many_arguments)]
+fn copy_cut(
+    d: &Dims,
+    t: &TensorInfo,
+    weight: Option<&TensorInfo>,
+    scales: bool,
+    kda_heads: &dyn Fn(usize) -> Option<u64>,
+    down: &dyn Fn(usize, &str) -> Option<ffi::ggml_type>,
+    n: usize,
+    rank: usize,
+) -> Result<Piece, String> {
+    let w = weight.ok_or_else(|| format!("{}: an FP8 copy of a weight not in the file", t.name))?;
+    // `--dense-nvfp4`'s copies have one scale for the whole tensor: every rank keeps it.
+    let per_tensor = scales && t.shape == [1] && w.shape.get(1) != Some(&1);
+    let fits = if scales {
+        t.shape.len() == 1
+            && w.shape.len() == 2
+            && (per_tensor || w.shape.get(1) == t.shape.first())
+    } else {
+        t.shape == w.shape
+    };
+    if !fits {
+        return Err(format!(
+            "{}: shape {:?} is not a copy of {} {:?}",
+            t.name, t.shape, w.name, w.shape
+        ));
+    }
+    if per_tensor {
+        piece(d, w, kda_heads, down, n, rank)?;
+        return Ok(Piece::Mirrored);
+    }
+    let p = copy_piece(piece(d, w, kda_heads, down, n, rank)?, scales)?;
+    if let (false, Piece::Cols(_, k)) = (scales, p)
+        && !k.is_multiple_of(64)
+    {
+        return Err(format!(
+            "{}: --dense-fp8 under tensor parallelism: {k} columns on each rank, not a \
+             multiple of 64",
+            t.name
+        ));
+    }
+    Ok(p)
+}
+
 /// Sets `glm5-next.{k}` in `meta`.
 fn set(meta: &mut GgufWriter, k: &str, v: Value) -> Result<(), String> {
     meta.set(&format!("{ARCH}.{k}"), &v)
@@ -300,12 +366,30 @@ pub fn view(gguf: &GgufFile, rank: usize, n: usize) -> Result<GgufFile, String> 
         .collect();
     let kda_heads = |il: usize| kda.get(&il).copied();
     let down = |il: usize, name: &str| types.get(&format!("blk.{il}.{name}")).copied();
+    // The weights `--dense-fp8` copies, which their copies are cut by (#1382).
+    let copied: HashMap<String, TensorInfo> = tensors
+        .iter()
+        .filter(|t| crate::hf::dense_fp8::takes(&t.name))
+        .map(|t| (t.name.clone(), t.clone()))
+        .collect();
     let paths: Vec<PathBuf> = gguf.shard_paths().map(|p| p.to_path_buf()).collect();
     let mut out = Vec::with_capacity(tensors.len());
     let mut recipes = HashMap::new();
     let mut ff: [Option<u64>; 3] = [None; 3];
     for t in tensors {
-        let p = piece(&d, &t, &kda_heads, &down, n, rank)?;
+        let p = match super::qwen4::copy_of(&t.name) {
+            Some((weight, scales)) => copy_cut(
+                &d,
+                &t,
+                copied.get(&weight),
+                scales,
+                &kda_heads,
+                &down,
+                n,
+                rank,
+            )?,
+            None => piece(&d, &t, &kda_heads, &down, n, rank)?,
+        };
         let recipe = gguf.recipe(&t.name);
         let stack = gguf.nvfp4_stack(&t.name).filter(|st| {
             t.shape.len() == 3

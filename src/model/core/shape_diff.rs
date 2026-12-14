@@ -58,6 +58,7 @@ pub(crate) fn diff(a: &[GroupShape], b: &[GroupShape]) -> Vec<String> {
         f("n_pool", x.n_pool.to_string(), y.n_pool.to_string());
         f("n_new", x.n_new.to_string(), y.n_new.to_string());
         f("pick_all", x.pick_all.to_string(), y.pick_all.to_string());
+        f("depth", x.depth.to_string(), y.depth.to_string());
         f(
             "kv_slots",
             format!("{:?}", x.kv_slots),

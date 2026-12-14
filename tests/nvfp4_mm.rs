@@ -1414,7 +1414,7 @@ mod cuda {
     /// Qwen3.8-Flash-Next's routed experts at prefill chunks (512 experts, 10 used): the fused
     /// gate/up/SwiGLU GEMM against the chain, and the down GEMM's tiles.
     #[test]
-    #[ignore = "needs a GPU"]
+    #[ignore = "needs a GPU; a timing (an illegal memory access on a GB10, #1380)"]
     fn cuda_swiglu_id_timings() {
         const L: usize = 4;
         let (k, m, n_expert, n_used) = (2560usize, 640usize, 512usize, 10usize);
@@ -1500,7 +1500,7 @@ mod cuda {
     /// GEMM (what `swiglu_id` would cost there: it is only used for prefill), the down matmul
     /// and its mv variants; GB/s of the used experts' weights.
     #[test]
-    #[ignore = "needs a GPU"]
+    #[ignore = "needs a GPU; a timing (an illegal memory access on a GB10, #1380)"]
     fn cuda_swiglu_id_decode_timings() {
         const L: usize = 4;
         let (k, m, n_expert, n_used) = (2560usize, 640usize, 512usize, 10usize);

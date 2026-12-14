@@ -56,38 +56,63 @@ fn serve_rows(exec: &Executor, cfg: &TpNetConfig) {
     }
 }
 
-/// A rank above 0: takes rank 0's rows connection on a thread of its own (rank 0 dials it once
-/// this rank answers the control connection) and from then on asks rank 0 for the lookup-table
-/// rows its cache misses, instead of reading them from its own copy of the file: on two DGX
-/// Sparks that copy is the first's disk over NFS, ~6 times slower to read (#1176).
-fn take_rows(exec: &Executor, mut control: ControlListener) {
-    let table = exec.model().ngram_table_shared();
+/// A rank above 0: takes rank 0's further connections on a thread of its own, as they come.
+/// The rows connection (rank 0 dials it once this rank answers the control connection): from
+/// then on this rank asks rank 0 for the lookup-table rows its cache misses, instead of reading
+/// them from its own copy of the file: on two DGX Sparks that copy is the first's disk over
+/// NFS, ~6 times slower to read (#1176). Hardware connections, while a dashboard watches rank
+/// 0 (#1222): each on a thread of its own, which samples this rank's first `gpus` GPUs and
+/// sends their readings to rank 0 until it hangs up ([`tp_net::hw`]).
+fn take_side(exec: &Executor, mut control: ControlListener, rank: usize, gpus: usize) {
+    let mut table = exec.model().ngram_table_shared();
     let taken = std::thread::Builder::new()
-        .name("tp-rows-accept".into())
+        .name("tp-side-accept".into())
         .spawn(move || {
-            let s = match control.accept_rows() {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, "tensor parallel: no rows connection from rank 0");
-                    return;
+            loop {
+                let (side, s) = match control.accept_side() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "tensor parallel: no more connections from rank 0");
+                        return;
+                    }
+                };
+                match side {
+                    tp_net::Side::Rows => {
+                        if let Some(table) = table.take().filter(|_| rows_from_rank0()) {
+                            take_rows(&table, s);
+                        }
+                    }
+                    tp_net::Side::Hw => {
+                        let sent = std::thread::Builder::new()
+                            .name("tp-hw".into())
+                            .spawn(move || {
+                                if let Err(e) = tp_net::hw::serve(s, rank, gpus) {
+                                    tracing::info!(error = %e, "dashboard: hardware readings to rank 0 ended");
+                                }
+                            });
+                        if let Err(e) = sent {
+                            tracing::warn!(error = %e, "dashboard: no hardware readings thread");
+                        }
+                    }
                 }
-            };
-            let Some(table) = table.filter(|_| rows_from_rank0()) else {
-                return;
-            };
-            match tp_net::rows::Client::start(s) {
-                Ok(c) => {
-                    let on = table.set_peer(c);
-                    tracing::info!(
-                        on,
-                        "tensor parallel: lookup-table rows this rank misses come from rank 0"
-                    );
-                }
-                Err(e) => tracing::warn!(error = %e, "tensor parallel: the rows connection failed"),
             }
         });
     if let Err(e) = taken {
-        tracing::warn!(error = %e, "tensor parallel: no rows connection thread");
+        tracing::warn!(error = %e, "tensor parallel: no thread for rank 0's connections");
+    }
+}
+
+/// Rank 0's rows connection `s` taken: this rank's `table` asks rank 0 for the rows it misses.
+fn take_rows(table: &Arc<crate::residency::lookup_table::LookupTable>, s: std::net::TcpStream) {
+    match tp_net::rows::Client::start(s) {
+        Ok(c) => {
+            let on = table.set_peer(c);
+            tracing::info!(
+                on,
+                "tensor parallel: lookup-table rows this rank misses come from rank 0"
+            );
+        }
+        Err(e) => tracing::warn!(error = %e, "tensor parallel: the rows connection failed"),
     }
 }
 
@@ -277,6 +302,9 @@ pub(super) fn start(
         tp_net::Comm::with_rails(t.rank, data, t.timeout, transport, t.rails).map_err(device)?;
     comm.set_collectives(t.wire, t.seq_par);
     comm.set_overlap(t.overlap);
+    // Rank 0's draft model taps its steps (every rank's with `--tp-draft-split`): the same
+    // answer on every rank, so `--tp-overlap` splits steps alike on all of them (#1373).
+    comm.set_draft_taps(drafts_on_rank0(cfg));
     tracing::info!(
         rank = t.rank,
         ranks = n,
@@ -450,7 +478,14 @@ pub(super) fn lead(
         Ok(Reply::Hello {
             n_blocks,
             router_miss,
+            router_cell,
         }) => {
+            super::grid::same_router_cell(
+                to,
+                router_cell,
+                crate::model::core::router_cells::cell(),
+            )
+            .map_err(device)?;
             *blocks = (*blocks).min(n_blocks as usize);
             misses.push((to, router_miss));
             Ok(())
@@ -553,13 +588,15 @@ fn presize(comm: &tp_net::Comm) -> Result<Option<tp_net::Presized>, String> {
 
 /// A rank above 0: answers rank 0's requests with `exec` until rank 0 disconnects (the
 /// connections are made once: the rank then stops). `ring_bufts`: where its rings are saved.
-/// `drafter`: its share of the DFlash drafter under `--tp-draft-split`.
+/// `drafter`: its share of the DFlash drafter under `--tp-draft-split`. `gpus`: its GPUs, the
+/// ones a dashboard watching rank 0 shows.
 pub(super) fn follow(
     mut exec: Executor,
     start: Start,
     n_blocks: usize,
     ring_bufts: Vec<BufferType>,
     mut drafter: Option<Box<dyn crate::spec::ModelDrafter>>,
+    gpus: usize,
 ) -> LoadError {
     let rank = start.rank;
     tracing::info!(
@@ -600,7 +637,7 @@ pub(super) fn follow(
         Ok(s) => s,
         Err(e) => return device(format!("rank {rank}: waiting for rank 0: {e}")),
     };
-    take_rows(&exec, control);
+    take_side(&exec, control, rank, gpus);
     let mut profile = StepProfile::new(cfg.profile);
     let mut rows = Default::default();
     let mut media = MediaTable::default();
@@ -891,7 +928,8 @@ fn handle(
             // routers take Legion's kernel (#1183).
             Reply::Hello {
                 n_blocks: n as u32,
-                router_miss: exec.model().legion_router_miss(),
+                router_miss: exec.model().grid_router_miss(),
+                router_cell: crate::model::core::router_cells::cell() as u32,
             }
         }
         Request::TpStep {

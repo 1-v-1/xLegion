@@ -827,6 +827,17 @@ pub fn hc_post<'a>(
     )
 }
 
+/// The mean of the residual streams of `x` (F32 `[n_embd, hc, n]`), not normed: F32
+/// `[n_embd, n]`. A DFlash drafter's tap of a layer's output (#1382): SGLang's `hc_contract`
+/// of the layer's completed streams, a plain mean over them.
+pub fn stream_mean<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
+    let [e, hc, n, _] = x.ne();
+    // `[hc, n_embd, n]`, so each output is one row's sum.
+    let t = ctx.cont(ctx.permute(x, [1, 0, 2, 3]));
+    let mean = ctx.scale(ctx.sum_rows(t), 1.0 / hc as f32);
+    ctx.reshape_2d(mean, e, n)
+}
+
 /// The output head's input (llama.cpp's `build_hc_mean`, the crop and the final norm): the
 /// mean of the streams of `x` (F32 `[n_embd, hc, n]`) at the tokens `rows` (I32 `[n_out]`,
 /// all if `None`), RMS-normed times `w`. F32 `[n_embd, n_out]`.
@@ -1491,6 +1502,34 @@ pub fn router_w<'a>(
     norm: bool,
     scale: f32,
 ) -> Tensor<'a> {
+    let norm = if norm {
+        RouterNorm::Clamped
+    } else {
+        RouterNorm::Off
+    };
+    router_w_norm(ctx, logits, ids, norm, scale)
+}
+
+/// How [`router_w_norm`] divides the picked weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum RouterNorm {
+    /// Not at all.
+    Off = 0,
+    /// By their sum, at least 2^-14 (GLM's, [`router_w`]).
+    Clamped = 1,
+    /// By their sum plus 1e-20 (Kimi-Linear's `moe_renormalize`).
+    SumPlusTiny = 2,
+}
+
+/// [`router_w`] with the normalization `norm`.
+pub fn router_w_norm<'a>(
+    ctx: &'a Context,
+    logits: Tensor<'a>,
+    ids: Tensor<'a>,
+    norm: RouterNorm,
+    scale: f32,
+) -> Tensor<'a> {
     ctx.external_with(
         &ROUTER_W,
         types::F32,
@@ -1745,8 +1784,41 @@ pub fn argmax_wide<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
 /// entry `i` (the first of ties, so the lowest id, as over the whole vocabulary).
 pub fn argmax_wide_ids<'a>(ctx: &'a Context, x: Tensor<'a>, ids: Option<Tensor<'a>>) -> Tensor<'a> {
     let n = x.ne()[1];
+    ctx.view_1d(argmax_wide_all(ctx, x, ids), n, 0)
+}
+
+/// [`argmax_wide`]'s whole node for a share of a split output head (#1382): I32
+/// `[n, 1 + 2 · ARGMAX_SPLIT]`, as the CUDA kernels write it (each column's pick, then the
+/// columns' chunk bests: all values, then all indices), read back by [`wide_best`]. CUDA only
+/// (the CPU writes the picks alone).
+pub fn argmax_wide_node<'a>(ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
+    argmax_wide_all(ctx, x, None)
+}
+
+/// Each of `rows` columns' pick and its value from [`argmax_wide_node`]'s node as read back
+/// (`node`): the pick, and the value of the first chunk best at that index (the chunk the
+/// final pass took it from). `None` when `node` is not such a node of `rows` columns.
+pub fn wide_best(node: &[u32], rows: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+    let s = ARGMAX_SPLIT as usize;
+    if node.len() != rows * (1 + 2 * s) {
+        return None;
+    }
+    let (vals, idx) = node[rows..].split_at(rows * s);
+    let mut cols = Vec::with_capacity(rows);
+    let mut out = Vec::with_capacity(rows);
+    for t in 0..rows {
+        let col = node[t];
+        let c = (0..s).find(|&c| idx[t * s + c] == col)?;
+        cols.push(col);
+        out.push(f32::from_bits(vals[t * s + c]));
+    }
+    Some((cols, out))
+}
+
+fn argmax_wide_all<'a>(ctx: &'a Context, x: Tensor<'a>, ids: Option<Tensor<'a>>) -> Tensor<'a> {
+    let n = x.ne()[1];
     let x = contiguous(x);
-    let node = match ids {
+    match ids {
         Some(ids) => {
             assert!(
                 ids.ty() == types::I32 && ids.elements() as i64 == x.ne()[0],
@@ -1769,8 +1841,7 @@ pub fn argmax_wide_ids<'a>(ctx: &'a Context, x: Tensor<'a>, ids: Option<Tensor<'
             &[x],
             &[ARGMAX_SPLIT as i32],
         ),
-    };
-    ctx.view_1d(node, n, 0)
+    }
 }
 
 /// Each column's largest softmax probability, `1 / Σ exp(x - max)`: F32 `[n]` from F32
@@ -2553,7 +2624,7 @@ unsafe fn cpu_router_w(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     unsafe {
         let (l, ids) = (all_f32(&*dst.src[0]), &*dst.src[1]);
         let p = external_params(dst);
-        let (norm, scale) = (p[0] != 0, f32_param(p[1]));
+        let (norm, scale) = (p[0], f32_param(p[1]));
         let (k, n) = (dst.ne[0] as usize, dst.ne[1] as usize);
         let e = l.len() / n;
         let out = out_f32(dst, k * n);
@@ -2561,10 +2632,11 @@ unsafe fn cpu_router_w(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let w: Vec<f32> = (0..k)
                 .map(|j| sigm(l[t * e + at::<i32>(ids, t * k + j) as usize]))
                 .collect();
-            let sum = if norm {
-                w.iter().sum::<f32>().max(6.103_515_6e-5)
-            } else {
-                1.0
+            // RouterNorm: 0 off, 1 clamped at 2^-14, 2 plus 1e-20.
+            let sum = match norm {
+                0 => 1.0,
+                2 => w.iter().sum::<f32>() + 1e-20,
+                _ => w.iter().sum::<f32>().max(6.103_515_6e-5),
             };
             for j in 0..k {
                 out[t * k + j] = w[j] / sum * scale;

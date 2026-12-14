@@ -204,6 +204,106 @@ fn glu_fits_needs_matching_weights_and_scales() {
 }
 
 #[test]
+fn fits_one_takes_single_tokens_of_short_rows() {
+    let ctx = Context::new(64, 0);
+    // Qwen4-35B-A3B's experts (#1241) and Flash-Next's.
+    let gate = ctx.new_tensor(types::NVFP4, &[2048, 512, 256]);
+    let down = ctx.new_tensor(types::NVFP4, &[512, 2048, 256]);
+    let fn_gate = ctx.new_tensor(types::NVFP4, &[2560, 640, 512]);
+    let long = ctx.new_tensor(types::NVFP4, &[4096, 512, 256]);
+    let x = |k, n_x, n| ctx.new_tensor(types::F32, &[k, n_x, n]);
+    let ids = |used, n| ctx.new_tensor(types::I32, &[used, n]);
+    assert!(fits_one(gate, x(2048, 1, 1), ids(8, 1)));
+    assert!(fits_one(down, x(512, 8, 1), ids(8, 1)));
+    assert!(fits_one(fn_gate, x(2560, 1, 1), ids(10, 1)));
+    // Rows of 64 blocks or more (ggml sums those in several passes per warp), or more tokens.
+    assert!(!fits_one(long, x(4096, 1, 1), ids(8, 1)));
+    assert!(!fits_one(gate, x(2048, 1, 2), ids(8, 2)));
+    assert!(!fits_shape(gate, x(2048, 1, 1), ids(8, 1)));
+    // On no GPU (the default until the engine sets one) nothing is used, forced or not.
+    assert!(!usable(gate, None, x(2048, 1, 1), ids(8, 1)));
+    set_nvfp4_mv1(true);
+    assert!(!usable(gate, None, x(2048, 1, 1), ids(8, 1)));
+    reset_nvfp4_mv1();
+}
+
+#[test]
+fn one_token_default_takes_rows_that_fill_the_warps() {
+    // Qwen4-35B-A3B's gate/up and down rows; 1024 and 3072 fill whole warps too.
+    for k in [2048, 512, 1024, 3072, 256, 64] {
+        assert!(one_by_default(k), "{k}");
+    }
+    // Flash-Next's 2560 and 640 leave the last K step part-filled; 4096 is past the kernel.
+    for k in [2560, 640, 4096, 8192] {
+        assert!(!one_by_default(k), "{k}");
+    }
+}
+
+#[test]
+fn one_token_kernels_follow_the_hybrids_in_the_table() {
+    let first = 1 + 12 * TILES.len() + 32 + 18;
+    let mut seen = Vec::new();
+    for glu in [false, true] {
+        for rows in ONE_ROWS {
+            // 1-16 blocks share one K step (8 is checked below), so 16 stands for them.
+            for blocks in [16, 32, 40, 63] {
+                seen.push(One { rows, half: false }.kernel(glu, blocks));
+            }
+            seen.push(One { rows, half: true }.kernel(glu, 8));
+        }
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (first..first + 30).collect::<Vec<_>>());
+    // K steps of 16 blocks: 32 blocks two, 40 three; half warps only for rows of <= 8 blocks.
+    let o = |rows, half| One { rows, half };
+    assert_eq!(o(1, false).kernel(false, 8), first);
+    assert_eq!(o(1, false).kernel(false, 16), first);
+    assert_eq!(o(1, false).kernel(false, 32), first + 1);
+    assert_eq!(o(1, false).kernel(false, 40), first + 2);
+    assert_eq!(o(1, true).kernel(false, 8), first + 4);
+    assert_eq!(o(1, true).kernel(false, 10), first);
+    assert_eq!(o(2, true).kernel(true, 32), first + 15 + 5 + 1);
+    assert_eq!(o(2, true).item_rows(8), 4);
+    assert_eq!(o(2, true).item_rows(32), 2);
+    assert_eq!(o(4, false).item_rows(8), 4);
+    // Every item's rows divide the rows fits_one takes.
+    for rows in ONE_ROWS {
+        assert_eq!(ROW_MULTIPLE % o(rows, true).item_rows(8) as i64, 0);
+    }
+    // Forcing per op, then the defaults again.
+    force_one(Some(o(4, false)), Some(o(1, true)));
+    assert_eq!(one(true), o(4, false));
+    assert_eq!(one(false), o(1, true));
+    force_one(None, None);
+    assert_eq!(one(true), default_one(true));
+    assert_eq!(one(false), default_one(false));
+    assert_eq!(o(2, true).name(), "1 r2 half");
+    assert_eq!(o(2, true).launched(8), o(2, true));
+    assert_eq!(o(2, true).launched(10), o(2, false));
+    assert_eq!(o(2, false).launched(8), o(2, false));
+}
+
+#[test]
+fn one_token_bench_names_the_kernels_launched() {
+    use super::bench::variant_names;
+    // Flash-Next's 40- and 10-block rows run whole warps only.
+    let fnext = variant_names(1, 2560, 640);
+    assert!(fnext.iter().all(|n| !n.contains("half")), "{fnext:?}");
+    // Qwen4-35B-A3B's 8-block down rows take half warps, its 32-block gate/up rows not.
+    let q4 = variant_names(1, 2048, 512);
+    assert!(q4.contains(&"1 r1/1 r1 half".to_string()), "{q4:?}");
+    assert!(q4.iter().all(|n| !n.contains("half/")), "{q4:?}");
+    // Each launched pair once, ggml and the defaults first.
+    for names in [fnext, q4, variant_names(1, 256, 256)] {
+        let mut d = names.clone();
+        d.sort_unstable();
+        d.dedup();
+        assert_eq!(d.len(), names.len(), "{names:?}");
+        assert_eq!(names[..2], ["ggml", "once def"]);
+    }
+}
+
+#[test]
 fn routing_picks_distinct_experts_per_token_from_the_pool() {
     let ids = routing(10, 6, 512, 16, 7);
     assert_eq!(ids.len(), 60);

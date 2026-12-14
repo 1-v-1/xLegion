@@ -121,6 +121,8 @@ pub struct StatsHub {
     pinned: AtomicBool,
     reaper: AtomicBool,
     nic: std::sync::OnceLock<Option<(f64, String)>>,
+    /// Rank 0 of tensor parallelism over machines: the other ranks' GPU readings (#1222).
+    peers: std::sync::OnceLock<Arc<crate::tp_net::hw::Peers>>,
 }
 
 impl StatsHub {
@@ -138,6 +140,16 @@ impl StatsHub {
             pinned: AtomicBool::new(false),
             reaper: AtomicBool::new(false),
             nic: std::sync::OnceLock::new(),
+            peers: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Rank 0 of tensor parallelism over machines (`--tp-peers`, every rank's address): while
+    /// a dashboard watches, the other ranks send their GPUs' readings, which the snapshots
+    /// merge (#1222).
+    pub fn set_tp_peers(&self, addrs: Vec<String>) {
+        if addrs.len() > 1 {
+            let _ = self.peers.set(crate::tp_net::hw::Peers::new(addrs));
         }
     }
 
@@ -190,6 +202,9 @@ impl StatsHub {
     pub fn attach(self: &Arc<Self>) -> Result<Arc<HwCounters>, String> {
         hub::set_wanted(true);
         self.spawn_reaper();
+        if let Some(p) = self.peers.get() {
+            p.want();
+        }
         let mut s = self.sampler.lock().unwrap_or_else(|e| e.into_inner());
         s.last_use = Some(Instant::now());
         if let Some(c) = &self.fixed {
@@ -239,6 +254,9 @@ impl StatsHub {
                 if s.last_use.is_some_and(|t| t.elapsed() >= IDLE_STOP) {
                     s.last_use = None;
                     hub::set_wanted(false);
+                    if let Some(p) = h.peers.get() {
+                        p.stop();
+                    }
                     if s.counters.take().is_some() {
                         tracing::info!("dashboard: no stats client for 60 s, sampler stopped");
                     }
@@ -264,7 +282,7 @@ impl StatsHub {
         let (ttft_p50_ms, ttft_p95_ms, ttft_samples) = self.ttft.percentiles(now);
         let (itl_p50_ms, itl_p95_ms, itl_samples) = self.itl.percentiles(now);
         let engine = engine_snap(stats);
-        let (gpus, hw_status) = match hw {
+        let (mut gpus, hw_status) = match hw {
             Ok(c) => (
                 gpu_snaps(&c.live(), stats, &header),
                 HwStatus {
@@ -280,6 +298,15 @@ impl StatsHub {
                 },
             ),
         };
+        let ranks = self.peers.get().map_or_else(Vec::new, |p| {
+            crate::tp_net::hw::merge(
+                &mut gpus,
+                &hw_status,
+                p.host(),
+                p.n_ranks(),
+                p.readings(now),
+            )
+        });
         let network = hub::tp_bytes().map(|(tx, rx)| {
             let nic = self.nic.get_or_init(scale::fastest_nic);
             LinkSnap {
@@ -316,6 +343,7 @@ impl StatsHub {
             hw: hw_status,
             gpus,
             network,
+            ranks,
         }
     }
 }
@@ -426,6 +454,7 @@ pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<
             let share = legion_share(&e, i, used);
             GpuSnap {
                 index: g.index,
+                rank: 0,
                 name: g.info.name.clone(),
                 sm_busy_pct: g.sm_util_pct,
                 // A GB10's NVML memory utilization reads 0 under a decode that moves its whole

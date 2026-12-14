@@ -7,6 +7,7 @@ fn hello(n_blocks: u32) -> Reply {
     Reply::Hello {
         n_blocks,
         router_miss: None,
+        router_cell: 0,
     }
 }
 

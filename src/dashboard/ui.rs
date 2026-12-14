@@ -17,7 +17,7 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Sparkline, Table, Wra
 
 use super::gauge::{self, ColorDepth, LinkGauge};
 use super::logs::{LogLine, level_rank};
-use super::snapshot::{LinkKind, Rates, Snapshot};
+use super::snapshot::{LinkKind, LinkSnap, Rates, Snapshot};
 use super::speedo::{MAX, Speedo, gb};
 
 /// Log lines kept on the client (the server's ring size).
@@ -122,19 +122,20 @@ impl Anchor {
 /// A figure whose peak the dashboard shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeakOf {
-    /// GPU index and link number (the snapshot's order).
+    /// GPU key ([`crate::dashboard::snapshot::GpuSnap::key`]) and link number (the snapshot's
+    /// order).
     Rx(u32, usize),
     Tx(u32, usize),
     Legion(u32, usize),
     /// The TP exchange's frames received and sent.
     NetRx,
     NetTx,
-    /// A GPU's memory dial: measured, Legion's bytes.
+    /// A GPU's memory dial (by its key): measured, Legion's bytes.
     MemMeasured(u32),
     MemLegion(u32),
     Decode,
     Prefill,
-    /// A GPU's SM utilization and power.
+    /// A GPU's SM utilization and power (by its key).
     Sm(u32),
     Power(u32),
 }
@@ -289,14 +290,14 @@ impl App {
             let now = snap.uptime_s;
             for (g, links) in snap.gpus.iter().zip(&rates.links) {
                 for (i, r) in links.iter().enumerate() {
-                    self.hold(PeakOf::Rx(g.index, i), r.rx_gb_s, now);
-                    self.hold(PeakOf::Tx(g.index, i), r.tx_gb_s, now);
-                    self.hold(PeakOf::Legion(g.index, i), Some(r.legion_gb_s), now);
+                    self.hold(PeakOf::Rx(g.key(), i), r.rx_gb_s, now);
+                    self.hold(PeakOf::Tx(g.key(), i), r.tx_gb_s, now);
+                    self.hold(PeakOf::Legion(g.key(), i), Some(r.legion_gb_s), now);
                 }
             }
             for (g, m) in snap.gpus.iter().zip(&rates.memory) {
-                self.hold(PeakOf::MemMeasured(g.index), m.measured_gb_s, now);
-                self.hold(PeakOf::MemLegion(g.index), Some(m.legion_gb_s), now);
+                self.hold(PeakOf::MemMeasured(g.key()), m.measured_gb_s, now);
+                self.hold(PeakOf::MemLegion(g.key()), Some(m.legion_gb_s), now);
             }
             if let Some(n) = &rates.network {
                 self.hold(PeakOf::NetRx, Some(n.legion_rx_gb_s), now);
@@ -309,8 +310,8 @@ impl App {
         let now = snap.uptime_s;
         self.hold(PeakOf::Prefill, Some(self.prefill.tok_s), now);
         for g in &snap.gpus {
-            self.hold(PeakOf::Sm(g.index), g.sm_busy_pct, now);
-            self.hold(PeakOf::Power(g.index), g.power_w, now);
+            self.hold(PeakOf::Sm(g.key()), g.sm_busy_pct, now);
+            self.hold(PeakOf::Power(g.key()), g.power_w, now);
         }
         let cur = Anchor::of(&snap);
         match self.anchor {
@@ -469,35 +470,43 @@ impl App {
         (minute, ten)
     }
 
-    /// Every link gauge (per GPU, then the network), in the snapshot's order.
+    /// Every link gauge (per GPU, then the network), in the snapshot's order. Under tensor
+    /// parallelism over machines the network sits between rank 0's GPUs and the other ranks'.
     pub fn links(&self) -> Vec<LinkGauge> {
         let Some(s) = &self.snap else {
             return Vec::new();
         };
         let rates = self.rates.as_ref();
         let mut links = Vec::new();
+        let mut network = s.network.as_ref();
         for (gi, g) in s.gpus.iter().enumerate() {
+            if g.rank > 0
+                && let Some(n) = network.take()
+            {
+                links.push(self.network_gauge(n, s));
+            }
             for (i, l) in g.links.iter().enumerate() {
                 let r = rates.and_then(|r| r.links.get(gi)).and_then(|v| v.get(i));
                 let measured = l.tx_bytes.is_some() || l.rx_bytes.is_some();
                 let rate = |v: Option<f64>| measured.then_some(v.unwrap_or(0.0));
                 links.push(LinkGauge {
                     kind: l.kind,
-                    gpu: Some(g.index),
-                    name: format!("GPU{} {}", g.index, l.kind.label()),
-                    short: format!("G{} {}", g.index, short_kind(l.kind)),
+                    gpu: Some(g.key()),
+                    name: format!("{} {}", g.label(), l.kind.label()),
+                    short: format!("{} {}", g.short_label(), short_kind(l.kind)),
                     full_scale: l.full_scale_gb_s,
                     rx: rate(r.and_then(|r| r.rx_gb_s)),
                     tx: rate(r.and_then(|r| r.tx_gb_s)),
-                    // Peer copies are not in Legion's model bytes.
-                    legion: (l.kind != LinkKind::NvlinkPeer)
+                    // Peer copies are not in Legion's model bytes, and the other ranks' bytes
+                    // are not counted.
+                    legion: (l.kind != LinkKind::NvlinkPeer && g.rank == 0)
                         .then(|| r.map_or(0.0, |r| r.legion_gb_s)),
-                    rx_peak: self.peak(PeakOf::Rx(g.index, i)),
-                    tx_peak: self.peak(PeakOf::Tx(g.index, i)),
-                    legion_peak: self.peak(PeakOf::Legion(g.index, i)),
-                    rx_max: self.max(PeakOf::Rx(g.index, i)),
-                    tx_max: self.max(PeakOf::Tx(g.index, i)),
-                    legion_max: self.max(PeakOf::Legion(g.index, i)),
+                    rx_peak: self.peak(PeakOf::Rx(g.key(), i)),
+                    tx_peak: self.peak(PeakOf::Tx(g.key(), i)),
+                    legion_peak: self.peak(PeakOf::Legion(g.key(), i)),
+                    rx_max: self.max(PeakOf::Rx(g.key(), i)),
+                    tx_max: self.max(PeakOf::Tx(g.key(), i)),
+                    legion_max: self.max(PeakOf::Legion(g.key(), i)),
                     why: (!measured).then(|| {
                         if l.kind == LinkKind::C2c {
                             "no C2C counter".to_string()
@@ -509,30 +518,39 @@ impl App {
                 });
             }
         }
-        if let Some(n) = &s.network {
-            let r = rates.and_then(|r| r.network);
-            links.push(LinkGauge {
-                kind: LinkKind::Network,
-                gpu: None,
-                name: LinkKind::Network.label().into(),
-                short: short_kind(LinkKind::Network).into(),
-                full_scale: n.full_scale_gb_s,
-                // No NIC counter: Legion's own frames each way, against the per-direction
-                // NIC speed; the title's Legion figure is both together.
-                rx: Some(r.map_or(0.0, |r| r.legion_rx_gb_s)),
-                tx: Some(r.map_or(0.0, |r| r.legion_tx_gb_s)),
-                legion: Some(r.map_or(0.0, |r| r.legion_gb_s)),
-                rx_peak: self.peak(PeakOf::NetRx),
-                tx_peak: self.peak(PeakOf::NetTx),
-                legion_peak: None,
-                rx_max: self.max(PeakOf::NetRx),
-                tx_max: self.max(PeakOf::NetTx),
-                legion_max: None,
-                why: None,
-                detail: (!n.detail.is_empty()).then(|| n.detail.clone()),
-            });
+        if let Some(n) = network {
+            links.push(self.network_gauge(n, s));
         }
         links
+    }
+
+    /// The TP exchange's gauge: `TP net`, or `TP net r0-r1` between two ranks' GPUs.
+    fn network_gauge(&self, n: &LinkSnap, s: &Snapshot) -> LinkGauge {
+        let r = self.rates.as_ref().and_then(|r| r.network);
+        let ranks = match s.ranks.len() {
+            0 | 1 => String::new(),
+            k => format!(" r0-r{}", k - 1),
+        };
+        LinkGauge {
+            kind: LinkKind::Network,
+            gpu: None,
+            name: format!("{}{ranks}", LinkKind::Network.label()),
+            short: format!("{}{ranks}", short_kind(LinkKind::Network)),
+            full_scale: n.full_scale_gb_s,
+            // No NIC counter: Legion's own frames each way, against the per-direction
+            // NIC speed; the title's Legion figure is both together.
+            rx: Some(r.map_or(0.0, |r| r.legion_rx_gb_s)),
+            tx: Some(r.map_or(0.0, |r| r.legion_tx_gb_s)),
+            legion: Some(r.map_or(0.0, |r| r.legion_gb_s)),
+            rx_peak: self.peak(PeakOf::NetRx),
+            tx_peak: self.peak(PeakOf::NetTx),
+            legion_peak: None,
+            rx_max: self.max(PeakOf::NetRx),
+            tx_max: self.max(PeakOf::NetTx),
+            legion_max: None,
+            why: None,
+            detail: (!n.detail.is_empty()).then(|| n.detail.clone()),
+        }
     }
 
     /// Every memory dial: GPUs with GPM or unified memory.
@@ -545,7 +563,8 @@ impl App {
         for (gi, g) in s.gpus.iter().enumerate() {
             let m = &g.memory;
             let mr = rates.and_then(|r| r.memory.get(gi));
-            if g.unified || m.gpm_dram_pct.is_some() {
+            // Another rank's Legion bytes are not counted: its dial needs GPM.
+            if (g.unified && g.rank == 0) || m.gpm_dram_pct.is_some() {
                 let gpm = m.gpm_dram_pct.is_some();
                 let mem_of: fn(u32) -> PeakOf = if gpm {
                     PeakOf::MemMeasured
@@ -554,16 +573,16 @@ impl App {
                 };
                 memory.push(Speedo {
                     title: format!(
-                        "GPU{} memory{}",
-                        g.index,
+                        "{} memory{}",
+                        g.label(),
                         if gpm { " (GPM)" } else { " (Legion bytes)" }
                     ),
                     full_scale: m.peak_gb_s,
                     measured: mr.and_then(|r| r.measured_gb_s),
                     legion: mr.map_or(0.0, |r| r.legion_gb_s),
                     // The ticks follow the measured needle, or Legion's where nothing measures.
-                    peak: self.peak(mem_of(g.index)),
-                    max: self.max(mem_of(g.index)),
+                    peak: self.peak(mem_of(g.key())),
+                    max: self.max(mem_of(g.key())),
                     note: (!gpm).then(|| match g.mem_busy_pct {
                         Some(p) => format!("busy {p:.0}%"),
                         None => "no GPM".into(),
@@ -1173,8 +1192,8 @@ pub fn draw_memory_bars(f: &mut Frame, area: Rect, app: &App) {
         if let Some(s) = &app.snap {
             for g in &s.gpus {
                 lines.push(Line::raw(format!(
-                    "GPU{} busy {} (time, not bandwidth)",
-                    g.index,
+                    "{} busy {} (time, not bandwidth)",
+                    g.label(),
                     pct(g.mem_busy_pct)
                 )));
             }
@@ -1192,8 +1211,33 @@ fn gib(b: u64) -> String {
     format!("{:.1}", b as f64 / (1u64 << 30) as f64)
 }
 
+/// The GPU panel's title: `GPUs`, and under tensor parallelism over machines every rank's host
+/// (`GPUs  r0 gb10-a  r1 gb10-b`), `n/a` for a rank without readings.
+pub fn gpus_title(s: Option<&Snapshot>) -> String {
+    let mut t = String::from("GPUs");
+    for r in s.map_or(&[][..], |s| &s.ranks[..]) {
+        t.push_str(&format!("  r{}", r.rank));
+        if !r.host.is_empty() {
+            t.push_str(&format!(" {}", r.host));
+        }
+        if !r.hw.sampling {
+            t.push_str(" n/a");
+        }
+    }
+    t
+}
+
+/// A GPU's first cell in the GPU panel: its index, `1:0` for rank 1's GPU 0.
+pub fn gpu_cell(g: &crate::dashboard::snapshot::GpuSnap) -> String {
+    if g.rank > 0 {
+        format!("{}:{}", g.rank, g.index)
+    } else {
+        g.index.to_string()
+    }
+}
+
 pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
-    let block = panel_block(app, Panel::Gpu, "GPUs".into());
+    let block = panel_block(app, Panel::Gpu, gpus_title(app.snap.as_ref()));
     if let Some(why) = hw_missing(app) {
         f.render_widget(
             Paragraph::new(Line::styled(why, dim()))
@@ -1264,17 +1308,17 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
                 _ => "n/a".into(),
             };
             let cells = [
-                Cell::from(g.index.to_string()),
+                Cell::from(gpu_cell(g)),
                 Cell::from(pct(g.sm_busy_pct)),
-                Cell::from(na(app.peak(PeakOf::Sm(g.index)), |v| format!("{v:.0}"))).style(dim()),
-                Cell::from(na(app.max(PeakOf::Sm(g.index)), |v| format!("{v:.0}")))
+                Cell::from(na(app.peak(PeakOf::Sm(g.key())), |v| format!("{v:.0}"))).style(dim()),
+                Cell::from(na(app.max(PeakOf::Sm(g.key())), |v| format!("{v:.0}")))
                     .style(max_style),
                 Cell::from(pct(g.mem_busy_pct)),
                 Cell::from(vram),
                 Cell::from(na(g.power_w, |w| format!("{w:.0}"))),
-                Cell::from(na(app.peak(PeakOf::Power(g.index)), |w| format!("{w:.0}")))
+                Cell::from(na(app.peak(PeakOf::Power(g.key())), |w| format!("{w:.0}")))
                     .style(dim()),
-                Cell::from(na(app.max(PeakOf::Power(g.index)), |w| format!("{w:.0}")))
+                Cell::from(na(app.max(PeakOf::Power(g.key())), |w| format!("{w:.0}")))
                     .style(max_style),
                 Cell::from(na(g.sm_clock_mhz, |m| m.to_string())),
                 Cell::from(na(g.mem_clock_mhz, |m| m.to_string())),

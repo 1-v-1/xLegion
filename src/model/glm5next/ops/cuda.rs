@@ -5,6 +5,7 @@
 use std::os::raw::c_void;
 
 use crate::ggml::{external_params, ffi};
+use crate::model::core::grid_y;
 
 const MAX_SRC: usize = 10;
 const _: () = assert!(ffi::GGML_MAX_SRC as usize == MAX_SRC);
@@ -21,6 +22,30 @@ struct Args {
     src_type: [i32; MAX_SRC],
     n_src: i32,
     params: [i32; 8],
+    /// The launch's grid y rows for the ops whose kernels take one per token
+    /// ([`token_rows`]): rows `y0 .. y0 + ny` of the node's, each kernel's token
+    /// `blockIdx.y + y0`; 0 for the other ops.
+    y0: i64,
+    ny: i64,
+}
+
+/// Op ids (the kernel file's `Op` order) whose grid has one y row per token.
+const HC_POST: i32 = 6;
+const WEIGHTED_SUM: i32 = 16;
+const CACHE_ROWS: i32 = 17;
+const MLA_ATTN: i32 = 19;
+const GET_COLS: i32 = 24;
+
+/// The grid y rows of op `op`'s launch for the node `a` describes where its kernels take one
+/// per token (every kernel the op can pick), else `None`. More rows than CUDA's grid takes run
+/// as several launches ([`grid_y::chunks`]).
+fn token_rows(op: i32, a: &Args) -> Option<i64> {
+    match op {
+        HC_POST | MLA_ATTN => Some(a.ne[2]),
+        WEIGHTED_SUM | GET_COLS => Some(a.ne[1]),
+        CACHE_ROWS => Some(a.src_ne[1][1]),
+        _ => None,
+    }
 }
 
 unsafe extern "C" {
@@ -44,6 +69,8 @@ unsafe fn launch(
         src_type: [0; MAX_SRC],
         n_src: 0,
         params: [0; 8],
+        y0: 0,
+        ny: 0,
     };
     for (i, &s) in dst.src.iter().enumerate() {
         if s.is_null() {
@@ -58,8 +85,22 @@ unsafe fn launch(
         a.n_src = i as i32 + 1;
     }
     a.params.copy_from_slice(&external_params(dst)[..8]);
-    // SAFETY: device tensors of the stream's device, described by `a`.
-    match unsafe { legion_glm_launch(op, &a, stream) } {
+    let Some(rows) = token_rows(op, &a) else {
+        // SAFETY: device tensors of the stream's device, described by `a`.
+        return unsafe { call(op, name, &a, stream) };
+    };
+    for (y0, ny) in grid_y::chunks(rows) {
+        (a.y0, a.ny) = (y0, ny);
+        // SAFETY: as above; the kernels read only their launch's rows of the tokens.
+        unsafe { call(op, name, &a, stream) }?;
+    }
+    Ok(())
+}
+
+/// One `legion_glm_launch` of op `op` with `a`.
+unsafe fn call(op: i32, name: &str, a: &Args, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: the caller's device tensors of the stream's device, described by `a`.
+    match unsafe { legion_glm_launch(op, a, stream) } {
         0 => Ok(()),
         1 => Err(format!("{name}: no CUDA kernel for this shape or type")),
         e => Err(format!("{name}: CUDA error {e}")),

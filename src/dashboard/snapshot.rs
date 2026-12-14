@@ -25,6 +25,20 @@ pub struct Snapshot {
     pub gpus: Vec<GpuSnap>,
     /// The tensor-parallel exchange over the network (two machines), when there is one.
     pub network: Option<LinkSnap>,
+    /// Tensor parallelism over machines (#1222): every rank's host and sampler, in rank order
+    /// (empty otherwise). The other ranks' GPUs are in `gpus`, with their `rank`.
+    #[serde(default)]
+    pub ranks: Vec<RankSnap>,
+}
+
+/// One rank of tensor parallelism over machines.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RankSnap {
+    pub rank: u32,
+    /// Its host name (empty when it did not say).
+    pub host: String,
+    /// Its hardware sampler: whether it runs, and why not.
+    pub hw: HwStatus,
 }
 
 /// What is served, and how.
@@ -179,8 +193,11 @@ pub struct HwStatus {
 /// One GPU as NVML sees it, plus Legion's own traffic attributed to it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GpuSnap {
-    /// NVML index.
+    /// NVML index (on its rank's machine).
     pub index: u32,
+    /// The tensor-parallel rank whose machine has it (0: this server's own).
+    #[serde(default)]
+    pub rank: u32,
     pub name: String,
     pub sm_busy_pct: Option<f64>,
     /// NVML memory utilization: the share of time device memory was read or written, not a
@@ -195,6 +212,31 @@ pub struct GpuSnap {
     pub unified: bool,
     pub links: Vec<LinkSnap>,
     pub memory: MemorySnap,
+}
+
+impl GpuSnap {
+    /// The GPU's key among every rank's: its rank and its NVML index.
+    pub fn key(&self) -> u32 {
+        (self.rank << 16) | self.index
+    }
+
+    /// `GPU0`, or `r1 GPU0` for another rank's.
+    pub fn label(&self) -> String {
+        if self.rank > 0 {
+            format!("r{} GPU{}", self.rank, self.index)
+        } else {
+            format!("GPU{}", self.index)
+        }
+    }
+
+    /// `G0`, or `r1G0` for another rank's.
+    pub fn short_label(&self) -> String {
+        if self.rank > 0 {
+            format!("r{}G{}", self.rank, self.index)
+        } else {
+            format!("G{}", self.index)
+        }
+    }
 }
 
 /// Device-memory bandwidth: GPM's measured utilization and Legion's own bytes.
@@ -364,7 +406,7 @@ impl Rates {
             .gpus
             .iter()
             .map(|g| {
-                let pg = prev.gpus.iter().find(|x| x.index == g.index);
+                let pg = prev.gpus.iter().find(|x| x.key() == g.key());
                 g.links
                     .iter()
                     .enumerate()
@@ -385,7 +427,7 @@ impl Rates {
             .gpus
             .iter()
             .map(|g| {
-                let pg = prev.gpus.iter().find(|x| x.index == g.index);
+                let pg = prev.gpus.iter().find(|x| x.key() == g.key());
                 let m = &g.memory;
                 let measured_gb_s = match (m.gpm_dram_pct, m.peak_gb_s) {
                     (Some(pct), Some(peak)) => Some(pct / 100.0 * peak),

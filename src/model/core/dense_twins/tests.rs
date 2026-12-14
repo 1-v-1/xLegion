@@ -260,3 +260,39 @@ fn the_mode_says_which_steps_read_the_copies() {
     assert!(t.set_prompt(true));
     assert_eq!(t.mode(), 3);
 }
+
+/// `--head-fp8` (#1375): the head reads its copy in the graphs of the steps that read the
+/// projections' copies, never outside a graph build (not even in a bare load), and the head's
+/// name never maps to a copy through [`DenseTwins::copy_of`] (every other reader of the head
+/// keeps the BF16 weight).
+#[test]
+fn the_head_reads_its_copy_in_copy_steps_only() {
+    let mut t = DenseTwins {
+        on: true,
+        prompt: false,
+        bare: true,
+        active: Cell::new(false),
+    };
+    assert!(!t.reads_copies(), "outside a graph build, bare or not");
+    {
+        let _g = t.step(4, false);
+        assert!(t.reads_copies());
+        assert_eq!(t.copy_of(dense_fp8::HEAD), None);
+        assert_eq!(t.copy_of("output.scale"), None);
+    }
+    {
+        let _g = t.step(4096, true);
+        assert!(
+            !t.reads_copies(),
+            "a prompt step without --dense-fp8-prompt"
+        );
+    }
+    t.set_prompt(true);
+    {
+        let _g = t.step(4096, true);
+        assert!(t.reads_copies(), "--dense-fp8-prompt: prompt steps too");
+    }
+    let off = DenseTwins::default();
+    let _g = off.step(1, false);
+    assert!(!off.reads_copies(), "no copies in the file");
+}

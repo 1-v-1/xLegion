@@ -10,7 +10,9 @@
 //! model loads ([`connect`]); rank 0 adds one control connection to each other rank once it
 //! has loaded ([`dial_control`]), which carries the steps (the frames of [`crate::node`]), and
 //! with a lookup table read through a store a rows connection ([`dial_rows`], [`rows`]), on
-//! which the other ranks ask rank 0 for the table rows their caches miss. Each
+//! which the other ranks ask rank 0 for the table rows their caches miss, and while a dashboard
+//! watches rank 0 a hardware connection ([`dial_hw`], [`hw`]), on which the other ranks send
+//! their GPUs' readings. Each
 //! connection starts with a preamble (magic, protocol version, kind, the dialer's rank and the
 //! rank count) that the far end checks and answers with its own.
 //!
@@ -26,6 +28,7 @@ mod tests;
 
 mod comm;
 pub mod ep_place;
+pub mod hw;
 pub mod micro;
 mod op;
 mod profile;
@@ -49,14 +52,15 @@ use std::time::{Duration, Instant};
 
 /// Both ends of every connection must speak this version (the same build on every rank).
 /// 2: a data connection starts with the transport offers (`rdma::Offer`). 3: the rows
-/// connection ([`rows`]).
-pub const VERSION: u32 = 3;
+/// connection ([`rows`]). 4: the hardware connection ([`hw`], #1222).
+pub const VERSION: u32 = 4;
 /// The most ranks the sum kernel adds (`src/cuda/tp_net.cu`).
 pub const MAX_RANKS: usize = 8;
 const MAGIC: u32 = u32::from_le_bytes(*b"LgTP");
 const KIND_DATA: u32 = 1;
 const KIND_CONTROL: u32 = 2;
 const KIND_ROWS: u32 = 3;
+const KIND_HW: u32 = 4;
 
 /// How the all-reduce's partials travel between two ranks (`--tp-transport`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -327,25 +331,37 @@ impl ControlListener {
         }
     }
 
-    /// After [`Self::accept`]: rank 0's rows connection ([`rows`]), answered.
-    pub fn accept_rows(&mut self) -> std::io::Result<TcpStream> {
+    /// After [`Self::accept`]: rank 0's next rows ([`rows`]) or hardware ([`hw`]) connection,
+    /// answered.
+    pub fn accept_side(&mut self) -> std::io::Result<(Side, TcpStream)> {
         loop {
             let (mut s, from) = self.listener.accept()?;
-            match read_preamble(&mut s, self.n) {
-                Ok((KIND_ROWS, 0)) => {
-                    s.set_nodelay(true)?;
-                    send_preamble(&mut s, KIND_ROWS, self.rank, self.n)?;
-                    return Ok(s);
-                }
+            let side = match read_preamble(&mut s, self.n) {
+                Ok((KIND_ROWS, 0)) => (KIND_ROWS, Side::Rows),
+                Ok((KIND_HW, 0)) => (KIND_HW, Side::Hw),
                 Ok((kind, r)) => {
                     tracing::warn!(%from, kind, rank = r, "tensor parallel: refused a connection");
+                    continue;
                 }
                 Err(e) => {
-                    tracing::warn!(%from, error = %e, "tensor parallel: refused a connection")
+                    tracing::warn!(%from, error = %e, "tensor parallel: refused a connection");
+                    continue;
                 }
-            }
+            };
+            s.set_nodelay(true)?;
+            send_preamble(&mut s, side.0, self.rank, self.n)?;
+            return Ok((side.1, s));
         }
     }
+}
+
+/// What a connection rank 0 dials after the control connection carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// Lookup-table rows ([`rows`]).
+    Rows,
+    /// GPU readings for rank 0's dashboard ([`hw`]).
+    Hw,
 }
 
 /// Connects this rank to every other (see the module docs); waits up to `wait` for each rank
@@ -415,6 +431,12 @@ pub fn dial_control(cfg: &TpNetConfig, to: usize, wait: Duration) -> std::io::Re
 /// Rank 0, after [`dial_control`]: the rows connection to rank `to` ([`rows`]).
 pub fn dial_rows(cfg: &TpNetConfig, to: usize, wait: Duration) -> std::io::Result<TcpStream> {
     dial_rank(&cfg.peers[to], KIND_ROWS, 0, to, cfg.n_ranks(), wait)
+}
+
+/// Rank 0, while a dashboard watches it: the hardware connection to rank `to` at `addr` of
+/// `n` ranks ([`hw`]); one try of up to five seconds.
+pub fn dial_hw(addr: &str, to: usize, n: usize) -> std::io::Result<TcpStream> {
+    dial_rank(addr, KIND_HW, 0, to, n, Duration::ZERO)
 }
 
 /// The communicators graphs refer to by index (an external op's params): see [`register`].

@@ -273,3 +273,13 @@ fn pdl_on_12x_and_opt_in_hopper_only() {
         assert_eq!(pdl_cc_with(90, hopper), hopper);
     }
 }
+
+/// The router's side stream is automatic on an RTX 40 (8.9) only, where it was measured.
+#[test]
+fn side_stream_on_an_rtx_40_only() {
+    assert!(side_cc(Some(89)));
+    for cc in [70, 75, 80, 86, 87, 90, 100, 120, 121] {
+        assert!(!side_cc(Some(cc)), "cc {cc}");
+    }
+    assert!(!side_cc(None));
+}

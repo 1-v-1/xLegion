@@ -6,16 +6,20 @@
 //!
 //! `dst[t * m + r] = scale(r, t) * sum_k W[r][k] * X[t][k]` (+ a residual): W `m` rows and X `n`
 //! tokens of `k` values, both K-major, BF16 or FP8 E4M3 ([`Kind`]); F32 out, rows fastest, with
-//! `src/cuda/fp8_mm.cu`'s W8A8 scale rules. Today the FP8 kind takes the W8A8 prompt GEMM
-//! (`crate::model::fp8`, more than 64 tokens) when the flag is on; the BF16 kind has no graph
-//! caller yet (BF16 prompt matmuls run on cuBLAS, which has its own wgmma kernels on Hopper) and
-//! is reached from the tests.
+//! `src/cuda/fp8_mm.cu`'s W8A8 scale rules. When the flag is on, the FP8 kind takes the W8A8
+//! prompt GEMM (`crate::model::fp8`, more than 64 tokens) and the BF16 kind the dense BF16 prompt
+//! matmuls of [`crate::model::core::Linear::mul_mat`] (more than [`BF16_MIN_N`] tokens,
+//! [`takes_bf16`] / [`mul_mat_bf16`]: an external op on a BF16 cast of the F32 activations, the
+//! cast ggml makes for cuBLAS without the flag).
 //!
-//! The tile shapes, the shared-memory plan, the tile order and the wgmma matrix descriptor's
-//! fixed bits live here, as plain functions the CPU tests check; the kernel takes the descriptor
-//! bits from [`desc_hi`] and mirrors [`tile_of`].
+//! The tile shapes, the shared-memory plan, the tile order, the tensor maps' fields
+//! ([`map_fields`]) and the wgmma matrix descriptor's fixed bits live here, as plain functions
+//! the CPU tests check; the kernel takes the descriptor bits from [`desc_hi`] and mirrors
+//! [`tile_of`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 /// The element type of both operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,12 +156,15 @@ pub fn fits(kind: Kind, k: i64, m: i64, n: i64) -> bool {
         && tm.checked_mul(tn).is_some_and(|t| t <= i32::MAX as i64)
 }
 
-/// Whether graphs built from now on run the W8A8 prompt GEMM on these kernels ([`set_enabled`]).
+/// Whether graphs built from now on run the W8A8 and dense BF16 prompt GEMMs on these kernels
+/// ([`set_enabled`]).
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Whether the W8A8 FP8 prompt GEMMs (more than 64 tokens) run on the Hopper wgmma kernels on a
-/// device of compute capability 9.0 with an sm_90a binary (`legion serve --hopper-gemm`). Off by
-/// default: untested on hardware, and the sums run in another order than the default GEMM's.
+/// Whether the W8A8 FP8 prompt GEMMs (more than 64 tokens) and the dense BF16 prompt matmuls
+/// (more than [`BF16_MIN_N`] tokens, [`takes_bf16`]) run on the Hopper wgmma kernels on a device
+/// of compute capability 9.0 with an sm_90a binary (`legion serve --hopper-gemm`). Off by
+/// default: untested on hardware, and the sums run in another order than the default GEMM's
+/// (cuBLAS's for BF16).
 pub fn set_enabled(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
@@ -165,6 +172,134 @@ pub fn set_enabled(on: bool) {
 /// [`set_enabled`]'s state.
 pub fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+/// The dense BF16 matmuls [`takes_bf16`] takes have more than this many tokens: prompt steps,
+/// not decode or verify steps (as the FP8 kind's 64).
+pub const BF16_MIN_N: i64 = 64;
+
+/// The fields of a 2D tensor map ([`map_fields`]), as `cuTensorMapEncodeTiled` takes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapFields {
+    /// `CUtensorMapDataType`.
+    pub dtype: u32,
+    /// Elements of K, then rows.
+    pub dims: [u64; 2],
+    /// Bytes from one row to the next.
+    pub row_bytes: u64,
+    /// The box: elements of K (one 128-byte K step), then rows.
+    pub box_dim: [u32; 2],
+}
+
+/// The tensor map of `rows` rows of `k` values of `kind`, rows contiguous, in boxes of one
+/// 128-byte K step x `box_rows` rows: [`BM`] for the weights, [`Kind::bn`] for the tokens. The
+/// launch encodes these with the 128-byte swizzle, zeros past the edges.
+pub fn map_fields(kind: Kind, k: i64, rows: i64, box_rows: i64) -> MapFields {
+    MapFields {
+        dtype: kind.tensor_map_type(),
+        dims: [k as u64, rows as u64],
+        row_bytes: (k * kind.elem_bytes()) as u64,
+        box_dim: [kind.bk() as u32, box_rows as u32],
+    }
+}
+
+static HOPPER_BF16: ExternalOp = ExternalOp {
+    name: "hopper_bf16_gemm",
+    cpu: cpu_bf16,
+    #[cfg(feature = "cuda")]
+    cuda: Some(launch::bf16_op),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+/// Whether `w @ x` fits [`mul_mat_bf16`]'s op by shape: a BF16 matrix `w` (`[k, m]`, contiguous
+/// rows) and an F32 `x` (`[k, n]`, contiguous) of more than [`BF16_MIN_N`] tokens that the
+/// kernel takes ([`fits`]).
+pub fn bf16_fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    let [k, m, w2, w3] = w.ne();
+    let [xk, n, x2, x3] = x.ne();
+    w.ty() == types::BF16
+        && x.ty() == types::F32
+        && w2 == 1
+        && w3 == 1
+        && x2 == 1
+        && x3 == 1
+        && xk == k
+        && n > BF16_MIN_N
+        && w.nb()[0] == 2
+        && w.nb()[1] as i64 == 2 * k
+        && x.is_contiguous()
+        && fits(Kind::Bf16, k, m, n)
+}
+
+/// Whether [`crate::model::core::Linear::mul_mat`] runs the plain BF16 matmul `w @ x` on the
+/// Hopper BF16 GEMM ([`mul_mat_bf16`]): `--hopper-gemm` on, [`bf16_fits`], `w` in device memory,
+/// and the GPU that holds `w` runs the kernels ([`supported_on`]). That GPU, not the building
+/// thread's current device, is the one the node runs on: a pipeline builds every stage's graph
+/// on one thread. Off (the default), nothing else is asked.
+pub fn takes_bf16(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    bf16_gate(
+        enabled() && cfg!(feature = "cuda"),
+        || bf16_fits(w, x) && !w.is_host() && !w.is_meta(),
+        w.cuda_device(),
+        |dev| supported_on(dev).unwrap_or(false),
+    )
+}
+
+/// [`takes_bf16`]'s decision: `on` (the flag), then the shape (`fits`), then the weight's CUDA
+/// device `dev` (none: not on a GPU) through `supported`, asked only for that device.
+pub(crate) fn bf16_gate(
+    on: bool,
+    fits: impl FnOnce() -> bool,
+    dev: Option<usize>,
+    supported: impl FnOnce(usize) -> bool,
+) -> bool {
+    on && fits() && dev.is_some_and(supported)
+}
+
+/// `w @ x` ([`bf16_fits`]) as one op on the Hopper BF16 GEMM: F32 `[m, n]`. It reads the BF16
+/// cast of `x` that the step's other matmuls of `x` share ([`Context::cast_shared`]; ggml rounds
+/// F32 activations to BF16 the same way for cuBLAS). The CPU implementation is the reference
+/// (F32 sums in k order) for tests.
+pub fn mul_mat_bf16<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    assert!(bf16_fits(w, x), "hopper_bf16_gemm: shapes");
+    let xb = ctx.cast_shared(x, types::BF16);
+    ctx.external(
+        &HOPPER_BF16,
+        types::F32,
+        [w.ne()[1], x.ne()[1], 1, 1],
+        &[xb, w],
+    )
+}
+
+/// The value of BF16 bits.
+fn bf16_value(b: u16) -> f32 {
+    f32::from_bits(u32::from(b) << 16)
+}
+
+/// [`HOPPER_BF16`] on the CPU: F32 sums of the BF16 products in k order, rows split over the
+/// threads.
+///
+/// # Safety
+/// A node made by [`mul_mat_bf16`], host tensors.
+unsafe fn cpu_bf16(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: the caller's.
+    unsafe {
+        let (x, w) = (&*dst.src[0], &*dst.src[1]);
+        let (k, m, n) = (x.ne[0] as usize, w.ne[1] as usize, x.ne[1] as usize);
+        let out = dst.data as *mut f32;
+        for r in (ith..m).step_by(nth) {
+            let row = (w.data as *const u8).add(r * w.nb[1]) as *const u16;
+            for t in 0..n {
+                let col = (x.data as *const u8).add(t * x.nb[1]) as *const u16;
+                let mut s = 0f32;
+                for c in 0..k {
+                    s += bf16_value(*row.add(c)) * bf16_value(*col.add(c));
+                }
+                *out.add(t * m + r) = s;
+            }
+        }
+    }
 }
 
 /// The kernels' argument block (`legion_wgmma_gemm` in the kernel file).
@@ -183,6 +318,20 @@ pub struct Args {
     pub desc_hi: u64,
     pub tiles_m: i32,
     pub tiles_n: i32,
+}
+
+/// Whether CUDA device `dev` runs the kernels: compute capability 9.0 and an sm_90a binary
+/// ([`supported`] for a device that need not be current; the current one is kept).
+pub fn supported_on(dev: usize) -> Result<bool, String> {
+    #[cfg(feature = "cuda")]
+    {
+        launch::supported_on(dev)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = dev;
+        Ok(false)
+    }
 }
 
 /// Whether the current device runs the kernels: compute capability 9.0 and an sm_90a binary.
@@ -219,7 +368,8 @@ pub(crate) mod launch {
     use std::os::raw::{c_int, c_void};
     use std::sync::atomic::{AtomicI8, Ordering};
 
-    use super::{Args, BM, Kind, ROW_BYTES, THREADS, desc_hi, fits, tiles};
+    use super::{Args, BM, Kind, ROW_BYTES, THREADS, desc_hi, fits, map_fields, tiles};
+    use crate::ggml::ffi;
     use crate::hw::cuda_probe;
 
     /// `dim3`.
@@ -269,6 +419,7 @@ pub(crate) mod launch {
             stream: *mut c_void,
         ) -> c_int;
         fn cudaGetDevice(device: *mut c_int) -> c_int;
+        fn cudaSetDevice(device: c_int) -> c_int;
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
         fn cudaFuncGetAttributes(attr: *mut FuncAttributes, func: *const c_void) -> c_int;
         pub(crate) fn cudaFuncSetAttribute(func: *const c_void, attr: c_int, value: c_int)
@@ -321,11 +472,20 @@ pub(crate) mod launch {
     /// no later GPU runs) and the sm_90a bodies in the binary (the probe's static shared memory;
     /// a plain sm_90 build has trap stubs there). Asked once per device, no launch.
     pub(super) fn supported() -> Result<bool, String> {
-        let dev = current()?;
+        supported_on(current()?)
+    }
+
+    /// [`supported`] for CUDA device `dev`, whichever device is current: the binary's image is
+    /// asked with `dev` made current for the query (the runtime picks a kernel's image by the
+    /// current device), the previous device restored after it.
+    pub(super) fn supported_on(dev: usize) -> Result<bool, String> {
+        if dev >= DEVICES {
+            return Err(format!("Hopper device {dev} exceeds capability cache"));
+        }
         let slot = &SUPPORTED[dev];
         let mut s = slot.load(Ordering::Relaxed);
         if s == 0 {
-            // SAFETY: plain queries of the current device and of a kernel of this binary.
+            // SAFETY: plain queries of device `dev` and of a kernel of this binary.
             let ok = unsafe {
                 let (mut major, mut minor) = (0, 0);
                 let mut fa: FuncAttributes = std::mem::zeroed();
@@ -344,9 +504,19 @@ pub(crate) mod launch {
                     );
                     false
                 } else {
-                    let image = cuda_probe::check("Hopper WGMMA image", &[98, 209], || {
+                    let prev = current()?;
+                    if prev != dev {
+                        cuda_probe::required("Hopper set device", || cudaSetDevice(dev as c_int))?;
+                    }
+                    let probed = cuda_probe::check("Hopper WGMMA image", &[98, 209], || {
                         cudaFuncGetAttributes(&mut fa, legion_wgmma_gemm_probe)
-                    })? && fa.shared > 0;
+                    });
+                    if prev != dev {
+                        cuda_probe::required("Hopper restore device", || {
+                            cudaSetDevice(prev as c_int)
+                        })?;
+                    }
+                    let image = probed? && fa.shared > 0;
                     if !image {
                         tracing::warn!(
                             dev,
@@ -395,14 +565,15 @@ pub(crate) mod launch {
         rows: i64,
         box_rows: i64,
     ) -> Result<Option<TensorMap>, String> {
+        let f = map_fields(kind, k, rows, box_rows);
         map_2d(
-            kind.tensor_map_type(),
+            f.dtype,
             base,
-            k as u64,
-            rows as u64,
-            (k * kind.elem_bytes()) as u64,
-            kind.bk() as u32,
-            box_rows as u32,
+            f.dims[0],
+            f.dims[1],
+            f.row_bytes,
+            f.box_dim[0],
+            f.box_dim[1],
         )
     }
 
@@ -518,6 +689,53 @@ pub(crate) mod launch {
         } {
             0 => Ok(true),
             e => Err(format!("wgmma_gemm: CUDA launch error {e}")),
+        }
+    }
+
+    /// [`super::HOPPER_BF16`] on CUDA: the BF16 kernel, no scales, no residual. The graph took
+    /// the op only where the shape fits and the device runs the kernels ([`super::takes_bf16`]),
+    /// so a refusal here (the shared-memory opt-in or a tensor map) is an error: there is no
+    /// default kernel to hand the op back to.
+    ///
+    /// # Safety
+    /// A node made by [`super::mul_mat_bf16`], device tensors of the stream's device.
+    pub(super) unsafe fn bf16_op(
+        dst: &ffi::ggml_tensor,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        // SAFETY: the caller's.
+        let (x, w) = unsafe { (&*dst.src[0], &*dst.src[1]) };
+        let mut a = Args {
+            dst: dst.data as *mut f32,
+            res: std::ptr::null(),
+            scale: std::ptr::null(),
+            wscale: std::ptr::null(),
+            k: x.ne[0],
+            m: w.ne[1],
+            n: x.ne[1],
+            scale_stride: 0,
+            wscale_stride: 0,
+            desc_hi: 0,
+            tiles_m: 0,
+            tiles_n: 0,
+        };
+        // SAFETY: the node's device tensors: `w` `m` rows and `x` `n` tokens of `k` BF16 values,
+        // rows contiguous (`bf16_fits`), `dst` F32 `[m, n]`.
+        if unsafe {
+            run(
+                Kind::Bf16,
+                w.data as *const u8,
+                x.data as *const u8,
+                &mut a,
+                stream,
+            )
+        }? {
+            Ok(())
+        } else {
+            Err(format!(
+                "hopper_bf16_gemm: the Hopper GEMM refused {} x {} x {} (shared memory or tensor map); run without --hopper-gemm",
+                a.k, a.m, a.n
+            ))
         }
     }
 }

@@ -37,7 +37,10 @@ fn mmvq_bounds_follow_ggml_on_volta() {
 
 #[test]
 fn fits_takes_the_types_at_2_to_8_columns() {
-    let ctx = Context::new(64, 0);
+    // Per type a weight, a column per width (MIN_COLS..=MAX_COLS) and three that do not fit;
+    // then 10 for the other cases below.
+    let widths = (MAX_COLS - MIN_COLS + 1) as usize;
+    let ctx = Context::new(TYPES.len() * (1 + widths + 3) + 10, 0);
     let col = |k: i64, n: i64| ctx.new_tensor(types::F32, &[k, n]);
     for ty in TYPES {
         let w = ctx.new_tensor(ty, &[5120, 17408]);

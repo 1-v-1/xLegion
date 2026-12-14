@@ -272,6 +272,71 @@ fn pair_types_serve_their_steps() {
     }
 }
 
+/// A GGUF's merged weights split back into their parts (#1228) join again in any block type,
+/// in the merged weight's order only; quantized [`PAIRS`] do not.
+#[test]
+fn merged_quantized_pairs_join() {
+    let e = 256;
+    let ctx = Context::new(16, 0);
+    let names = [
+        ("blk.0.hc_attn_down.weight", 8),
+        ("blk.0.hc_attn_inject.weight", 4),
+        ("blk.0.ssm_beta.weight", 2),
+        ("blk.0.ssm_alpha.weight", 2),
+        ("blk.1.ssm_alpha.weight", 2),
+        ("blk.1.ssm_beta.weight", 2),
+        ("blk.2.attn_qkv.weight", 6),
+        ("blk.2.attn_gate.weight", 3),
+    ];
+    for (name, rows) in names {
+        ctx.new_tensor(types::Q8_0, &[e, rows]).named(name);
+    }
+    ctx.alloc_tensors(Backend::cpu().unwrap().buffer_type())
+        .unwrap();
+    let j = Joined::build(
+        names.iter().filter_map(|(n, _)| ctx.tensor(n)),
+        |n| ctx.tensor(n),
+        true,
+    )
+    .expect("nothing joined");
+    let mut joined: Vec<String> = j.tensors().map(|t| t.name()).collect();
+    joined.sort();
+    assert_eq!(
+        joined,
+        [
+            joined_name("blk.0.hc_attn_down.weight"),
+            joined_name("blk.0.ssm_beta.weight"),
+            joined_name("blk.2.attn_qkv.weight"),
+        ]
+    );
+    let t = |n: &str| ctx.tensor(n).unwrap();
+    let di = j
+        .get(
+            t("blk.0.hc_attn_down.weight"),
+            t("blk.0.hc_attn_inject.weight"),
+        )
+        .unwrap();
+    assert_eq!(di.ty(), types::Q8_0);
+    assert_eq!(di.ne(), [e, 12, 1, 1]);
+    assert!(
+        j.get(t("blk.1.ssm_alpha.weight"), t("blk.1.ssm_beta.weight"))
+            .is_none()
+    );
+}
+
+/// Quantized pairs serve decode steps of up to [`QUANT_MAX_TOKENS`] tokens (ggml-cuda's vector
+/// kernel), only with CUDA.
+#[test]
+fn quantized_pairs_serve_decode_steps() {
+    let cuda = cfg!(feature = "cuda");
+    for n in [1, 2, QUANT_MAX_TOKENS, QUANT_MAX_TOKENS + 1, 1024] {
+        for ty in [types::Q8_0, types::Q4_K, types::Q5_K, types::Q6_K] {
+            assert_eq!(serves(ty, n), cuda && n <= QUANT_MAX_TOKENS, "{n}");
+        }
+    }
+    assert!(!quant_type(types::F32) && !quant_type(types::BF16));
+}
+
 /// Host memory joins only when asked to (the model joins GPU weights only).
 #[test]
 fn host_weights_do_not_join_by_default() {

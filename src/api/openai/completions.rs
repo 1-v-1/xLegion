@@ -34,6 +34,13 @@ pub struct CompletionRequest {
     pub echo: bool,
     /// Number of alternatives per token (0..=20); the chosen token is always included.
     pub logprobs: Option<u32>,
+    /// Not in the OpenAI spec (after vLLM's field of that name): log probabilities of the
+    /// prompt's own tokens with this many alternatives each (0..=256), by token id, in the
+    /// choice's `prompt_logprobs`. Non-streaming only.
+    pub prompt_logprobs: Option<u32>,
+    /// Not in the OpenAI spec: score only the prompt's last this many tokens (1..=1024, the
+    /// default 1024; each is a full logits row on the GPU).
+    pub prompt_logprobs_last: Option<u32>,
     /// Not in the OpenAI spec (vLLM extension): lower is served first under
     /// `--scheduling-policy priority`; default 0.
     pub priority: Option<i32>,
@@ -61,4 +68,30 @@ pub struct CompletionChoice {
     pub text: String,
     pub finish_reason: Option<&'static str>,
     pub logprobs: Option<CompletionLogprobs>,
+    /// The scored prompt tokens, when the request asked for `prompt_logprobs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_logprobs: Option<PromptLogprobsOut>,
+}
+
+/// A completion's scored prompt tokens, by token id, in prompt order (positions served from
+/// the prefix cache have none: they ran no step).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PromptLogprobsOut {
+    /// Each token's position in the prompt.
+    pub positions: Vec<u32>,
+    pub token_ids: Vec<u32>,
+    pub token_logprobs: Vec<f32>,
+    /// Per token, the most likely `[token id, log probability]` pairs at its position.
+    pub top_logprobs: Vec<Vec<(u32, f32)>>,
+}
+
+impl PromptLogprobsOut {
+    pub fn new(lps: &[crate::engine::PromptTokenLogprob]) -> Self {
+        Self {
+            positions: lps.iter().map(|l| l.pos).collect(),
+            token_ids: lps.iter().map(|l| l.token).collect(),
+            token_logprobs: lps.iter().map(|l| l.logprob).collect(),
+            top_logprobs: lps.iter().map(|l| l.top.clone()).collect(),
+        }
+    }
 }

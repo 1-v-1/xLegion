@@ -30,6 +30,7 @@ use super::report::{ColorChoice, StartupReport, StatusLineChoice, TermEnv};
 use super::{hfmodel, model_path, statusline, version};
 
 mod adaptive_settings;
+mod device;
 mod draft_settings;
 mod pipe_split;
 mod switches;
@@ -99,8 +100,9 @@ impl SpecArg {
     }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(super) enum DeviceArg {
+    #[default]
     Cpu,
     /// CUDA GPUs (`--gpus`); the weights must fit their memory, the routed experts of a MoE
     /// model aside (`--experts`).
@@ -144,9 +146,21 @@ pub(super) struct ModelArgs {
     /// Text only: do not load the vision tower an HF checkpoint ships.
     #[arg(long)]
     pub no_mmproj: bool,
-    /// Where the model runs.
-    #[arg(long, value_enum, default_value_t = DeviceArg::Cpu)]
+    /// A Jinja chat template file used instead of the model's own: for a model that ships none
+    /// (a Basalt `.basalt` pack of Qwen4-35B-A3B, which Basalt renders with its own encoder:
+    /// pass the checkpoint's `tokenizer-compat/chat_template.jinja`), or to try another one.
+    #[arg(long, value_name = "FILE")]
+    pub chat_template_file: Option<PathBuf>,
+    /// Where the model runs. Default: `cuda` when this binary was built with CUDA and the
+    /// driver shows a CUDA device, else `cpu`.
+    #[arg(long = "device", value_enum, value_name = "DEVICE")]
+    pub device_flag: Option<DeviceArg>,
+    /// `--device` resolved ([`ModelArgs::resolve_device`]); `cpu` until then.
+    #[arg(skip)]
     pub device: DeviceArg,
+    /// Whether [`ModelArgs::resolve_device`] picked `device` (no `--device` given).
+    #[arg(skip)]
+    pub device_auto: bool,
     /// Max tokens per sequence (prompt + output). Default: the model's native context, in
     /// full: an error if the KV cache cannot hold it (the message lists what fits).
     #[arg(long)]
@@ -270,9 +284,19 @@ pub(super) struct ModelArgs {
     /// decoded text. The copy takes about half the dense weights' memory again (~2.7 GiB). The
     /// MTP layer keeps its BF16 weights. Not with --tp or --tp-per-gpu; with --tp-rank each rank
     /// copies its share of the weights (every row keeps its whole row's scale), and every rank
-    /// must be given the flag. Other models ignore it.
+    /// must be given the flag. GLM-5.3-Flash safetensors checkpoints take it too: the KDA and
+    /// MLA projections (q_a, q_b, latent, output) and the shared experts, about 6.3 GiB of
+    /// copies (about 3.2 GiB a rank with --tp-rank over two machines); its MTP block, indexer,
+    /// per-head k_b / v_b and routers keep their weights. Other models ignore it.
     #[arg(long)]
     pub dense_fp8: bool,
+    /// With --dense-fp8, GLM-5.3-Flash safetensors checkpoints only: the copies are NVFP4
+    /// instead of FP8 (W4A16, 16-element blocks with E4M3 scales and one F32 scale per tensor,
+    /// as ModelOpt quantizes a BF16 weight, made at load): about half the FP8 copies' bytes again
+    /// (about 3.5 GiB of copies, about 1.8 GiB a rank with --tp-rank over two machines) for
+    /// faster decode, and moves the output further than FP8. Other models ignore it.
+    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_fp8_prompt")]
+    pub dense_nvfp4: bool,
     /// With --dense-fp8: prompt steps read the FP8 copies too, as W8A8 GEMMs with one FP8
     /// scale per token on FP8 tensor cores (sm_89+; elsewhere ignored), the copies of
     /// query/key/value and of the shared expert's gate/up each one GEMM as their BF16 weights
@@ -284,6 +308,35 @@ pub(super) struct ModelArgs {
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
+    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an
+    /// FP8 E4M3 copy of the BF16 output head too (one scale per vocabulary row, made at load),
+    /// which the steps that read the dense copies multiply instead of the BF16 head (decode
+    /// and verify steps; with --dense-fp8-prompt, the prompt steps' last rows too). Half the
+    /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
+    /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
+    /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
+    /// Not with --tp-rank or a model split over machines. Other models ignore it.
+    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    pub head_fp8: bool,
+    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8
+    /// E4M3 copies of the hyper-connection mixers' BF16 down and up matrices too (one scale per
+    /// row, made at load), which steps of 1 to 8 tokens that read the dense copies (decode,
+    /// verify, a few users) multiply in a few-token mixer op instead of the BF16 matrices. Half
+    /// the mixers' bytes per step (Qwen4-35B-A3B: ~0.32 of ~0.64 GiB). The BF16 matrices stay
+    /// loaded for the prompt steps, so the copies take ~0.32 GiB more memory. Faster decode;
+    /// moves the decoded text. Not with --tp-rank or a model split over machines. Other models
+    /// ignore it.
+    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    pub hc_fp8: bool,
+    /// GLM-5.3-Flash safetensors checkpoints: widen the hyper-connection mixers' rows (hc_attn_fn,
+    /// hc_ffn_fn; BF16 as shipped, 2 x 0.8 MB a layer) to F32 at load, exactly. Decode and verify
+    /// steps of up to 8 tokens then take the few-token mix kernels (the tokens' warps in one
+    /// block, the weights read once), which read F32 rows only; BF16 rows take the generic
+    /// per-row loop (~47 us a call on a GB10, 90 calls a step). The same bits as without the
+    /// flag (the values are the same and every kernel sums them in the same order); about
+    /// 70 MB more memory. Other models ignore it.
+    #[arg(long)]
+    pub glm_hc_f32: bool,
     /// Where a MoE model's routed experts live with --device cuda: `auto` (VRAM if they fit,
     /// else pinned host memory on the GPU's NUMA node with the hottest cached in VRAM, or read
     /// in place where VRAM is the same memory), `device`, `host` (read in place, no cache) or
@@ -348,10 +401,12 @@ pub(super) struct ModelArgs {
     #[arg(long, value_name = "N,...", value_delimiter = ',')]
     pub expert_swaps_device: Vec<usize>,
     /// A host expert takes the coldest slot holder's slot when its routing heat is higher by
-    /// more than this many routings (finite, >= 0)...
-    #[arg(long, env = "LEGION_EXPERT_SWAP_MARGIN", value_parser = non_negative,
-        default_value_t = SwapRule::default().margin)]
-    pub expert_swap_margin: f32,
+    /// more than this many routings (finite, >= 0)... Default: 1.5; 0.5 on a qwen4exp model
+    /// with every routed expert in host memory beside one discrete GPU of an x86 PC (#1371:
+    /// there the misses are rare experts, and a chat's next ones are those it routed to last),
+    /// except into the slots long prompts keep, which still take 1.5.
+    #[arg(long, env = "LEGION_EXPERT_SWAP_MARGIN", value_parser = non_negative)]
+    pub expert_swap_margin: Option<f32>,
     /// ...and by more than this fraction of the holder's heat (finite, >= 0; 0: the margin
     /// alone, as in Strata-AC922's adaptive tier).
     #[arg(long, env = "LEGION_EXPERT_SWAP_RATIO", value_parser = non_negative,
@@ -369,6 +424,16 @@ pub(super) struct ModelArgs {
     /// the same outputs. At several sequences it also folds different users' routings.
     #[arg(long, value_name = "ROUTINGS", value_parser = non_negative, default_value_t = 0.0)]
     pub expert_heat_pass_cap: f32,
+    /// Once the traffic after the startup warmup has routed this many tokens, the expert
+    /// cache takes in the experts routed to most at once: every slot whose expert is colder
+    /// than one outside the cache swaps (as the refill after a long prompt's lend does),
+    /// instead of `--expert-swaps` copies per pass, so a fresh server does not spend its first
+    /// requests reading most experts from host memory (an AC922 with 2 GPUs, Qwen3.8-Flash-Next
+    /// UD-Q4_K_XL + MTP, 16 users right after load: hit rate 0.70-0.74 -> 0.90-0.91 and their
+    /// 128 tokens 17.0-18.7 -> 15.8-16.1 s; later traffic unchanged). The startup warmup does
+    /// not count. 0: never. Placement only: the same outputs.
+    #[arg(long, value_name = "TOKENS", default_value_t = 2048)]
+    pub expert_warm_refill: usize,
     /// Hybrid decode (CUDA; decode and verify steps of up to 8 tokens): the host computes this
     /// share of each MoE layer's missed experts (those read from host memory) on a pinned
     /// worker pool per NUMA node while the GPU computes the rest, cutting the bytes the GPU
@@ -400,6 +465,31 @@ pub(super) struct ModelArgs {
     /// into a pinned arena on the GPUs' NUMA node; the VRAM cache needs the arena.
     #[arg(long, env = "LEGION_NO_EXPERT_ARENA")]
     pub no_expert_arena: bool,
+    /// Let an NVFP4 checkpoint's expert stacks (per-expert `.scale` companions) into the
+    /// cache, each kind with a scale pool the remapped ids read, so a cached product reads
+    /// its experts' own scalars. A layer whose pool cannot exist stays out of the cache: read
+    /// from the host, as without the flag. Off: such models keep plain experts, read from the
+    /// host every window. Replaces `LEGION_NVFP4_CACHE=1`. The design and its gates:
+    /// `docs/ac922-nvfp4-residency.md`.
+    #[arg(long)]
+    pub nvfp4_cache: bool,
+    /// With --nvfp4-cache: a scaled cache also lends its slots to long prompts and stages
+    /// each pass's uncached experts into VRAM, as an unscaled cache does. A staged copy of a
+    /// scaled layer keeps the tiered tensor's id space, so every product takes the same op,
+    /// bytes and scalar as in place: the outputs stay bit-identical. Without it a scaled cache
+    /// never lends: its prompt steps read the tiered tensors in place over the link, which
+    /// runs far below it. Replaces `LEGION_NVFP4_STAGE=1`.
+    #[arg(long)]
+    pub nvfp4_stage: bool,
+    /// Debug: collate every expert table against the mapping state of its tiered range and its
+    /// staged view at a lend's end and at every table write while lent, naming every row that
+    /// still points at bytes the lend unmapped (a hole, a lent tail, a cut): the Xid 31
+    /// `FAULT_PTE VIRT_READ` shape, caught in the table instead of in a kernel. 1 warns and
+    /// runs on; 2 fails the lend or write on the first hit. It walks every layer's table.
+    /// Replaces `LEGION_LEND_AUDIT`. Off: 0.
+    #[arg(long, value_name = "LEVEL", default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(..=2))]
+    pub lend_audit: u32,
     /// With --experts cache: long prompts (see --long-prompt-tokens) borrow the expert
     /// cache's VRAM and stage every layer's experts into it by DMA before their matmuls; the
     /// cache refills in the background afterwards. `false`: prompts read uncached experts in
@@ -560,9 +650,9 @@ pub(super) struct ModelArgs {
     /// matmuls). F16 caches and sm_80+ GPUs page every step already and ignore it.
     #[arg(long)]
     pub paged_quant_decode: bool,
-    /// qwen4exp prompt steps: score the sparse-attention indexer's pools with ggml's ops (pool
-    /// mask, lightning indexer, bias add) instead of Legion's one-op kernel, which computes the
-    /// same bits faster. For comparisons.
+    /// qwen4exp prompt and decode steps: score the sparse-attention indexer's pools with ggml's
+    /// ops (key gather, pool mask, lightning indexer, bias add) instead of Legion's one-op
+    /// kernels, which compute the same bits faster. For comparisons.
     #[arg(long)]
     pub qsa_scores_ggml: bool,
     /// qwen4exp prompt steps: pick the indexer's best pools with ggml's top_k instead of
@@ -603,6 +693,12 @@ pub(super) struct ModelArgs {
     #[arg(long, value_name = "PENALTY", default_value_t = 0.05, value_parser = non_negative,
         requires = "glm_prune")]
     pub glm_prune_penalty: f32,
+    /// GLM-5 (`glm-dsa`) as a loop transformer (GLM-5.4): blocks START to END (both included)
+    /// run COUNT times per token, each pass with its own KV cache, whatever the checkpoint
+    /// says (e.g. 27:54:2 as GLM-5.4 is described; COUNT 1 runs the plain stack). Without it,
+    /// the checkpoint's own loop keys; a GLM-5.4 checkpoint with neither is refused.
+    #[arg(long, value_name = "START:END:COUNT", value_parser = legion::model::glm_dsa::GlmLoop::parse_arg)]
+    pub glm_loop: Option<legion::model::glm_dsa::GlmLoop>,
     /// How qwen4exp's n-gram table (27 GiB, read a few rows per token on the CPU) is read on a
     /// GPU, and DeepSeek-V4.1-Flash's Engram tables (~110 GB, on any device): `ram` (locked in
     /// memory), `direct` (unbuffered SSD reads plus a RAM row cache; it
@@ -797,9 +893,9 @@ pub(super) struct ModelArgs {
     /// With --tp-mtp-chain, a decode draft round's rows from the verify step too (#1176).
     #[arg(long)]
     pub tp_mtp_local_rows: bool,
-    /// With --tp-rank on two machines, on rank 0, Qwen3.8-Flash-Next (qwen4exp) or Gemma 4
-    /// with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is tied to the
-    /// embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
+    /// With --tp-rank on two machines, on rank 0, Qwen3.8-Flash-Next (qwen4exp), Gemma 4 or
+    /// GLM-5.3-Flash with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is
+    /// tied to the embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
     /// all greedy picks computes its output head as two shares of the vocabulary, one on each
     /// rank, instead of all of it on rank 0 while the other rank waits. Each rank finds its
     /// share's best token per row (by value, then the device argmax's tie order), rank 1
@@ -1145,13 +1241,18 @@ impl ModelArgs {
             split_misses: self.expert_split_misses.clone(),
             swaps: SwapRule {
                 budget: self.expert_swaps.unwrap_or(SwapRule::default().budget),
-                margin: self.expert_swap_margin,
+                margin: self
+                    .expert_swap_margin
+                    .unwrap_or(SwapRule::default().margin),
                 ratio: self.expert_swap_ratio,
             },
             swaps_given: self.expert_swaps.is_some(),
+            margin_given: self.expert_swap_margin.is_some(),
+            kept_bonus: 0.0,
             device_swaps: self.expert_swaps_device.clone(),
             decay: self.expert_heat_decay,
             heat_pass_cap: self.expert_heat_pass_cap,
+            warm_refill: self.expert_warm_refill,
             fetch: self.expert_fetch,
             arena: !self.no_expert_arena,
             staging: self.prefill_staging,
@@ -1167,6 +1268,9 @@ impl ModelArgs {
             lend_spread_upto: usize::MAX,
             route_gate: 0,
             stage_below: None,
+            nvfp4_cache: self.nvfp4_cache,
+            nvfp4_stage: self.nvfp4_stage,
+            lend_audit: self.lend_audit,
             learn_long: !self.no_prefill_learn,
             cpu_share: legion::residency::cpu_share::CpuShareConfig {
                 share: self.cpu_expert_share.map_or(0.0, |s| s.share),
@@ -1315,10 +1419,15 @@ struct EngineArgs {
     #[arg(long, default_value_t = legion::engine::lm::STREAM_THREAD_SEQS)]
     stream_thread_seqs: usize,
     /// Model engine: tokens per forward pass, one per decoding sequence plus prompt chunks
-    /// (default 1024; 4096 on a GPU that shares memory with the host, e.g. the GB10). Prompts
-    /// longer than the step run in other step sizes when it changes, so greedy output can
-    /// move. On one GPU sharing the host's memory, steps over 4096 tokens keep fewer prompt
-    /// graphs (two, else one, with their compute buffers) when three do not leave room for
+    /// (default 1024; 4096 on a GPU that shares memory with the host, e.g. the GB10, where a
+    /// qwen4exp MoE model alone on one GPU takes 16384 on a --prompt-step-grid of 4096: the
+    /// 4096-token steps' output, the routed experts read once per 16384 tokens after a first
+    /// step of 4096, for a prompt alone in its steps (steps with decoding rows or other
+    /// prompts stay at 4096); giving this,
+    /// --prefill-chunk or --prompt-step-grid keeps the plain steps). Prompts longer than the
+    /// step run in other step sizes when it changes, so greedy output can move. On one GPU
+    /// sharing the host's memory, steps over 4096 tokens keep fewer prompt graphs (two, else
+    /// one, with their compute buffers) when three do not leave room for
     /// `--kv-cache-tokens`, or without it for one context (the automatic pool can still grow
     /// past that, up to max(--ctx-size, 262144) tokens); the load logs it. With one kept graph
     /// the next prompt chunk's graph is not built while the current one computes. Sparse
@@ -1443,6 +1552,14 @@ struct EngineArgs {
     /// routed expert in host memory, or the host expert tier), 0 otherwise.
     #[arg(long, value_name = "N")]
     short_prompt_tokens: Option<usize>,
+    /// Model engine with --prefill-staging: a shorter prompt than --long-prompt-tokens with at
+    /// least this many image tokens left borrows the expert cache for staging, as
+    /// --short-prompt-tokens does (0: never). Image tokens route to fewer experts than text,
+    /// which in-place expert reads fetch again and again. Default: 384 over several GPUs
+    /// (not for GLM-5.3-Flash or DeepSeek, whose short prompts use --short-prompt-tokens),
+    /// 0 on one GPU.
+    #[arg(long, value_name = "N")]
+    short_image_tokens: Option<usize>,
     /// Model engine: tokens per forward pass while a long prompt borrows the cache.
     #[arg(long, default_value_t = LongPrompts::default().batch_tokens)]
     long_batch_tokens: usize,
@@ -1706,6 +1823,20 @@ struct EngineArgs {
     /// (higher), which --spec-p-min and the depth policy see. See docs/tuning-integrated-gpus.md.
     #[arg(long, env = "LEGION_SPEC_DRAFT_VOCAB", default_value_t = 0)]
     spec_draft_vocab: usize,
+    /// Model engine, the MTP head of qwen4exp (`--spec mtp`: Qwen4-35B-A3B, Qwen3.8-Flash-Next):
+    /// the head scores only the tokens of this list when it drafts, from a copy of their rows
+    /// of the output head made at load (4-bit where --spec-draft-lm-head picks the 4-bit copy),
+    /// instead of all 248,320. `builtin` is the shipped list (Basalt's Qwen4 MTP draft
+    /// vocabulary: the 24,000 tokens the model generates most); a FILE holds token ids
+    /// separated by white space, `#` starting a comment. With --spec-draft-vocab N the head
+    /// scores the list's tokens and the vocabulary's first N. Drafts only: every token is verified
+    /// by the full model, but the drafts and their probabilities (over the list's tokens, which
+    /// --spec-p-min and the depth policy see) change the draft depth and the verify steps'
+    /// width, so the text can differ, also with --deterministic (byte-identical only at a fixed
+    /// width: --spec-fixed --spec-p-min 0); a token outside the list is never drafted. One machine
+    /// only (not with --tp-rank or a model split over nodes).
+    #[arg(long, value_name = "builtin|FILE")]
+    spec_draft_vocab_list: Option<String>,
     /// Model engine, `--spec mtp`: the MTP head attends to the last this many positions only
     /// (0: every one), as Strata's `--mtp-window` (its default 32768). Long contexts then cost
     /// the head less per draft (Qwen3.8-Flash-Next on the GB10 at 62K: 1.4 ms of dense attention
@@ -1717,6 +1848,13 @@ struct EngineArgs {
         value_parser = clap::value_parser!(u32).range(0..=i32::MAX as i64)
     )]
     mtp_window: Option<u32>,
+    /// Model engine, `--spec mtp` on a Qwen4-35B-A3B / Flash-Next safetensors checkpoint: the
+    /// MTP head attends sparsely through the indexer the checkpoint ships for it (the trunk's
+    /// compress ratio and budget), as its head GGUF does, instead of densely over every
+    /// position. Only the drafts can change: every token is verified by the full model.
+    /// No effect with --spec-draft (the head GGUF's own ratio decides).
+    #[arg(long)]
+    mtp_sparse_head: bool,
     /// Model engine, `--spec mtp`: which weights the MTP head drafts with. `q8_0` makes a Q8_0
     /// copy of the head's BF16/F16/F32 matrices at load (~1 s) and drafts with it, which halves
     /// what a draft pass reads of a 16-bit head (Qwen3.8-27B-NVFP4: 810 -> 430 MiB; GB10, k=4:
@@ -1841,7 +1979,9 @@ impl EngineArgs {
             // 0: the model's default (see the engine).
             k: self.spec_k.unwrap_or(0),
             fixed: self.adaptive_settings.spec_fixed || self.deterministic,
-            max_batch: self.adaptive_settings.spec_max_batch,
+            max_batch: (self.adaptive_settings.spec_max_batch)
+                .unwrap_or(legion::spec::DEFAULT_MAX_BATCH),
+            max_batch_given: self.adaptive_settings.spec_max_batch.is_some(),
             gate_cost_model: self.adaptive_settings.spec_gate_cost_model.unwrap_or(true),
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
             row_cost: self.adaptive_settings.spec_row_cost,
@@ -1859,6 +1999,9 @@ impl EngineArgs {
             draft_weights: self.draft_settings.spec_draft_weights,
             draft_lm_head: self.draft_settings.spec_draft_lm_head,
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
+            draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
+            draft_one_pass: self.draft_settings.spec_draft_one_pass,
+            draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
             p_min: self.spec_p_min,
             mtp_ngram: self.spec_mtp_ngram,
             mtp_ngram_k: self.spec_mtp_ngram_k.map_or(0, usize::from),
@@ -2081,8 +2224,9 @@ impl ServerArgs {
 
 /// Applies `--numa` for a model on CUDA GPUs (#422); `None` for the mock engine and the CPU.
 /// Runs before the async runtime starts, so its threads inherit the binding.
-pub fn bind_numa(args: &ServeArgs) -> anyhow::Result<Option<Placement>> {
-    let e = &args.engine;
+/// Resolves `--device` for the model engine first ([`ModelArgs::resolve_device`]).
+pub fn bind_numa(args: &mut ServeArgs) -> anyhow::Result<Option<Placement>> {
+    let e = &mut args.engine;
     // GLM's parallel decode spins in a kernel on each GPU until the others reach the same
     // exchange. With CUDA's lazy module loading, a GPU's host thread loading a kernel on its
     // first launch can wait behind those spinning kernels: every first step of a new size stalled
@@ -2112,7 +2256,12 @@ pub fn bind_numa(args: &ServeArgs) -> anyhow::Result<Option<Placement>> {
     } else {
         EngineKind::Mock
     }) == EngineKind::Model;
-    if !model || !matches!(e.model.device, DeviceArg::Cuda) {
+    if !model {
+        return Ok(None);
+    }
+    // After the environment above: the probe initializes the driver.
+    e.model.resolve_device();
+    if !matches!(e.model.device, DeviceArg::Cuda) {
         return Ok(None);
     }
     // `off` does not even ask the driver.
@@ -2170,6 +2319,7 @@ pub async fn run(
     color_choice: ColorChoice,
 ) -> anyhow::Result<()> {
     tracing::info!(version = version::full(), "legion starting");
+    args.engine.model.log_device();
     if let Some(numa) = &numa {
         match numa.plan {
             legion::hw::numa_bind::Plan::Skip(_) => tracing::debug!("{}", numa.summary()),
@@ -2196,6 +2346,8 @@ pub async fn run(
     let e = args.engine;
     let tui = tui::usable(args.server.tui);
     let max_seqs_arg = e.max_seqs as u32;
+    // Rank 0 of tensor parallelism over machines: the dashboard shows every rank's GPUs (#1222).
+    let dash_tp_peers = (e.model.tp_rank == Some(0)).then(|| e.model.tp_peers.clone());
     // The dashboard header's layout part (the model's load report), its path and drafter.
     let mut dash_layout = legion::dashboard::snapshot::Header::default();
     let mut dash_path: Option<String> = None;
@@ -2287,11 +2439,19 @@ pub async fn run(
             let prefill_chunk = e.prefill_chunk.unwrap_or_else(|| {
                 legion::engine::lm::default_prefill_chunk(device, integrated, max_batch_tokens)
             });
+            // cuBLAS router matmuls per grid cell, so the grid's bigger steps keep its bits.
+            legion::model::core::router_cells::check_cell(
+                e.prompt_step_grid,
+                max_batch_tokens.max(prefill_chunk),
+            )
+            .map_err(anyhow::Error::msg)?;
+            legion::model::core::set_router_cell(e.prompt_step_grid);
             let cfg = LmConfig {
                 model_path,
                 mmproj: e.model.mmproj.clone(),
                 no_mmproj: e.model.no_mmproj,
                 vision_cpu: false,
+                chat_template_file: e.model.chat_template_file.clone(),
                 model_name: e
                     .model_name
                     .or_else(|| e.model.hfmodel.as_deref().and_then(hfmodel::repo_id)),
@@ -2330,7 +2490,9 @@ pub async fn run(
                 },
                 spec,
                 draft_vocab: e.spec_draft_vocab,
+                draft_vocab_list: e.spec_draft_vocab_list.clone(),
                 mtp_window: e.mtp_window.map(|n| n as usize),
+                mtp_sparse_head: e.mtp_sparse_head,
                 draft_head_type: e.spec_draft_head_type,
                 use_ref: false,
                 host_experts: e.model.host_experts,
@@ -2346,6 +2508,10 @@ pub async fn run(
                 nvfp4_a4: e.model.nvfp4_a4,
                 dense_fp8: e.model.dense_fp8,
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
+                head_fp8: e.model.head_fp8,
+                hc_fp8: e.model.hc_fp8,
+                dense_nvfp4: e.model.dense_nvfp4,
+                glm_hc_f32: e.model.glm_hc_f32,
                 residency,
                 gpus: e.model.gpus,
                 tp: e.model.tp,
@@ -2353,6 +2519,11 @@ pub async fn run(
                 prefill_chunk,
                 prefill_even: e.prefill_even,
                 prompt_grid: e.prompt_step_grid,
+                prompt_steps_auto: e.max_batch_tokens.is_none()
+                    && e.prefill_chunk.is_none()
+                    && e.prompt_step_grid == 0,
+                // The loader sets it with the big steps' default.
+                prompt_first_cell: 0,
                 ring_step: e.prefill_chunk,
                 swa_full: e.swa_full,
                 swa_ring: e.swa_ring,
@@ -2422,6 +2593,7 @@ pub async fn run(
                 keep_load_cache: e.model.keep_load_cache,
                 glm_route_bias: e.model.glm_route_bias,
                 glm_prune: e.model.glm_prune()?,
+                glm_loop: e.model.glm_loop,
                 long_prompts: LongPrompts {
                     min_tokens: if e.model.prefill_staging {
                         e.long_prompt_tokens
@@ -2429,6 +2601,7 @@ pub async fn run(
                         0
                     },
                     short_min_tokens: e.short_prompt_tokens,
+                    short_image_tokens: e.short_image_tokens,
                     batch_tokens: e.long_batch_tokens,
                     alone_tokens: e.long_alone_tokens,
                     micro: e.long_pipeline_micro,
@@ -2536,6 +2709,9 @@ pub async fn run(
         .map(Duration::from_secs);
     let _status = statusline::start(engine.clone(), live_status, stats_interval);
     let state = AppState::with_config(engine, server_config);
+    if let Some(peers) = dash_tp_peers {
+        state.stats.set_tp_peers(peers);
+    }
     state.stats.set_header(tui::finish(
         dash_layout,
         state
@@ -2664,7 +2840,9 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
         if cfg.spec.kind == SpecKind::Mtp {
             line += &format!(
                 " · draft vocabulary {} · MTP window {}",
-                if cfg.draft_vocab == 0 {
+                if let Some(list) = &cfg.draft_vocab_list {
+                    format!("list {list}")
+                } else if cfg.draft_vocab == 0 {
                     "full".to_string()
                 } else {
                     cfg.draft_vocab.to_string()
@@ -2719,6 +2897,15 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     }
     if cfg.dense_fp8_prompt {
         moving.push("--dense-fp8-prompt".into());
+    }
+    if cfg.head_fp8 {
+        moving.push("--head-fp8".into());
+    }
+    if cfg.hc_fp8 {
+        moving.push("--hc-fp8".into());
+    }
+    if cfg.dense_nvfp4 {
+        moving.push("--dense-nvfp4".into());
     }
     if !moving.is_empty() {
         lines.push(format!(

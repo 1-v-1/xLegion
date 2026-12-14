@@ -227,6 +227,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Sparse attention: a coarse class of the group's depth that its prompt attention's launch
+    /// depends on (see [`GroupShape`]); 0 where none does.
+    fn group_depth(&self, _g: &Group<'_>) -> usize {
+        0
+    }
+
     /// Fills the architecture's inputs of a step (after [`Inputs::fill`]) through `sink`.
     #[allow(clippy::too_many_arguments)]
     fn fill_inputs(
@@ -252,6 +258,13 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// Whether attention layer `il` caches indexer keys (a sparse-attention layer).
     fn indexed(&self, _il: usize) -> bool {
         false
+    }
+
+    /// Cells per pool when the indexer's pool keys go to packed caches of their own (the key of
+    /// the pool ending at cell `c` read and written as row `c` of `KvPool::idx_rows`'s pool-key
+    /// view, #1378), 0 to keep them in the indexer cache's second half.
+    fn pool_key_rows(&self) -> usize {
+        0
     }
 
     /// Sparse attention's reads (#391's KV bytes): `(keys a token selects, pool size)`; a
@@ -369,6 +382,36 @@ pub trait Arch: Debug + Send + Sync + Any {
         Ok(None)
     }
 
+    /// This rank's share of a split head ([`crate::model::core::head_split`]) for an
+    /// architecture with a head of its own ([`Self::head`]): the logits of `part` (a view of the
+    /// output weight's rows of the share) over `x`, and each output row's candidates among them
+    /// in a form [`Self::head_share_best`] reads back. `None`: the core's share (a plain matmul
+    /// and [`crate::model::cluster_select::argmax_best`]).
+    #[allow(clippy::type_complexity)]
+    fn head_share<'a>(
+        &self,
+        _m: &'a Model,
+        _ctx: &'a Context,
+        _part: Tensor<'a>,
+        _x: Tensor<'a>,
+    ) -> Result<Option<(Tensor<'a>, Tensor<'a>)>, ModelError> {
+        Ok(None)
+    }
+
+    /// Whether a head of weights of type `ty` may split ([`Self::head_splits`]): any type the
+    /// core's share takes (the default); an architecture with a [`Self::head_share`] of its
+    /// own names the types its share computes as its whole head does.
+    fn head_splits_type(&self, _ty: crate::ggml::ffi::ggml_type) -> bool {
+        true
+    }
+
+    /// Each of `rows` rows' candidate of a share [`Self::head_share`] computed, from its
+    /// candidates as read back (`best`): its column in the share (`u32::MAX`: none) and its
+    /// value. `None`: [`crate::model::cluster_select::join_best`]'s form.
+    fn head_share_best(&self, _best: &[u32], _rows: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+        None
+    }
+
     /// Whether the last stage's [`Self::layers`] output is already normed and cropped to the
     /// logits rows (the output head reads it as it is).
     fn output_ready(&self) -> bool {
@@ -388,12 +431,25 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// The layer whose run produces a capture of layer `il` (of `n_layer`): the stage that
+    /// holds it returns that capture. `il` itself, unless the architecture taps a later
+    /// point (qwen4exp: the next layer's block input).
+    fn capture_runs_in(&self, il: usize, _n_layer: usize) -> usize {
+        il
+    }
+
     /// Whether a greedy step's head may run as two shares of the vocabulary on the two ranks
     /// of tensor parallelism ([`crate::model::core::head_split`], `--tp-head-split`): only
     /// architectures on the core's head ([`Self::head`] `None`) whose text was shown to stay
     /// the same with it.
     fn head_splits(&self) -> bool {
         false
+    }
+
+    /// The most output rows a step may have to split its head ([`Self::head_splits`]): steps
+    /// of more rows keep the whole head on rank 0. No limit by default.
+    fn head_split_max_rows(&self) -> usize {
+        usize::MAX
     }
 
     /// The logits as the model returns them (a soft-cap, say).
@@ -436,6 +492,13 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// Whether the MTP head reads the target's KV cache instead of keeping one of its own:
     /// the executor then hands [`Self::build_mtp`] the target's pool and allocates none.
     fn mtp_shares_kv(&self) -> bool {
+        false
+    }
+
+    /// Whether the MTP passes run on a backend of their own next to a meta (`--tp`) one, so
+    /// the target's step graph and the passes' graphs both stay built there instead of being
+    /// rebuilt every time the other ran ([`crate::ggml::Backend::sibling`]).
+    fn mtp_own_backend(&self) -> bool {
         false
     }
 

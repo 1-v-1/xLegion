@@ -1079,6 +1079,7 @@ fn latency() -> Latency {
 fn ac922(t: f64) -> Snapshot {
     let gpu = |index: u32| GpuSnap {
         index,
+        rank: 0,
         name: "Tesla V100-SXM2-16GB".into(),
         sm_busy_pct: Some(87.0),
         mem_busy_pct: Some(55.0),
@@ -1126,6 +1127,7 @@ fn ac922(t: f64) -> Snapshot {
         },
         gpus: vec![gpu(0), gpu(1)],
         network: None,
+        ranks: Vec::new(),
     }
 }
 
@@ -1149,6 +1151,7 @@ fn gb10(t: f64) -> Snapshot {
     s.header.tp = 2;
     s.gpus = vec![GpuSnap {
         index: 0,
+        rank: 0,
         name: "NVIDIA GB10".into(),
         sm_busy_pct: Some(93.0),
         mem_busy_pct: Some(70.0),
@@ -2447,4 +2450,121 @@ fn a_memory_dial_draws_on_a_canvas_when_it_fits() {
     .unwrap();
     let s = screen(t.backend());
     assert!(s.contains('█'), "{s}");
+}
+
+// ---- tensor parallelism over machines (#1222) ----
+
+/// Two DGX Sparks under tensor parallelism at `t` seconds: rank 0's GB10 and, merged in, rank
+/// 1's (busier, with more power).
+fn two_sparks(t: f64) -> Snapshot {
+    let mut s = gb10(t);
+    let mut r1 = s.gpus[0].clone();
+    r1.rank = 1;
+    r1.sm_busy_pct = Some(41.0);
+    r1.power_w = Some(77.0);
+    r1.links[0].legion_rx_bytes = 0.0;
+    r1.memory.legion_bytes = 0;
+    r1.memory.gpm_dram_pct = Some(30.0);
+    s.gpus.push(r1);
+    let sampling = HwStatus {
+        sampling: true,
+        reason: None,
+    };
+    s.ranks = vec![
+        RankSnap {
+            rank: 0,
+            host: "gb10-a".into(),
+            hw: sampling.clone(),
+        },
+        RankSnap {
+            rank: 1,
+            host: "gb10-b".into(),
+            hw: sampling,
+        },
+    ];
+    s
+}
+
+#[test]
+fn another_ranks_gpu_has_its_own_key_and_label() {
+    let s = two_sparks(1.0);
+    let (g0, g1) = (&s.gpus[0], &s.gpus[1]);
+    assert_eq!(g0.index, g1.index);
+    assert_ne!(g0.key(), g1.key());
+    assert_eq!(g0.label(), "GPU0");
+    assert_eq!(g1.label(), "r1 GPU0");
+    assert_eq!(g1.short_label(), "r1G0");
+    assert_eq!(ui::gpu_cell(g0), "0");
+    assert_eq!(ui::gpu_cell(g1), "1:0");
+}
+
+#[test]
+fn rates_pair_each_ranks_gpu_with_its_own() {
+    let a = two_sparks(1.0);
+    let mut b = two_sparks(2.0);
+    // Rank 1's GPU listed first now: still matched by rank and index.
+    b.gpus.swap(0, 1);
+    let r = Rates::between(&a, &b);
+    assert!(close(r.memory[0].measured_gb_s.unwrap(), 0.3 * 273.0));
+    assert!(close(r.memory[0].legion_gb_s, 0.0));
+    assert!(close(r.memory[1].legion_gb_s, 150.0));
+}
+
+#[test]
+fn the_tp_net_gauge_sits_between_the_ranks_gpus() {
+    let app = app_with(two_sparks, 2);
+    let links = app.links();
+    let names: Vec<&str> = links.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["GPU0 C2C", "TP net r0-r1", "r1 GPU0 C2C"]);
+    // Rank 0 counts Legion's bytes for its own GPU only.
+    assert!(links[0].legion.is_some());
+    assert_eq!(links[2].legion, None);
+    assert_ne!(links[0].gpu, links[2].gpu);
+    // Each GPU keeps its own peaks.
+    assert_eq!(app.peak(PeakOf::Sm(0)), Some(93.0));
+    assert_eq!(app.peak(PeakOf::Sm(1 << 16)), Some(41.0));
+    assert_eq!(app.peak(PeakOf::Power(1 << 16)), Some(77.0));
+    let dials: Vec<String> = app.memory_dials().into_iter().map(|d| d.title).collect();
+    assert_eq!(dials, ["GPU0 memory (GPM)", "r1 GPU0 memory (GPM)"]);
+}
+
+#[test]
+fn one_spark_keeps_its_tp_net_gauge_last() {
+    let app = app_with(gb10, 1);
+    let names: Vec<String> = app.links().into_iter().map(|l| l.name).collect();
+    assert_eq!(names, ["GPU0 C2C", "TP net"]);
+}
+
+#[test]
+fn the_gpu_panel_names_every_ranks_host() {
+    let app = app_with(two_sparks, 2);
+    let s = render(&app, 200, 60);
+    for want in ["r0 gb10-a", "r1 gb10-b", "TP net r0-r1", "1:0"] {
+        assert!(s.contains(want), "{want} missing:\n{s}");
+    }
+    assert!(s.contains("r1 GPU0") || s.contains("r1G0"), "{s}");
+    let mut down = two_sparks(3.0);
+    down.ranks[1].hw = HwStatus {
+        sampling: false,
+        reason: Some("rank 1: connection refused".into()),
+    };
+    down.gpus.truncate(1);
+    assert_eq!(
+        ui::gpus_title(Some(&down)),
+        "GPUs  r0 gb10-a  r1 gb10-b n/a"
+    );
+    assert_eq!(ui::gpus_title(Some(&gb10(1.0))), "GPUs");
+}
+
+#[test]
+fn a_snapshot_without_ranks_still_parses() {
+    let mut json = serde_json::to_value(gb10(1.0)).unwrap();
+    json.as_object_mut().unwrap().remove("ranks");
+    json["gpus"][0].as_object_mut().unwrap().remove("rank");
+    let back: Snapshot = serde_json::from_value(json).unwrap();
+    assert!(back.ranks.is_empty());
+    assert_eq!(back.gpus[0].rank, 0);
+    let two = two_sparks(2.0);
+    let again: Snapshot = serde_json::from_str(&serde_json::to_string(&two).unwrap()).unwrap();
+    assert_eq!(again, two);
 }

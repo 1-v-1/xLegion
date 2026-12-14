@@ -469,7 +469,8 @@ impl Executor {
         // ranks (`--tp-head-split`).
         let split = self.head_split
             && self.tp.as_ref().is_some_and(|l| l.links.len() == 1)
-            && head_split::fits(groups, crate::ggml::model_bytes::DECODE_MAX_TOKENS);
+            && head_split::fits(groups, crate::ggml::model_bytes::DECODE_MAX_TOKENS)
+            && head_split::rows(groups) <= self.model.hp.arch.head_split_max_rows();
         // The MTP head's take-in's rows left on the device ([`Executor::step`]).
         let rows_dev = match (self.hidden_on_device, self.hidden_dev_from) {
             (Some(_), Some(from)) => from as u64 + 1,
@@ -563,6 +564,7 @@ impl Executor {
     /// row's pick over both shares in `out`'s argmaxes.
     fn tp_join_head(&mut self, out: &mut StepOutput) -> Result<(), ModelError> {
         let mine = self.take_head_vals();
+        let first_of_ties = self.model.hp.arch.argmax_first_of_ties();
         let lead = self.tp.as_mut().expect("tensor-parallel lead");
         let reply = lead.links[0]
             .wait()
@@ -571,8 +573,12 @@ impl Executor {
             return Err(err("rank 1 answered a split step without its share".into()));
         };
         let theirs = rows.first().map_or(&[][..], |v| v.as_slice());
-        out.argmax = head_split::join((&out.argmax[..], &mine[..]), (&argmax[..], theirs))
-            .ok_or_else(|| err("rank 1's share of a split step has other rows".into()))?;
+        out.argmax = head_split::join(
+            (&out.argmax[..], &mine[..]),
+            (&argmax[..], theirs),
+            first_of_ties,
+        )
+        .ok_or_else(|| err("rank 1's share of a split step has other rows".into()))?;
         Ok(())
     }
 

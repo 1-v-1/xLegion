@@ -217,6 +217,18 @@ pub fn set_mix_bf16(on: bool) {
     MIX_BF16.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether [`fits`] also takes a Q8_0 inject matrix (off by default).
+static INJECT_Q8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether graphs built from now on may take [`mix`] with a Q8_0 inject matrix beside Q8_0 down
+/// and up matrices (a GGUF's merged `hc_{attn,ffn}_down_inject`, Qwen4-35B-A3B's; `legion
+/// serve --hc-mix-q8-inject`, #1228). The op dots the inject rows with the normed streams'
+/// Q8_1 blocks as it does the down rows. Off by default: where it takes a mixer the whole
+/// mixer's sums run in its order instead of ggml's chain, so the outputs move by rounding.
+pub fn set_inject_q8(on: bool) {
+    INJECT_Q8.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether the down and up matrices are ones the op reads: both Q8_0 (the kernels' tiles: a
 /// down row in 16 KiB, the up rows of 8 columns in 12 KiB), or with [`set_mix_bf16`] both BF16.
 fn weights_fit(down: Tensor<'_>, up: Tensor<'_>, k: i64, hc: i64) -> bool {
@@ -257,7 +269,19 @@ pub fn fits(
         && k % 32 == 0
         && (1..=8).contains(&hc)
         && n <= MAX_TOKENS
-        && inject.is_none_or(|w| w.ty() == types::F32 && w.ne()[0] == k && w.ne()[1] == hc)
+        && inject.is_none_or(|w| inject_fits(w, down) && w.ne()[0] == k && w.ne()[1] == hc)
+}
+
+/// Whether the op reads this inject matrix: F32, or with [`set_inject_q8`] Q8_0 beside a Q8_0
+/// down matrix (whose Q8_1 activations it shares).
+fn inject_fits(w: Tensor<'_>, down: Tensor<'_>) -> bool {
+    w.ty() == types::F32
+        || INJECT_Q8.load(std::sync::atomic::Ordering::Relaxed)
+            && w.ty() == types::Q8_0
+            && down.ty() == types::Q8_0
+            && !w.is_host()
+            && w.nb()[0] == 34
+            && w.nb()[1] == w.ne()[0] as usize / 32 * 34
 }
 
 /// The mixer for `x` (`[n_embd, hc, n]`): `(mixed [n_embd, n], inject [hc, n] if inject_w)`.
@@ -513,10 +537,16 @@ unsafe fn cpu_hc_mix(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
             }
             if let Some(w) = o.inject_w {
                 for h in 0..o.hc {
-                    let row = std::slice::from_raw_parts(
-                        (w.data as *const u8).add(h * w.nb[1]) as *const f32,
-                        k,
-                    );
+                    // F32 rows, or Q8_0 ones (`set_inject_q8`) dequantized.
+                    let row = if w.type_ == types::F32 {
+                        std::slice::from_raw_parts(
+                            (w.data as *const u8).add(h * w.nb[1]) as *const f32,
+                            k,
+                        )
+                        .to_vec()
+                    } else {
+                        rows(w, h, k)
+                    };
                     out[inj_at + t * o.hc + h] = row.iter().zip(&xn).map(|(a, b)| a * b).sum();
                 }
             }
@@ -564,6 +594,7 @@ struct LaunchParams {
     l2_ahead: i32,
     variant: i32,
     gb10: i32,
+    inject_q8: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -639,6 +670,7 @@ unsafe fn cuda_hc_mix(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
             UP_STAGE.load(std::sync::atomic::Ordering::Relaxed),
         ),
         gb10: gb10(),
+        inject_q8: o.inject_w.is_some_and(|w| w.type_ == types::Q8_0) as i32,
     };
     match unsafe { legion_hc_mix_launch(&p, stream) } {
         0 => Ok(()),

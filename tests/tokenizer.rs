@@ -230,7 +230,7 @@ fn rejects_non_bpe_models() {
 /// Release-mode timing of 100 KB of English/code/CJK text. Run with
 /// `cargo test --release --test tokenizer encode_speed -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a timing, not a check"]
 fn encode_speed() {
     let tok = load("qwen2");
     let unit = "The quick brown fox jumps over the lazy dog. fn main() { println!(\"hello, world {}\", 42); }\n\

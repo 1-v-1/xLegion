@@ -41,6 +41,7 @@ struct SamplingKey {
     frequency_penalty: u32,
     repetition_penalty: u32,
     logprobs: Option<u32>,
+    prompt_logprobs: Option<crate::engine::PromptLogprobs>,
 }
 
 /// Float bits in total order, including signed zeros and distinct NaN payloads.
@@ -83,6 +84,7 @@ impl RequestKey {
             frequency_penalty,
             repetition_penalty,
             logprobs,
+            prompt_logprobs,
         } = *sampling;
         // Preserve JSON object order: the grammar emits schema properties in that order.
         let json = |v: &serde_json::Value| serde_json::to_vec(v).expect("JSON value");
@@ -111,6 +113,7 @@ impl RequestKey {
                 frequency_penalty: float_key(frequency_penalty),
                 repetition_penalty: float_key(repetition_penalty),
                 logprobs,
+                prompt_logprobs,
             },
             stop: stop.clone(),
             format: response_format.as_ref().map(|f| match f {

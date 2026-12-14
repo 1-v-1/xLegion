@@ -36,6 +36,25 @@ pub struct Nvfp4A4BenchArgs {
     /// Rounds (the variants take turns within a round; the best counts).
     #[arg(long, default_value_t = 3)]
     rounds: usize,
+    /// Routed experts as `k:m:n_expert:n_used` (Qwen4-35B-A3B: `2048:512:256:8`): times the
+    /// grouped ops instead of --shapes: the activation quantization, the W4A4 SwiGLU and down
+    /// GEMMs in --tiles (and --probes 1 to 5 of the 16-byte-copy GEMM: 1 no MMAs, 2 no copies, 4
+    /// no stores), the weighted down GEMM and the W4A16 ops, µs per layer.
+    #[arg(long)]
+    experts: Option<String>,
+    /// Tokens per prompt step for --experts, comma separated.
+    #[arg(long, value_delimiter = ',', default_values_t = [4096])]
+    tokens: Vec<usize>,
+    /// Grouped token tiles for --experts (0 the default pick; 2, 4, 8, or 260 the 64-token tile
+    /// sized for two CTAs per SM; 2052 the activation-stationary tile of
+    /// --nvfp4-a4-expert-stationary, plus 4096 without its L2 prefetch, 8192 with the plain
+    /// epilogue, 16384 the down GEMM's 128-token tile; 2050 the gate/up GEMM's 32-token
+    /// stationary tile, 6146 / 10242 / 14338 / 18434 its register-resident 64-token tiles). The
+    /// fused gate/up, down and BF16 down GEMMs and the BF16 layers are timed in each, bits checked
+    /// against tile 0 (the layer whose SwiGLU quantizes the down GEMM's input, against the BF16
+    /// layer).
+    #[arg(long, value_delimiter = ',', default_values_t = [0, 4, 8, 260])]
+    tiles: Vec<i32>,
 }
 
 #[cfg(feature = "cuda")]
@@ -119,6 +138,9 @@ pub fn run(args: Nvfp4A4BenchArgs) -> anyhow::Result<()> {
         "--reps and --rounds take 1 or more"
     );
     anyhow::ensure!(args.layers > 0, "--layers takes 1 or more");
+    if let Some(e) = &args.experts {
+        return experts::run(e, &args);
+    }
     let shapes = args
         .shapes
         .iter()
@@ -283,6 +305,9 @@ pub fn run(args: Nvfp4A4BenchArgs) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+mod experts;
 
 #[cfg(not(feature = "cuda"))]
 pub fn run(_args: Nvfp4A4BenchArgs) -> anyhow::Result<()> {

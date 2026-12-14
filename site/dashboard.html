@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard · Legion</title>
+  <meta name="description" content="Legion's live terminal dashboard on a DGX Spark and an IBM AC922: requests, throughput, links, memory, GPUs, speculative decoding, caches and logs.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Dashboard · Legion">
+  <meta property="og:description" content="Legion's live terminal dashboard on a DGX Spark and an IBM AC922: requests, throughput, links, memory, GPUs, speculative decoding, caches and logs.">
+  <link rel="icon" href="assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="./"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="./">Home</a>
+        <a href="features.html">Features</a>
+        <a href="models.html">Models</a>
+        <a href="dashboard.html" aria-current="page">Dashboard</a>
+        <a href="blog/">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <h1>Live dashboard</h1>
+    <p class="lede">A terminal dashboard of a running server: requests, throughput, link and memory bandwidth, GPUs,
+    speculative decoding, the KV and expert caches, the step breakdown, latency and the logs. Run it in the server's own
+    terminal, or attach from anywhere; it is read-only and costs the engine nothing until someone watches.</p>
+<pre><code>legion serve -m model.gguf --tui                 # in the server's own terminal
+legion top                                       # a local server on the default port
+legion top --url https://192.0.2.10:8443 --insecure</code></pre>
+    <p class="muted small">The screens below are real terminal captures, kept as text and colour rather than images
+    (<code>tmux capture-pane -e</code>, converted by <code>site/tools/ansi2html.py</code>). They are live screens, not
+    benchmark runs; the measured numbers are on the <a href="models.html">models page</a>. Keys, gauges and what every
+    value means: <a href="https://github.com/eelgaev/Legion/blob/main/docs/dashboard.md">docs/dashboard.md</a>.</p>
+
+    <div class="tabs">
+      <a class="tag on" href="#spark">DGX Spark</a>
+      <a class="tag" href="#two-sparks">Two DGX Sparks</a>
+      <a class="tag on" href="#ac922">AC922</a>
+      <a class="tag" href="#pcie">PCIe (RTX 4090)</a>
+    </div>
+
+    <h2 id="spark">DGX Spark (GB10)</h2>
+    <p>Qwen3.8-Flash-Next NVFP4 with its own MTP head, the
+    <a href="https://github.com/eelgaev/Legion/blob/main/docs/run/spark/qwen38-flash-next-nvfp4-1x.md">run docs' command</a>.
+    The GB10 has no counter for its CPU-GPU (C2C) link, so the Links panel shows only Legion's own estimate, which is
+    zero on a single Spark: CPU and GPU share one memory.</p>
+
+    <figure class="screen">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
+        <iframe src="screens/spark-flashnext-mixed.html" title="Legion dashboard on one DGX Spark: 12 users decoding while a 39K-token prompt is read" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+      </div>
+      <figcaption>Qwen3.8-Flash-Next NVFP4 on one DGX Spark: 12 users decoding at 136 tok/s together while a
+      39K-token prompt is read at about 2,200 tok/s, 13 requests in flight. MTP drafting accepts 1.75 tokens a step
+      on average and the GPU is at 96%. The memory dial's figure is left out (n/a): it counts the model bytes the steps
+      read, not measured memory traffic, so it can run above the GB10's 273 GB/s.</figcaption>
+    </figure>
+
+    <figure class="screen">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
+        <iframe src="screens/spark-flashnext-16-users.html" title="Legion dashboard on one DGX Spark: 16 users decoding" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+      </div>
+      <figcaption>The same server with 16 users decoding: 132 tok/s at this moment, 289 tok/s at its highest so far,
+      with MTP acceptance by draft position under the Speculative panel. The memory dial's figure is left out for the
+      same reason.</figcaption>
+    </figure>
+
+    <figure class="screen">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>legion top · 100 x 30</span></div>
+        <iframe src="screens/spark-flashnext-compact.html" title="Legion dashboard, compact layout, one DGX Spark" loading="lazy" style="aspect-ratio: 600 / 360"></iframe>
+      </div>
+      <figcaption>The compact layout for smaller terminals (here 100 x 30), same moment as the first frame: the request
+      table and the focused panel side by side; <kbd>Tab</kbd> moves the focus. 80 x 24 works too.</figcaption>
+    </figure>
+
+    <h2 id="two-sparks">Two DGX Sparks</h2>
+    <p>With tensor parallelism over two machines, the dashboard runs against rank 0 and shows both Sparks' GPUs, plus a
+    TP net gauge for the exchange over the QSFP link.</p>
+    <div class="pending"><span><b>Screenshot coming.</b><br>Two DGX Sparks, tensor parallel, Qwen3.8-Flash-Next NVFP4.</span></div>
+
+    <h2 id="ac922">IBM AC922 (V100, POWER9): an NVLink system</h2>
+    <p>The CPUs and the GPUs are joined by NVLink 2.0, not PCIe, and the GPUs read host memory in place through ATS,
+    so a model far bigger than VRAM runs with its experts in host RAM.</p>
+    <p>Two gauges per GPU, both measured: the NVLink 2.0 link to the CPU, where Legion's figure is the experts and KV it
+    reads from host memory, and the NVLink link to the peer GPU. V100 has no GPM, so there is no memory dial.</p>
+    <figure class="screen">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
+        <iframe src="screens/ac922-4x-v100-glm-prefill.html" title="Legion dashboard on an AC922 with four V100s, GLM-5.3-Flash, a long prompt" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+      </div>
+      <figcaption>GLM-5.3-Flash UD-Q4_K_XL on four V100s, one pipeline stage per GPU. A 33K-token prompt is being read
+      at about 1,200 tok/s while 13 short requests wait. It is a 200 GB model on 64 GB of VRAM: the dense part and the
+      20% most-used experts (47 GB) sit in VRAM, and all 190 GB of experts stay in host RAM, so the other experts are
+      read in place over NVLink 2.0 whenever they are routed. Each GPU reads 47-55 GB/s from host memory, and all four GPUs
+      are at 100%. Two fields are left out (n/a) to avoid confusion: Legion's figure on each CPU link and the experts'
+      streamed rate count the model bytes the steps read (re-reads included), not traffic on the link, so they can run
+      well above the 75 GB/s the links carry.</figcaption>
+    </figure>
+
+    <figure class="screen">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
+        <iframe src="screens/ac922-4x-v100-glm-decode.html" title="Legion dashboard on an AC922 with four V100s, GLM-5.3-Flash, 16 users" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+      </div>
+      <figcaption>24 seconds later on the same server, GLM-5.3-Flash UD-Q4_K_XL (47 GB in VRAM, the other experts read from host RAM): 16 users decoding together at 192 tok/s with MTP drafting
+      (up to two drafted tokens a step), still reading about 45 GB/s of experts per GPU from host memory.
+      The CPU links' "max" values read 95-105 GB/s here, above the links' 75 GB/s: a dashboard bug, so they are
+      blanked (n/a). The experts' streamed rate is left out too: it counts model bytes the steps read, not link
+      traffic.</figcaption>
+    </figure>
+
+    <figure class="screen">
+      <div class="frame">
+        <div class="bar"><i></i><i></i><i></i><span>legion top · 160 x 50</span></div>
+        <iframe src="screens/ac922-2x-v100.html" title="Legion dashboard on an AC922 with two V100s, idle" loading="lazy" style="aspect-ratio: 960 / 600"></iframe>
+      </div>
+      <figcaption>For comparison, an idle server on two of the V100s: Qwen4-35B-A3B Q4_K_M, which fits its 10,496 expert
+      slots in VRAM, so its CPU links stay quiet.</figcaption>
+    </figure>
+
+    <h2 id="pcie">PCIe: an RTX 4090 PC</h2>
+    <p>One PCIe gauge measured by NVML, with Legion's host bytes: the experts that do not fit VRAM, read from RAM as the
+    cache misses them.</p>
+    <div class="pending"><span><b>Screenshot coming.</b><br>Qwen4-35B-A3B on one RTX 4090, experts in RAM.</span></div>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

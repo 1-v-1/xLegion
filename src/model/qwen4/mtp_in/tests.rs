@@ -40,8 +40,81 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 const EPS: f32 = 1e-6;
 const HC: i64 = 4;
 
+/// The head graph's `hnorm` of `h` (`[e · HC, n]`) as `[e, HC, n]`: one norm over a token's
+/// streams, or with `per_stream` one per stream (as `build_mtp_qwen4` builds both).
+fn hnorm<'a>(
+    ctx: &'a Context,
+    h: Tensor<'a>,
+    gh: Tensor<'a>,
+    e: i64,
+    n: i64,
+    per_stream: bool,
+) -> Tensor<'a> {
+    if per_stream {
+        ctx.mul(
+            ctx.rms_norm(ctx.reshape_3d(h, e, HC, n), EPS),
+            ctx.reshape_2d(gh, e, HC),
+        )
+    } else {
+        ctx.reshape_3d(ctx.mul(ctx.rms_norm(h, EPS), gh), e, HC, n)
+    }
+}
+
+/// The CPU op's streams are normed together, not one by one: scaling one stream changes the
+/// others' values; with `per_stream` it leaves them.
+#[test]
+fn hnorm_spans_the_streams() {
+    for per_stream in [false, true] {
+        hnorm_streams(per_stream);
+    }
+}
+
+fn hnorm_streams(per_stream: bool) {
+    let mut backend = Backend::cpu().unwrap();
+    let (e, n) = (64, 2);
+    let ctx = Context::new(16, 16);
+    let input = |shape: &[i64]| ctx.new_tensor(types::F32, shape).as_input();
+    let tok = input(&[e, n]);
+    let h = input(&[e * HC, n]);
+    let ge = input(&[e]);
+    let gh = input(&[e * HC]);
+    let out = super::input(&ctx, tok, h, ge, gh, HC, EPS, per_stream).as_output();
+    let mut graph = ctx.new_graph(16);
+    graph.expand(out);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    tok.set_f32(&noise((e * n) as usize, 7));
+    ge.set_f32(&vec![1.0; e as usize]);
+    gh.set_f32(&vec![1.0; (e * HC) as usize]);
+    let mut hv = noise((e * HC * n) as usize, 8);
+    let mut run = |hv: &[f32]| {
+        h.set_f32(hv);
+        backend.compute(&graph).unwrap();
+        out.to_f32()
+    };
+    let a = run(&hv);
+    // Stream 3 of every token ten times larger.
+    for t in 0..n as usize {
+        for v in &mut hv[(t * HC as usize + 3) * e as usize..(t * HC as usize + 4) * e as usize] {
+            *v *= 10.0;
+        }
+    }
+    let b = run(&hv);
+    // Stream 0's normed values (token 0, after its normed embedding) shrink, or stay.
+    let s0 = e as usize..2 * e as usize;
+    if per_stream {
+        assert!(same_bits(&a[s0.clone()], &b[s0]), "stream 0 moved");
+        return;
+    }
+    let (na, nb) = (
+        a[s0.clone()].iter().map(|v| v * v).sum::<f32>(),
+        b[s0].iter().map(|v| v * v).sum::<f32>(),
+    );
+    assert!(nb < 0.1 * na, "stream 0's norm {na} -> {nb}");
+}
+
 /// (op's output, chain's output) for `n` tokens of width `e`.
-fn run(backend: &mut Backend, e: i64, n: i64, seed: u64) -> (Vec<f32>, Vec<f32>) {
+fn run(backend: &mut Backend, e: i64, n: i64, seed: u64, per_stream: bool) -> (Vec<f32>, Vec<f32>) {
     let ctx = Context::new(64, 64);
     let input = |shape: &[i64]| ctx.new_tensor(types::F32, shape).as_input();
     let tok = input(&[e, n]);
@@ -49,14 +122,11 @@ fn run(backend: &mut Backend, e: i64, n: i64, seed: u64) -> (Vec<f32>, Vec<f32>)
     let ge = input(&[e]);
     let gh = input(&[e * HC]);
     // The chain as the head's graph builds it.
-    let hn = ctx.mul(
-        ctx.rms_norm(ctx.reshape_3d(h, e, HC, n), EPS),
-        ctx.reshape_2d(gh, e, HC),
-    );
+    let hn = hnorm(&ctx, h, gh, e, n, per_stream);
     let en = ctx.mul(ctx.rms_norm(tok, EPS), ge);
     let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, HC, n, 1]);
     let ob = ctx.cont(ctx.concat(en, hn, 0)).as_output();
-    let oa = super::input(&ctx, tok, h, ge, gh, HC, EPS).as_output();
+    let oa = super::input(&ctx, tok, h, ge, gh, HC, EPS, per_stream).as_output();
     let mut graph = ctx.new_graph(64);
     graph.expand(ob);
     graph.expand(oa);
@@ -92,7 +162,14 @@ fn run(backend: &mut Backend, e: i64, n: i64, seed: u64) -> (Vec<f32>, Vec<f32>)
 /// next to `chain`'s values (ggml's chain as the head builds it, or with `!chain` the F32 op)
 /// quantized by ggml ([`ggml_quantize`]) and ggml's `mul_mat` of them: [our blocks, ggml's
 /// blocks] (without MMQ's padding) and [our product, ggml's product].
-fn run_q8(backend: &mut Backend, chain: bool, e: i64, n: i64, rows: i64) -> [Vec<u8>; 4] {
+fn run_q8(
+    backend: &mut Backend,
+    chain: bool,
+    e: i64,
+    n: i64,
+    rows: i64,
+    per_stream: bool,
+) -> [Vec<u8>; 4] {
     use crate::model::core::mmq_preq::tests::{ggml_quantize, q8_0_matrix};
     let ctx = Context::new(64, 64);
     let input = |shape: &[i64]| ctx.new_tensor(types::F32, shape).as_input();
@@ -102,18 +179,15 @@ fn run_q8(backend: &mut Backend, chain: bool, e: i64, n: i64, rows: i64) -> [Vec
     let gh = input(&[e * HC]);
     let w = ctx.new_tensor(types::Q8_0, &[2 * e, rows]).as_input();
     let x = if chain {
-        let hn = ctx.mul(
-            ctx.rms_norm(ctx.reshape_3d(h, e, HC, n), EPS),
-            ctx.reshape_2d(gh, e, HC),
-        );
+        let hn = hnorm(&ctx, h, gh, e, n, per_stream);
         let en = ctx.mul(ctx.rms_norm(tok, EPS), ge);
         let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, HC, n, 1]);
         ctx.cont(ctx.concat(en, hn, 0))
     } else {
-        super::input(&ctx, tok, h, ge, gh, HC, EPS)
+        super::input(&ctx, tok, h, ge, gh, HC, EPS, per_stream)
     };
     let x = ctx.reshape_2d(x, 2 * e, HC * n);
-    let xq = input_q8(&ctx, tok, h, ge, gh, HC, EPS);
+    let xq = input_q8(&ctx, tok, h, ge, gh, HC, EPS, per_stream);
     let outs = [
         xq,
         ggml_quantize(&ctx, x),
@@ -156,11 +230,13 @@ fn run_q8(backend: &mut Backend, chain: bool, e: i64, n: i64, rows: i64) -> [Vec
 fn cpu_mtp_in_q8_is_the_reference_quantization() {
     let mut backend = Backend::cpu().unwrap();
     backend.set_threads(3);
-    for (e, n) in [(256, 1), (256, 5), (512, 3)] {
-        let [ours, reference, ..] = run_q8(&mut backend, false, e, n, 32);
-        assert!(ours.iter().any(|&b| b != 0), "e {e} n {n}: none");
-        let diff = ours.iter().zip(&reference).filter(|(a, b)| a != b).count();
-        assert_eq!(diff, 0, "e {e}, n {n}: {diff} bytes moved");
+    for per_stream in [false, true] {
+        for (e, n) in [(256, 1), (256, 5), (512, 3)] {
+            let [ours, reference, ..] = run_q8(&mut backend, false, e, n, 32, per_stream);
+            assert!(ours.iter().any(|&b| b != 0), "e {e} n {n}: none");
+            let diff = ours.iter().zip(&reference).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "e {e}, n {n}: {diff} bytes moved");
+        }
     }
 }
 
@@ -181,10 +257,12 @@ fn why_not_q8_wants_whole_blocks_and_a_q8_0_weight() {
 fn mtp_in_matches_the_chain_on_the_cpu() {
     let mut backend = Backend::cpu().unwrap();
     backend.set_threads(4);
-    for (e, n) in [(64, 1), (64, 7), (1024, 3), (1500, 5)] {
-        let (a, b) = run(&mut backend, e, n, 11 + n as u64);
-        let r = rel(&a, &b);
-        assert!(r < 1e-5, "e {e}, n {n}: rel {r:e}");
+    for per_stream in [false, true] {
+        for (e, n) in [(64, 1), (64, 7), (1024, 3), (1500, 5)] {
+            let (a, b) = run(&mut backend, e, n, 11 + n as u64, per_stream);
+            let r = rel(&a, &b);
+            assert!(r < 1e-5, "e {e}, n {n}, per stream {per_stream}: rel {r:e}");
+        }
     }
 }
 
@@ -228,20 +306,22 @@ fn cuda_mtp_in_is_bit_identical_to_the_chain() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    for (e, n) in [
-        (2560, 1024),
-        (2560, 1016),
-        (2560, 65),
-        (2560, 1),
-        (1024, 9),
-        (1500, 33),
-    ] {
-        let (a, b) = run(&mut gpu, e, n, 5 + n as u64);
-        assert!(
-            same_bits(&a, &b),
-            "e {e}, n {n}: differs (rel {:e})",
-            rel(&a, &b)
-        );
+    for per_stream in [false, true] {
+        for (e, n) in [
+            (2560, 1024),
+            (2560, 1016),
+            (2560, 65),
+            (2560, 1),
+            (1024, 9),
+            (1500, 33),
+        ] {
+            let (a, b) = run(&mut gpu, e, n, 5 + n as u64, per_stream);
+            assert!(
+                same_bits(&a, &b),
+                "e {e}, n {n}, per stream {per_stream}: differs (rel {:e})",
+                rel(&a, &b)
+            );
+        }
     }
 }
 
@@ -258,13 +338,15 @@ fn cuda_mtp_in_q8_is_ggml_bit_for_bit() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    for n in [1024, 1016, 896, 65, 64] {
-        let out = run_q8(&mut gpu, true, 2560, n, 2560);
-        for (i, what) in ["quantized", "product"].iter().enumerate() {
-            let (ours, ggml) = (&out[2 * i], &out[2 * i + 1]);
-            let diff = ours.iter().zip(ggml).filter(|(a, b)| a != b).count();
-            assert!(ours.iter().any(|&b| b != 0), "{n} tokens: no {what} bytes");
-            assert_eq!(diff, 0, "{n} tokens: {diff} {what} bytes moved");
+    for per_stream in [false, true] {
+        for n in [1024, 1016, 896, 65, 64] {
+            let out = run_q8(&mut gpu, true, 2560, n, 2560, per_stream);
+            for (i, what) in ["quantized", "product"].iter().enumerate() {
+                let (ours, ggml) = (&out[2 * i], &out[2 * i + 1]);
+                let diff = ours.iter().zip(ggml).filter(|(a, b)| a != b).count();
+                assert!(ours.iter().any(|&b| b != 0), "{n} tokens: no {what} bytes");
+                assert_eq!(diff, 0, "{n} tokens: {diff} {what} bytes moved");
+            }
         }
     }
 }

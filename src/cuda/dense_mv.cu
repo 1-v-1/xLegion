@@ -39,6 +39,7 @@
 // Shapes are checked here and in src/model/dense_mv.rs, which decides where the op runs.
 
 #include "device_cache.cuh"
+#include "hc_lo_act.cuh"
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -80,6 +81,12 @@ struct legion_dense_mv {
     int32_t kmma;
     // Probe only: how the accumulators are added (0 in order, 1 pairwise, 2 last to first).
     int32_t kred;
+    // Nonzero: every output goes through legion_hc_lo_act(s, act_scale, act_bias) before it is
+    // written (qwen4exp's mixer down matmul and its gate activation as one op, #1375; the
+    // activation kernel's bits). BF16 weights without chain weights only.
+    int32_t act;
+    float act_scale;
+    float act_bias;
 };
 
 // Enqueues dst[i] = w[i] . x for every weight on `stream`. 0 on success; 1 for a shape the
@@ -385,6 +392,10 @@ int legion_dense_mv_supported(void) {
 
 int legion_dense_mv_launch(const legion_dense_mv * p, void * stream) {
     const cudaStream_t s = (cudaStream_t) stream;
+    // The activation epilogue is mmf's: BF16 weights, no chain or wide-chain tiles.
+    if (p->act != 0 && (p->n > MAX_N || p->f32 != 0 || p->nchain != 0)) {
+        return 1;
+    }
     if (p->n > MAX_N) {
         return launch_wide(*p, s);
     }

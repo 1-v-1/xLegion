@@ -237,6 +237,13 @@ fn window_copy<'a>(
     ctx.cpy(src, ctx.reshape_4d(dst, [a, half, 2, n]))
 }
 
+/// Row and slot strides (bytes) of windows of `len` elements a row, `rows` rows a slot, stored
+/// contiguously (a [`SpecPool`] that lays its windows out at the step's width, #1371).
+fn compact_strides(len: i64, rows: i64, es: usize) -> [usize; 2] {
+    let row = len as usize * es;
+    [row, row * rows as usize]
+}
+
 /// Per recurrent layer, per state slot, room for `max_tokens` verify tokens' replay inputs.
 pub struct SpecPool {
     ctx: Context,
@@ -282,6 +289,17 @@ pub struct SpecPool {
     /// Per slot of a pool with both stores: its last verify step stored its inputs in the packed
     /// rows (its commit is deferred), not in the layers' own tensors (its commit runs at once).
     in_rows: Mutex<Vec<bool>>,
+    /// The conv and per-layer-embedding windows are laid out at each verify step's own width
+    /// (#1371): a step of `n_tok` tokens stores slot `s`'s window `[hist + n_tok, rows]` at `s`
+    /// times its size, so the store is one contiguous copy and the commit reads rows of `hist +
+    /// n_tok` floats, whatever `max_tokens` the pool has room for. A pool laid out for 8 drafts
+    /// otherwise stores 2-token steps with a strided copy per layer and commits from rows of 12
+    /// floats (~1-2 ms a 16-sequence step on GB10). Pools that defer and have one store only:
+    /// one verify step at a time, its commit queued before the next one's stores.
+    compact: bool,
+    /// [`Self::compact`]: the tokens per sequence of the last verify step ([`Self::before_verify`]),
+    /// the width its commit reads the windows at.
+    width: AtomicUsize,
 }
 
 /// The stored tensors of one layer.
@@ -462,7 +480,60 @@ impl SpecPool {
             defer_unfit: AtomicBool::new(false),
             replay_min: if both && defer { replay_min } else { 0 },
             in_rows: Mutex::new(vec![false; n_slots]),
+            compact: defer && !both,
+            width: AtomicUsize::new(max_tokens),
         })
+    }
+
+    /// Row and slot strides (bytes) of the window tensor `t` (`[hist + max_tokens, rows,
+    /// slots]`) as verify steps of `n_tok` tokens store it: contiguous at `hist + n_tok` in a
+    /// [`Self::compact`] pool, the tensor's own otherwise.
+    fn window_strides(&self, t: Tensor<'_>, hist: i64, n_tok: i64) -> [usize; 2] {
+        if self.compact {
+            compact_strides(hist + n_tok, t.ne()[1], t.element_size())
+        } else {
+            let nb = t.nb();
+            [nb[1], nb[2]]
+        }
+    }
+
+    /// The tokens per sequence the windows a commit reads were stored at: the last verify
+    /// step's in a [`Self::compact`] pool, else `max_tokens`.
+    fn stored_width(&self) -> i64 {
+        if self.compact {
+            self.width.load(Ordering::Relaxed) as i64
+        } else {
+            self.max_tokens as i64
+        }
+    }
+
+    /// The window tensor `t` (history `hist`) of every slot as the last verify step stored it,
+    /// for an all-slot commit: `t` itself unless the pool is [`Self::compact`].
+    fn stored_windows<'a>(&self, ctx: &'a Context, t: Tensor<'a>, hist: i64) -> Tensor<'a> {
+        if !self.compact {
+            return t;
+        }
+        let w = self.stored_width();
+        let nb = self.window_strides(t, hist, w);
+        ctx.view_3d(t, [hist + w, t.ne()[1], self.n_slots as i64], nb, 0)
+    }
+
+    /// Checks that commits of `keep` tokens read windows the last verify step stored.
+    fn check_keep(&self, keep: usize) {
+        assert!(
+            keep as i64 <= self.stored_width(),
+            "commit of {keep} tokens after a verify step of {}",
+            self.stored_width()
+        );
+    }
+
+    /// A key of [`CommitGraphs`]: `base` as is, or, in a [`Self::compact`] pool, with the
+    /// stored width after it (graphs read the windows at that width).
+    fn keyed(&self, mut base: Vec<(usize, usize, usize)>) -> Vec<(usize, usize, usize)> {
+        if self.compact {
+            base.push((usize::MAX, 2, self.stored_width() as usize));
+        }
+        base
     }
 
     /// Whether deferring pools of `hp`'s layers made now let their verify steps leave the
@@ -557,8 +628,9 @@ impl SpecPool {
             slot + n as usize <= self.n_slots && len <= t.ne()[0],
             "per-layer-embedding window of {n} x {len} at slot {slot} does not fit"
         );
-        let nb = t.nb();
-        let dst = ctx.view_3d(t, [len, width, n], [nb[1], nb[2]], slot * nb[2]);
+        let hist = self.ple.map_or(0, |(_, hist, _)| hist);
+        let nb = self.window_strides(t, hist, len - hist);
+        let dst = ctx.view_3d(t, [len, width, n], nb, slot * nb[1]);
         graph.expand(ctx.cpy(padded, dst));
     }
 
@@ -649,12 +721,12 @@ impl SpecPool {
         let n_tok = conv_in.ne()[0] - (self.d_conv - 1);
         self.check(slot, n_tok, n);
         let l = self.layer(il);
-        let nb = l.conv().nb();
+        let nb = self.window_strides(l.conv(), self.d_conv - 1, n_tok);
         let conv = ctx.view_3d(
             l.conv(),
             [self.d_conv - 1 + n_tok, self.conv_dim, n],
-            [nb[1], nb[2]],
-            slot * nb[2],
+            nb,
+            slot * nb[1],
         );
         graph.expand(ctx.cpy(conv_in, conv));
     }
@@ -790,7 +862,8 @@ impl SpecPool {
             return Ok(());
         }
         let runs = self.commit_runs(commits);
-        if let Some(i) = kept.iter().position(|(r, _)| *r == runs) {
+        let key = self.keyed(runs.clone());
+        if let Some(i) = kept.iter().position(|(r, _)| *r == key) {
             let g = kept.remove(i);
             let res = backend.compute_kept_async(&g.1);
             kept.push(g);
@@ -830,7 +903,8 @@ impl SpecPool {
             return Ok(Some(l));
         }
         let runs = self.commit_runs(commits);
-        let launcher = if let Some(i) = kept.iter().position(|(r, _)| *r == runs) {
+        let key = self.keyed(runs.clone());
+        let launcher = if let Some(i) = kept.iter().position(|(r, _)| *r == key) {
             let g = kept.remove(i);
             // SAFETY: the caller's.
             let l = unsafe { backend.launcher(&g.1) };
@@ -847,9 +921,12 @@ impl SpecPool {
     /// Whether [`Self::commit`] of `commits` would reuse a graph in `kept` (not build one).
     pub fn is_kept(&self, kept: &CommitGraphs, commits: &[(usize, usize)]) -> bool {
         commits.is_empty() || {
-            let runs = self.commit_runs(commits);
-            kept.iter()
-                .any(|(r, _)| *r == runs || r.is_empty() || r[..] == DEFER_KEY)
+            let keys = [
+                self.keyed(self.commit_runs(commits)),
+                self.keyed(SLOTS_KEY),
+                self.keyed(DEFER_KEY.to_vec()),
+            ];
+            kept.iter().any(|(r, _)| keys.contains(r))
         }
     }
 
@@ -876,7 +953,8 @@ impl SpecPool {
         if !self.slots_wanted() {
             return Ok(None);
         }
-        if let Some(i) = kept.iter().position(|(r, _)| r.is_empty()) {
+        let key = self.keyed(SLOTS_KEY);
+        if let Some(i) = kept.iter().position(|(r, _)| *r == key) {
             return Ok(Some(i));
         }
         if backend.is_meta() {
@@ -890,7 +968,7 @@ impl SpecPool {
         };
         tracing::info!("replay commits: one all-slot graph");
         // Graphs per set of runs built before (the switch flipped) stay until dropped.
-        kept.push((SLOTS_KEY, g));
+        kept.push((key, g));
         Ok(Some(kept.len() - 1))
     }
 
@@ -920,7 +998,7 @@ impl SpecPool {
         for &il in &self.layers {
             let l = self.layer(il);
             let conv = rec.conv_slots(&ctx, il, 0, n);
-            let window_src = l.conv();
+            let window_src = self.stored_windows(&ctx, l.conv(), self.d_conv - 1);
             if !window::fits(window_src, conv, keep) {
                 return Ok(None);
             }
@@ -958,8 +1036,9 @@ impl SpecPool {
                 &ctx, q, k, v, g, beta, state, keep,
             ));
         }
-        if let Some((il, _, _)) = self.ple {
+        if let Some((il, hist, _)) = self.ple {
             let t = self.ctx.tensor("spec_ple").expect("a per-layer embedding");
+            let t = self.stored_windows(&ctx, t, hist);
             let dst = rec.ple_slots(&ctx, il, 0, n);
             if !window::fits(t, dst, keep) {
                 return Ok(None);
@@ -992,6 +1071,7 @@ impl SpecPool {
                 keep >= 1 && keep <= self.max_tokens && slot < self.n_slots,
                 "commit of {keep} tokens at slot {slot}"
             );
+            self.check_keep(keep);
             assert!(host[slot] == 0, "slot {slot} committed twice");
             host[slot] = keep as i32;
         }
@@ -1006,6 +1086,12 @@ impl SpecPool {
     /// commit was deferred.
     pub fn defers(&self) -> bool {
         self.defer
+    }
+
+    /// Whether the replay windows are laid out at each verify step's own width (#1371): then
+    /// every verify group of a step must have one width.
+    pub fn compact(&self) -> bool {
+        self.compact
     }
 
     /// Whether the layers' q, k, v, g and beta are strided views of the packed replay rows (a
@@ -1127,11 +1213,12 @@ impl SpecPool {
             // SAFETY: the caller's.
             unsafe { self.flush(backend, kept, rec) }?;
         }
-        let i = match kept.iter().position(|(r, _)| r[..] == DEFER_KEY) {
+        let key = self.keyed(DEFER_KEY.to_vec());
+        let i = match kept.iter().position(|(r, _)| *r == key) {
             Some(i) => i,
             None => match self.build_slots(backend, rec, true)? {
                 Some(g) => {
-                    kept.push((DEFER_KEY.to_vec(), g));
+                    kept.push((key, g));
                     kept.len() - 1
                 }
                 None => {
@@ -1174,6 +1261,14 @@ impl SpecPool {
     ) {
         if !self.defer {
             return;
+        }
+        if self.compact {
+            // The step's stores take this width; the last step's commit was queued before.
+            assert!(
+                (1..=self.max_tokens).contains(&n_tok),
+                "verify of {n_tok} tokens does not fit the replay pool"
+            );
+            self.width.store(n_tok, Ordering::Relaxed);
         }
         if self.replay_min > 0 {
             self.in_rows.lock().unwrap()[slots.clone()].fill(true);
@@ -1257,6 +1352,7 @@ impl SpecPool {
                 keep >= 1 && keep <= self.max_tokens && slot < self.n_slots,
                 "commit of {keep} tokens at slot {slot}"
             );
+            self.check_keep(keep);
             match runs.last_mut() {
                 Some((s, n, k)) if *s + *n == slot && *k == keep => *n += 1,
                 Some((s, n, _)) if *s + *n > slot => panic!("slot {slot} committed twice"),
@@ -1330,13 +1426,13 @@ impl SpecPool {
                     continue;
                 }
                 // Conv history: the last d_conv - 1 inputs after the kept tokens.
-                let nb = l.conv().nb();
+                let nb = self.window_strides(l.conv(), self.d_conv - 1, self.stored_width());
                 graph.expand(window_copy(
                     &ctx,
                     l.conv(),
                     [self.d_conv - 1, self.conv_dim, n_i],
-                    [nb[1], nb[2]],
-                    slot * nb[2] + keep * l.conv().element_size(),
+                    nb,
+                    slot * nb[1] + keep * l.conv().element_size(),
                     rec.conv_slots(&ctx, il, slot, n),
                 ));
 
@@ -1407,14 +1503,14 @@ impl SpecPool {
         }
         if let Some((il, hist, width)) = self.ple {
             let t = self.ctx.tensor("spec_ple").expect("a per-layer embedding");
-            let nb = t.nb();
+            let nb = self.window_strides(t, hist, self.stored_width());
             for &(slot, n, keep) in &runs {
                 graph.expand(window_copy(
                     &ctx,
                     t,
                     [hist, width, n as i64],
-                    [nb[1], nb[2]],
-                    slot * nb[2] + keep * t.element_size(),
+                    nb,
+                    slot * nb[1] + keep * t.element_size(),
                     rec.ple_slots(&ctx, il, slot, n),
                 ));
             }
@@ -1434,7 +1530,7 @@ impl SpecPool {
         // alive while it keeps the graph (this function's contract).
         let g = unsafe { KeptGraph::new(ctx, parts) };
         let res = backend.compute_kept_async(&g);
-        kept.push((runs, g));
+        kept.push((self.keyed(runs), g));
         if res.is_err() {
             backend.synchronize();
         }

@@ -127,6 +127,49 @@ fn prefetched_rows_come_from_the_cache() {
     assert_eq!(s.cache_hits, picks.len() as u64, "{s:?}");
 }
 
+/// Settled prefetches (#1375): their rows are in the cache before any issue, the read-ahead for
+/// the issue after the next one stays out, and the rows come back exactly; a few reads (one
+/// I/O thread woken each) and many (all woken) alike.
+#[test]
+fn settled_prefetches_are_cached_and_next_ones_stay_out() {
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let (file, rows) = table(dir.path(), 5000);
+    let t = LookupTable::open(
+        file,
+        &TableOptions {
+            io: TableIo::Direct,
+            ram: Default::default(),
+            ram_cache_bytes: Some(4 << 20),
+            inflight: 4,
+            aio_max: 0,
+            keep_awake_ms: 0,
+            node: None,
+            unified: false,
+        },
+        None,
+    )
+    .unwrap();
+    let few: Vec<u32> = (0..3u32).map(|i| 4000 + i * 101).collect();
+    let many: Vec<u32> = (0..500u32).map(|i| i * 7 % 3000).collect();
+    let later = [4999u32];
+    t.prefetch(&few);
+    t.prefetch(&many);
+    t.prefetch_next(&later);
+    t.settle_prefetched();
+    assert!(t.prefetched.lock().unwrap().is_empty());
+    assert_eq!(t.next.lock().unwrap().len(), 1);
+    assert!(t.fetch(&few).unwrap() == want(&rows, &few));
+    assert!(t.fetch(&many).unwrap() == want(&rows, &many));
+    assert_eq!(t.stats().cache_hits, (few.len() + many.len()) as u64);
+    // Nothing out: a settle with no prefetch is a no-op.
+    t.settle_prefetched();
+    assert!(t.fetch(&later).unwrap() == want(&rows, &later));
+}
+
 /// Rows prefetched for the issue after the next one: the next issue leaves them in flight, the
 /// one after takes them into the cache and serves them from it, exactly.
 #[test]
@@ -168,7 +211,7 @@ fn rows_prefetched_next_wait_for_the_issue_after() {
 }
 
 #[test]
-fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
+fn auto_takes_ram_when_the_table_fits() {
     let gib = 1u64 << 30;
     let big = MemInfo {
         total: 574 * gib,
@@ -180,7 +223,10 @@ fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
     };
     let table = 27 * gib;
     assert_eq!(auto_choice(table, &big, true).0, TableIo::Ram);
-    assert_eq!(auto_choice(table, &big, false).0, TableIo::Direct);
+    // Not lockable: still RAM (faulted in, its pages reclaimable), with the reason saying so.
+    let (io, why) = auto_choice(table, &big, false);
+    assert_eq!(io, TableIo::Ram);
+    assert!(why.contains("not lockable"), "{why}");
     // 27 GiB + an 8 GiB margin fit in 40 GiB available; with 30 they do not.
     assert_eq!(auto_choice(table, &pc, true).0, TableIo::Ram);
     let gaming = MemInfo {
@@ -188,6 +234,7 @@ fn auto_takes_ram_only_when_the_table_fits_and_may_be_locked() {
         available: 30 * gib,
     };
     assert_eq!(auto_choice(table, &gaming, true).0, TableIo::Direct);
+    assert_eq!(auto_choice(table, &gaming, false).0, TableIo::Direct);
     // GB10: experts fill most of its 128 GB.
     let gb10 = MemInfo {
         total: 128 * gib,
@@ -454,7 +501,7 @@ fn a_table_in_parts_returns_the_rows_of_each_part() {
 }
 
 #[test]
-fn table_parts_must_share_the_file_and_row_size() {
+fn table_parts_must_share_the_row_size() {
     let part = |path: &str, row_bytes| TableFile {
         path: PathBuf::from(path),
         offset: 0,
@@ -468,13 +515,109 @@ fn table_parts_must_share_the_file_and_row_size() {
     };
     assert_eq!(err(vec![]), io::ErrorKind::InvalidInput);
     assert_eq!(
-        err(vec![part("a", 90), part("b", 90)]),
-        io::ErrorKind::InvalidInput
-    );
-    assert_eq!(
         err(vec![part("a", 90), part("a", 144)]),
         io::ErrorKind::InvalidInput
     );
+    assert_eq!(
+        err(vec![part("a", 90), part("b", 144)]),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+/// A table whose parts lie in several files (a safetensors checkpoint's n-gram shards over its
+/// files), one file holding two parts that are not next to each other in the table: every tier
+/// returns each part's rows from its own file, bit for bit, the rows on both sides of every
+/// seam included; prefetched rows, rows read for a peer, and this rank's own reads after a
+/// peer fails too.
+#[test]
+fn a_table_over_several_files_returns_the_rows_of_each_part() {
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let rb = 90usize;
+    // Two files of different bytes; the table is a's rows 1000.., then b's, then a's 7000.. .
+    let file = |name: &str, len: usize, salt: u64| {
+        let bytes: Vec<u8> = (0..len as u64)
+            .map(|i| (i ^ salt).wrapping_mul(2_654_435_761).rotate_right(11) as u8)
+            .collect();
+        let path = dir.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    };
+    let (path_a, bytes_a) = file("model-00001.safetensors", 1_000_000, 0x1234);
+    let (path_b, bytes_b) = file("model-00002.safetensors", 600_000, 0xBEEF);
+    let spec: [(&Path, &[u8], u64, u64); 3] = [
+        (&path_a, &bytes_a, 333, 3001),
+        (&path_b, &bytes_b, 4097, 4999),
+        (&path_a, &bytes_a, 333 + 3001 * rb as u64 + 12_345, 2500),
+    ];
+    let parts: Vec<TableFile> = spec
+        .iter()
+        .map(|&(path, _, offset, n_rows)| TableFile {
+            path: path.to_path_buf(),
+            offset,
+            n_rows,
+            row_bytes: rb,
+        })
+        .collect();
+    // The table's rows in order, as one buffer.
+    let rows: Vec<u8> = spec
+        .iter()
+        .flat_map(|&(_, bytes, offset, n)| bytes[offset as usize..][..n as usize * rb].to_vec())
+        .collect();
+    let n: u64 = spec.iter().map(|s| s.3).sum();
+    let seams = [0, 3000, 3001, 3002, 7999, 8000, 8001, n as u32 - 1];
+    let picks: Vec<u32> = (0..2000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) % n as u32)
+        .chain(seams)
+        .collect();
+    let expect = want(&rows, &picks);
+    let opts = |io, cache, aio_max| TableOptions {
+        io,
+        ram: Default::default(),
+        ram_cache_bytes: cache,
+        inflight: 4,
+        aio_max,
+        keep_awake_ms: 0,
+        node: None,
+        unified: false,
+    };
+    for (io, cache, aio_max) in [
+        (TableIo::Mmap, None, 0),
+        (TableIo::Ram, None, 0),
+        (TableIo::Direct, Some(0), 0),
+        (TableIo::Direct, Some(16 << 20), 0),
+        (TableIo::Direct, Some(16 << 20), DEFAULT_AIO_MAX),
+    ] {
+        let t = LookupTable::open_parts(parts.clone(), &opts(io, cache, aio_max), None).unwrap();
+        assert_eq!(t.n_rows(), n);
+        t.prefetch(&picks[..500]);
+        for round in 0..2 {
+            assert!(t.fetch(&picks).unwrap() == expect, "{io:?} round {round}");
+            for chunk in picks.chunks(16).take(8).chain([&seams[..]]) {
+                assert!(
+                    t.fetch(chunk).unwrap() == want(&rows, chunk),
+                    "{io:?} round {round}"
+                );
+            }
+        }
+        assert!(t.read_for_peer(&seams, true).unwrap() == want(&rows, &seams));
+    }
+    // A rank whose peer fails reads the rows from each file itself.
+    let t = LookupTable::open_parts(
+        parts.clone(),
+        &opts(TableIo::Direct, Some(16 << 20), 0),
+        None,
+    )
+    .unwrap();
+    assert!(t.set_peer(Arc::new(FakePeer {
+        rows: rows.clone(),
+        fail: true,
+        asks: Mutex::new(Vec::new()),
+    })));
+    assert!(t.fetch(&picks).unwrap() == expect);
 }
 
 /// The direct tier without `--ngram-inflight` keeps [`DEFAULT_INFLIGHT`] reads in flight: deep
@@ -527,6 +670,7 @@ fn fetch_reads_go_before_queued_prefetches() {
         offsets
             .iter()
             .map(|&offset| Job {
+                file: 0,
                 offset,
                 len: PAGE as usize,
                 uses: Vec::new(),

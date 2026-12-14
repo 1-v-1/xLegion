@@ -84,6 +84,8 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
         b.has(&format!("{prefix}layers.{n_layer}.eh_proj.weight")),
     );
     let n_all = n_layer + nextn;
+    // `--dense-fp8` (#1382): copies for the decoder's layers only, never for the MTP block.
+    b.dense_fp8_layers = Some((n_layer, nextn));
 
     // Metadata: what llama.cpp's converter writes (the MTP block's layer in the per-layer
     // arrays: a DSA layer).
@@ -236,11 +238,14 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
             &s("post_attention_layernorm.weight"),
         )?;
         for hc in ["hc_attn", "hc_ffn"] {
-            b.direct(
-                &d(&format!("{hc}_fn.weight")),
-                &s(&format!("{hc}_fn")),
-                None,
-            )?;
+            let (name, src) = (d(&format!("{hc}_fn.weight")), s(&format!("{hc}_fn")));
+            // `--glm-hc-f32` (#1382): the mixer rows widened to F32 (exactly), which decode
+            // steps' few-token mix kernels take; as shipped (BF16) they take the generic loop.
+            if b.glm_hc_f32 {
+                widen(b, &name, &src)?;
+            } else {
+                b.direct(&name, &src, None)?;
+            }
             widen(
                 b,
                 &d(&format!("{hc}_scale.weight")),
@@ -301,7 +306,7 @@ pub(super) fn nextn_layers(tc: &Json, present: bool) -> u64 {
 }
 
 /// `src` (a norm or bias) widened to F32 under `name`.
-fn widen(b: &mut Builder, name: &str, src: &str) -> Result<(), String> {
+pub(super) fn widen(b: &mut Builder, name: &str, src: &str) -> Result<(), String> {
     let (_, t) = b.source(src)?;
     b.computed_f32(name, src, super::ggml_shape(&t.shape), |x| x)
 }
@@ -441,8 +446,23 @@ fn mla_attention(
         b.computed_f32(&d(g), &src, super::ggml_shape(&t.shape), |x| x)?;
     }
 
+    kv_b_split(b, &a("kv_b_proj.weight"), d, n_head, kv_lora, k_dim, v_dim)
+}
+
+/// `kv_b_proj` (`src`, `[n_head × (k_dim + v_dim), kv_lora]`) split per head into `attn_k_b`
+/// (`[k_dim, kv_lora, n_head]`, each head's key rows transposed) and `attn_v_b` (`[kv_lora,
+/// v_dim, n_head]`, each head's value rows as they are), as llama.cpp's converter splits it.
+pub(super) fn kv_b_split(
+    b: &mut Builder,
+    src: &str,
+    d: &dyn Fn(&str) -> String,
+    n_head: u64,
+    kv_lora: u64,
+    k_dim: u64,
+    v_dim: u64,
+) -> Result<(), String> {
     // kv_b: per head, `k_dim` key rows then `v_dim` value rows of `kv_lora` values.
-    let src = a("kv_b_proj.weight");
+    let src = src.to_string();
     let (_, t) = b.source(&src)?;
     let per_head = k_dim + v_dim;
     if t.shape != [(n_head * per_head) as usize, kv_lora as usize] {
@@ -490,7 +510,7 @@ fn mla_attention(
 
 /// A routed-expert layer: router, bias, the stacked experts and the shared expert. With
 /// `bf16_to_nvfp4`, BF16 routed experts are quantized to NVFP4 at load.
-fn moe(
+pub(super) fn moe(
     b: &mut Builder,
     s: &dyn Fn(&str) -> String,
     d: &dyn Fn(&str) -> String,

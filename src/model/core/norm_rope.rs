@@ -312,7 +312,8 @@ pub(crate) fn norm_rope<'a>(
 }
 
 /// Whether [`pool_key`] takes these tensors (see there): on a GPU, switched on, F16 cache
-/// halves of at most 1023 even columns with one row stride, a RoPE the kernel does.
+/// halves of at most 1023 even columns (the pool keys' row stride may be shorter than a row:
+/// packed keys, #1378), a RoPE the kernel does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pool_key_fits(
     raw: Tensor<'_>,
@@ -342,7 +343,6 @@ fn pool_key_shapes(
     [raw, pooled]
         .iter()
         .all(|t| t.ty() == types::F16 && t.nb()[0] == 2 && t.ne()[0] == d && t.nb()[1] % 2 == 0)
-        && raw.nb()[1] == pooled.nb()[1]
         && d % 2 == 0
         && (2..=MAX_COLS).contains(&d)
         && n_new >= 1
@@ -362,7 +362,7 @@ fn pool_key_shapes(
 /// qwen4exp's pool keys: for pool `j` of `rep` (I64 `[n_new]`), the mean of the raw indexer
 /// keys of its members (rows `members[j * kpool ..][..kpool]` of `raw`, F16 `[d, rows]`),
 /// normed, weighted by `w`, rotated to position `pos` (I32 `[4 n_new]`) and stored as F16 in
-/// row `rep[j]` of `pooled` (F16 `[d, rows]`, the same row stride): ggml's `get_rows`, `cont`,
+/// row `rep[j]` of `pooled` (F16 `[d, rows]`, its own row stride): ggml's `get_rows`, `cont`,
 /// `add`s, `scale(1 / kpool)`, `rms_norm`, `mul`, `rope_multi` and `set_rows`, bit for bit.
 /// The rows of `rep` must differ. The returned node (one float, never written) is what the
 /// graph expands; `pooled` is written as a side effect.
@@ -607,6 +607,7 @@ struct PoolKeyC {
     rep: *const i64,
     pooled: *mut u16,
     ld: i64,
+    pld: i64,
     w: *const f32,
     ncols: i32,
     kpool: i32,
@@ -707,6 +708,7 @@ unsafe fn cuda_pool_key(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             rep: rep.data as *const i64,
             pooled: pooled.data as *mut u16,
             ld: (raw.nb[1] / 2) as i64,
+            pld: (pooled.nb[1] / 2) as i64,
             w: w.data as *const f32,
             ncols: raw.ne[0] as i32,
             kpool,

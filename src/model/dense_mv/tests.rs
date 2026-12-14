@@ -543,6 +543,10 @@ fn takes_wide_chains_needs_each_weight() {
     let ctx = Context::new(64, 0);
     let qkv = ctx.new_tensor(types::BF16, &[2560, 10240]);
     let z = ctx.new_tensor(types::BF16, &[2560, 6144]);
+    // In host memory: weights with no memory yet would pass for GPU ones on a CUDA build
+    // running on a GPU.
+    ctx.alloc_tensors(Backend::cpu().unwrap().buffer_type())
+        .unwrap();
     let x = ctx.new_tensor(types::F32, &[2560, 36]);
     assert!(!takes_wide_chains(&[qkv, z], x), "no GPU tensor");
     assert!(!takes_wide_chains(&[], x));

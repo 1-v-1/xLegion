@@ -304,10 +304,13 @@ pub enum Reply {
     /// `router_miss`, why one of its main-pass MoE routers misses Legion's router kernel
     /// ([`crate::model::core::Model::legion_router_miss`]; `None`: every one takes it). Rank 0
     /// folds a prompt's long last part into the grid's step only where no rank reports a miss
-    /// (#1183): rank 1 of a split holds routers rank 0 never sees.
+    /// (#1183): rank 1 of a split holds routers rank 0 never sees. `router_cell`: the grid cell its
+    /// cuBLAS router matmuls run in ([`crate::model::core::router_cells::cell`], #1375; 0: none),
+    /// which must be rank 0's.
     Hello {
         n_blocks: u32,
         router_miss: Option<String>,
+        router_cell: u32,
     },
     Done,
     /// A step's output ([`crate::model::core::StepOutput`]) and rank 1's milliseconds on it.
@@ -832,8 +835,10 @@ impl Reply {
             Reply::Hello {
                 n_blocks,
                 router_miss,
+                router_cell,
             } => {
                 put_u32(&mut head, n_blocks);
+                put_u32(&mut head, router_cell);
                 head.push(u8::from(router_miss.is_some()));
                 head.extend_from_slice(router_miss.unwrap_or_default().as_bytes());
                 R_HELLO
@@ -875,6 +880,7 @@ impl Reply {
         let reply = match kind {
             R_HELLO => {
                 let n_blocks = r.u32()?;
+                let router_cell = r.u32()?;
                 let router_miss = (r.u8()? != 0).then(|| {
                     let why = String::from_utf8_lossy(&head[r.at..]).into_owned();
                     r.at = head.len();
@@ -883,6 +889,7 @@ impl Reply {
                 Reply::Hello {
                     n_blocks,
                     router_miss,
+                    router_cell,
                 }
             }
             R_DONE => Reply::Done,

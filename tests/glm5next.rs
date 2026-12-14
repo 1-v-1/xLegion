@@ -72,7 +72,7 @@ fn argmax(v: &[f32]) -> u32 {
 /// Every traced intermediate of the prompt against llama.cpp's (printed: the largest
 /// difference relative to the reference's largest value), and the prompt's argmax.
 #[test]
-#[ignore]
+#[ignore = "needs the real model (LEGION_TEST_GLM5) and llama.cpp reference tokens"]
 fn prompt_matches_llama_cpp() {
     let gguf = GgufFile::open(env("LEGION_TEST_GLM5")).unwrap();
     let mut backend = backend();
@@ -117,7 +117,7 @@ fn prompt_matches_llama_cpp() {
 
 /// Prompt then greedy decode: the argmax of every step as llama.cpp's.
 #[test]
-#[ignore]
+#[ignore = "needs the real model (LEGION_TEST_GLM5) and llama.cpp reference tokens"]
 fn greedy_matches_llama_cpp() {
     let gguf = GgufFile::open(env("LEGION_TEST_GLM5")).unwrap();
     let mut backend = backend();

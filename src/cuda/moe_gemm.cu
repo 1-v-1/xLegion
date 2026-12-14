@@ -1728,6 +1728,16 @@ int legion_moe_gemm(const legion_moe_args * a, int kind, int wtype, int bn, unsi
 
 int legion_moe_mma16_supported(void) { return use_mma16() ? 1 : 0; }
 
+// gemm_glm_dec_kernel at the decode shape: one token as before; 2-16 tokens (MTP verify, several
+// sequences) with each item's rows bulk-prefetched into L2 and super-blocks in pairs (PF, ALN),
+// -8% (3 tokens) to -15% (12 tokens) of the routed-expert GEMM time on a DGX Spark (GB10) and
+// the same bits; at one token both cost ~2% there, so it stays on the plain kernel (#1144)
+template <class W, Kind K, int NW, int SPAN>
+static bool glm_dec(const legion_moe_args * a, unsigned n_tiles, void * stream) {
+    return a->n_tok > 1 ? glm_dec_launch<W, K, NW, 1, SPAN, true, true, true>(a, n_tiles, stream) :
+                          glm_dec_launch<W, K, NW, 1, SPAN, true>(a, n_tiles, stream);
+}
+
 int legion_moe_gemm_glm(const legion_moe_args * a, int kind, int wtype, int bn, unsigned grid_x, unsigned grid_y,
                         void * stream) {
     // the int8 GEMMs where legion_moe_glm_q8 gave the step its bits (gate/up writes H as Q8
@@ -1748,17 +1758,18 @@ int legion_moe_gemm_glm(const legion_moe_args * a, int kind, int wtype, int bn, 
         // nsys round-robin: register-staged (one shared slot per warp, so 16 warps per SM fit), gate/up
         // 4 warps x 4 super-blocks (212 us vs 274 us for 2 x 3 stages x 4), down 8 x 2 (145 vs 150 us);
         // IQ2_S down with per-row codebook copies, GlmIq2sDec (140 vs 144 us at one token, #871)
+        // steps of 2-16 tokens add the L2 prefetch and paired super-blocks (glm_dec, #1144)
         if (kind == GU && wtype == T_IQ2_XXS && a->n_embd % 256 == 0 &&
             ((uintptr_t) a->gate | (uintptr_t) a->up | (uintptr_t) a->gu_nb1 | (uintptr_t) a->gu_nb2) % 16 == 0 &&
             a->gu_nb1 == a->n_embd / 256 * GlmIq2xxs::SB &&
-            (glm_dec_launch<GlmIq2xxs, GU, 4, 1, 4, true>(a, grid_y, stream) ||
+            (glm_dec<GlmIq2xxs, GU, 4, 4>(a, grid_y, stream) ||
              glm_launch<GlmIq2xxs, GU, 128, 1, 3>(a, 2 * a->n_ff, grid_y, stream))) {
             return (int) cudaGetLastError();
         }
         if (kind == DOWN && wtype == T_IQ2_S && a->n_ff % 256 == 0 &&
             ((uintptr_t) a->down | (uintptr_t) a->down_nb1 | (uintptr_t) a->down_nb2) % 16 == 0 &&
             a->down_nb1 == a->n_ff / 256 * GlmIq2s::SB &&
-            (glm_dec_launch<GlmIq2sDec, DOWN, 8, 1, 2, true>(a, grid_y, stream) ||
+            (glm_dec<GlmIq2sDec, DOWN, 8, 2>(a, grid_y, stream) ||
              glm_launch<GlmIq2s, DOWN, 256, 1, 4>(a, a->n_embd, grid_y, stream))) {
             return (int) cudaGetLastError();
         }
@@ -1768,7 +1779,7 @@ int legion_moe_gemm_glm(const legion_moe_args * a, int kind, int wtype, int bn, 
         if (kind == DOWN && wtype == T_IQ3_XXS && a->n_ff % 256 == 0 &&
             ((uintptr_t) a->down | (uintptr_t) a->down_nb1 | (uintptr_t) a->down_nb2) % 16 == 0 &&
             a->down_nb1 == a->n_ff / 256 * GlmIq3xxs::SB &&
-            (glm_dec_launch<GlmIq3xxs, DOWN, 8, 1, 2, true>(a, grid_y, stream) ||
+            (glm_dec<GlmIq3xxs, DOWN, 8, 2>(a, grid_y, stream) ||
              glm_launch<GlmIq3xxs, DOWN, 256, 1, 4>(a, a->n_embd, grid_y, stream))) {
             return (int) cudaGetLastError();
         }

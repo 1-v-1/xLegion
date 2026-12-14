@@ -991,3 +991,156 @@ pub fn kda_ms(
         })
         .collect()
 }
+
+/// The routed experts' timing in [`moe_ms`].
+pub struct MoeTiming {
+    /// Milliseconds per MoE layer on GLM's IQ2 kernels and on the shared kernels: the best
+    /// round's mean.
+    pub glm_ms: f64,
+    pub shared_ms: f64,
+    /// Expert weight bytes a layer reads (its distinct experts' gate, up and down), on average.
+    pub bytes: f64,
+    /// [`bits_hash`] of every layer's output on GLM's kernels (equal across builds whose
+    /// kernels give the same bits), and the values whose bits differ from the shared kernels'.
+    pub hash: u64,
+    pub differ: usize,
+}
+
+/// Random IQ2_XXS / IQ2_S / IQ3_XXS super-blocks with F16 scales of every bit pattern in
+/// [1, 0x1C00): subnormal and normal scales up to 2^-8 (the values stay finite through the
+/// layer on activations in [-1, 1)).
+fn iq_noise(bytes: usize, n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut out = vec![0u8; bytes * n];
+    for b in out.chunks_mut(bytes) {
+        for c in b[2..].chunks_mut(8) {
+            let r = next().to_ne_bytes();
+            c.copy_from_slice(&r[..c.len()]);
+        }
+        let d = 1 + (next() >> 40) as u16 % 0x1BFF;
+        b[..2].copy_from_slice(&d.to_le_bytes());
+    }
+    out
+}
+
+/// Maya-S's routed experts at decode (`legion lin-bench --moe`, #1144): GLM-5.3-Flash's MoE
+/// layer (4096 -> 2048 -> 4096, IQ2_XXS gate/up, `down` IQ2_S or IQ3_XXS, `n_expert` experts, 8
+/// a token) at `n_tok` tokens (1-16, GLM's decode kernel) on `backend`, as [`moe_ffn`] with
+/// [`glm_kernels`] runs it and on the shared kernels. Each graph holds 16 layers whose tokens
+/// pick their own random experts, back to back, so the weights come cold from memory (~2 GB of
+/// them at 288 experts).
+pub fn moe_ms(
+    backend: &mut Backend,
+    down: ffi::ggml_type,
+    n_tok: usize,
+    n_expert: usize,
+    reps: usize,
+    rounds: usize,
+) -> MoeTiming {
+    use crate::model::moe_ffn::{ExpertRefs, PairOut, glm_kernels, moe_ffn};
+    const LAYERS: usize = 16;
+    const N_USED: usize = 8;
+    assert!(
+        n_expert >= N_USED,
+        "--moe-experts must be at least {N_USED}, got {n_expert}"
+    );
+    let (e, f) = (4096i64, 2048i64);
+    let gu_sb = crate::ggml::row_size(types::IQ2_XXS, 256);
+    let d_sb = crate::ggml::row_size(down, 256);
+    let data = Context::new(8 + 3 * LAYERS, 0);
+    let up = data.new_tensor(types::IQ2_XXS, &[e, f, n_expert as i64]);
+    let gate = data.new_tensor(types::IQ2_XXS, &[e, f, n_expert as i64]);
+    let dn = data.new_tensor(down, &[f, e, n_expert as i64]);
+    let n = n_tok as i64;
+    let x = data.new_tensor(types::F32, &[e, n]);
+    let ids: Vec<Tensor<'_>> = (0..LAYERS)
+        .map(|_| data.new_tensor(types::I32, &[N_USED as i64, n]))
+        .collect();
+    let w = data.new_tensor(types::F32, &[N_USED as i64, n]);
+    data.alloc_tensors(backend.buffer_type()).unwrap();
+    let gu_blocks = (e * f) as usize / 256 * n_expert;
+    up.set_bytes(&iq_noise(gu_sb, gu_blocks, 11));
+    gate.set_bytes(&iq_noise(gu_sb, gu_blocks, 12));
+    dn.set_bytes(&iq_noise(d_sb, gu_blocks, 13));
+    x.set_f32(&noise(x.elements(), 14));
+    w.set_f32(
+        &noise(N_USED * n_tok, 15)
+            .iter()
+            .map(|v| v.abs() + 0.1)
+            .collect::<Vec<_>>(),
+    );
+    let mut h = 0x2545_F491_4F6C_DD1Du64;
+    let mut distinct = 0usize;
+    for t in &ids {
+        let mut v: Vec<i32> = Vec::with_capacity(N_USED * n_tok);
+        for _ in 0..n_tok {
+            let mut picked: Vec<i32> = Vec::with_capacity(N_USED);
+            while picked.len() < N_USED {
+                h = h
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let ex = ((h >> 33) % n_expert as u64) as i32;
+                if !picked.contains(&ex) {
+                    picked.push(ex);
+                }
+            }
+            v.extend(picked);
+        }
+        let mut u = v.clone();
+        u.sort_unstable();
+        u.dedup();
+        distinct += u.len();
+        t.set_i32(&v);
+    }
+    let expert_bytes = (e * f / 256) as f64 * (2 * gu_sb + d_sb) as f64;
+    let bt = backend.buffer_type();
+    let ctxs: Vec<Context> = (0..2)
+        .map(|_| Context::new(8 * LAYERS, 8 * LAYERS))
+        .collect();
+    let graphs: Vec<(Vec<Tensor<'_>>, Graph<'_>)> = ctxs
+        .iter()
+        .zip([true, false])
+        .map(|(ctx, glm)| {
+            let mut graph = ctx.new_graph(8 * LAYERS);
+            let outs: Vec<Tensor<'_>> = ids
+                .iter()
+                .map(|&idt| {
+                    let refs = ExpertRefs {
+                        up,
+                        gate,
+                        down: dn,
+                        table: None,
+                    };
+                    let out =
+                        glm_kernels(moe_ffn(ctx, x, idt, w, refs, PairOut::F32), glm).as_output();
+                    graph.expand(out);
+                    out
+                })
+                .collect();
+            ctx.alloc_graph(&graph, ComputeAllocator::new(bt)).unwrap();
+            (outs, graph)
+        })
+        .collect();
+    let refs: Vec<&Graph<'_>> = graphs.iter().map(|(_, g)| g).collect();
+    let ms = time_graphs(backend, &refs, reps, rounds);
+    let vals = |outs: &[Tensor<'_>]| -> Vec<f32> { outs.iter().flat_map(|o| o.to_f32()).collect() };
+    let glm = vals(&graphs[0].0);
+    let shared = vals(&graphs[1].0);
+    MoeTiming {
+        glm_ms: ms[0] / LAYERS as f64,
+        shared_ms: ms[1] / LAYERS as f64,
+        bytes: distinct as f64 / LAYERS as f64 * expert_bytes,
+        hash: bits_hash(&glm),
+        differ: glm
+            .iter()
+            .zip(&shared)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count(),
+    }
+}

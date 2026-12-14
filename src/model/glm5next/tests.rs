@@ -70,6 +70,9 @@ fn mtp_hooks_take_the_nextn_layer_as_a_dsa_layer() {
     assert_eq!(p.residual_streams(), 4);
     assert_eq!(p.recurrent(), Recurrent::Kda);
     assert!(p.indexed(3) && p.indexed(2) && !p.indexed(0));
+    // A DFlash drafter may draft for it too (#1382), reading its own layers' taps.
+    assert!(p.external_drafters());
+    assert_eq!(p.capture_runs_in(2, 3), 2);
 }
 
 #[test]

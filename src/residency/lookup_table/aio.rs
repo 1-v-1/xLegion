@@ -10,12 +10,11 @@
 //! Only for `O_DIRECT` files (buffered AIO runs inside `io_submit`). Batches bigger than
 //! `--ngram-aio-max` pages, or that find too few free slots, go to the I/O threads as before.
 
-use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use super::{Job, PAGE, Pending, deliver, read_full};
+use super::{Files, Job, PAGE, Pending, deliver, read_full};
 
 /// The kernel's `struct iocb` (`linux/aio_abi.h`). `aio_key` and `aio_rw_flags` swap places on
 /// big-endian targets; both stay zero here, so one layout serves either.
@@ -54,10 +53,10 @@ const SLOT_BYTES: usize = 2 * PAGE as usize;
 /// Reads in flight through one [`Aio`].
 pub(super) const DEPTH: usize = 256;
 
-/// An AIO context on one file, with [`DEPTH`] page-aligned read buffers (slots).
+/// An AIO context on the table's files, with [`DEPTH`] page-aligned read buffers (slots).
 pub(super) struct Aio {
     ctx: libc::c_ulong,
-    file: Arc<File>,
+    files: Files,
     slots: Mutex<Slots>,
     /// Held by the thread reaping completions (its event buffer).
     reap: Mutex<Vec<IoEvent>>,
@@ -77,8 +76,8 @@ struct Slots {
 }
 
 impl Aio {
-    /// A context for `file` (opened `O_DIRECT`); `None` where the kernel has no AIO for it.
-    pub(super) fn new(file: Arc<File>) -> Option<Self> {
+    /// A context for `files` (opened `O_DIRECT`); `None` where the kernel has no AIO.
+    pub(super) fn new(files: Files) -> Option<Self> {
         let mut ctx: libc::c_ulong = 0;
         // SAFETY: io_setup writes the context id to `ctx`.
         let r = unsafe { libc::syscall(libc::SYS_io_setup, DEPTH as libc::c_long, &mut ctx) };
@@ -100,7 +99,7 @@ impl Aio {
         }
         Some(Self {
             ctx,
-            file,
+            files,
             slots: Mutex::new(Slots {
                 free: (0..DEPTH).rev().collect(),
                 jobs: (0..DEPTH).map(|_| None).collect(),
@@ -132,7 +131,7 @@ impl Aio {
             cbs.push(Iocb {
                 data: i as u64,
                 opcode: IOCB_CMD_PREAD,
-                fildes: self.file.as_raw_fd() as u32,
+                fildes: self.files[job.file].as_raw_fd() as u32,
                 buf: self.slot(i) as u64,
                 nbytes: job.len as u64,
                 offset: job.offset as i64,
@@ -239,7 +238,7 @@ impl Aio {
         let read = match res {
             r if r < 0 => Err(io::Error::from_raw_os_error(-r as i32)),
             // Short of the end of the file, a short read is retried whole, synchronously.
-            r if (r as usize) < job.len => read_full(&self.file, buf, job.offset),
+            r if (r as usize) < job.len => read_full(&self.files[job.file], buf, job.offset),
             r => Ok(r as usize),
         };
         deliver(&job, read, buf, true);

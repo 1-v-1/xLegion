@@ -1,5 +1,4 @@
-use crate::cli::{Cli, Command};
-use clap::Parser;
+use crate::cli::Command;
 
 #[test]
 fn flags_reach_config() {
@@ -15,7 +14,7 @@ fn flags_reach_config() {
             "off",
         ],
     ] {
-        let Command::Serve(args) = Cli::try_parse_from(
+        let Command::Serve(args) = crate::cli::try_parse(
             ["legion", "serve", "--spec", "ngram"]
                 .into_iter()
                 .chain(extra.iter().copied()),
@@ -28,6 +27,8 @@ fn flags_reach_config() {
         let cfg = args.engine.spec().unwrap();
         assert_eq!(cfg.fixed, !extra.is_empty());
         assert_eq!(cfg.max_batch, if extra.is_empty() { 8 } else { 1 });
+        // Not given: the engine may pick the model's default (#1377).
+        assert_eq!(cfg.max_batch_given, !extra.is_empty());
         assert_eq!(cfg.p_floor, if extra.is_empty() { 0.5 } else { 0.2 });
         assert_eq!(cfg.gate_cost_model, extra.is_empty());
         // Not given: the engine may pick the layout's default (#814).
@@ -39,9 +40,10 @@ fn flags_reach_config() {
 fn gate_cost_model_takes_on_and_off() {
     let parse = |value: &str| {
         let flag = format!("--spec-gate-cost-model={value}");
-        let Command::Serve(args) = Cli::try_parse_from(["legion", "serve", "--spec", "mtp", &flag])
-            .ok()?
-            .command
+        let Command::Serve(args) =
+            crate::cli::try_parse(["legion", "serve", "--spec", "mtp", &flag])
+                .ok()?
+                .command
         else {
             unreachable!()
         };
@@ -55,7 +57,7 @@ fn gate_cost_model_takes_on_and_off() {
 #[test]
 fn row_cost_defaults_on_and_turns_off() {
     let parse = |extra: &[&str]| {
-        let Command::Serve(args) = Cli::try_parse_from(
+        let Command::Serve(args) = crate::cli::try_parse(
             ["legion", "serve", "--spec", "mtp"]
                 .into_iter()
                 .chain(extra.iter().copied()),
@@ -76,7 +78,7 @@ fn row_cost_defaults_on_and_turns_off() {
 #[test]
 fn pad_longest_defaults_off_and_turns_on() {
     let parse = |extra: &[&str]| {
-        let Command::Serve(args) = Cli::try_parse_from(
+        let Command::Serve(args) = crate::cli::try_parse(
             ["legion", "serve", "--spec", "mtp"]
                 .into_iter()
                 .chain(extra.iter().copied()),
@@ -98,14 +100,14 @@ fn pad_longest_defaults_off_and_turns_on() {
 fn invalid_probability_is_rejected() {
     for value in ["0", "1", "-0.1", "1.1", "NaN", "inf", "abc"] {
         let flag = format!("--spec-p-floor={value}");
-        assert!(Cli::try_parse_from(["legion", "serve", &flag]).is_err());
+        assert!(crate::cli::try_parse(["legion", "serve", &flag]).is_err());
     }
 }
 
 #[test]
 fn max_rows_defaults_to_no_cap() {
     let parse = |extra: &[&str]| {
-        let Command::Serve(args) = Cli::try_parse_from(
+        let Command::Serve(args) = crate::cli::try_parse(
             ["legion", "serve", "--spec", "mtp"]
                 .into_iter()
                 .chain(extra.iter().copied()),

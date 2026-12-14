@@ -189,6 +189,20 @@ pub const HOST_TIER_LEND_RESERVE: u64 = 768 << 20;
 /// routings from VRAM instead of 68.0% with 24, +2.3% decode, the same outputs.
 pub const HOST_TIER_WHOLE_SWAPS: usize = 48;
 
+/// The expert cache's swap margin (when `--expert-swap-margin` is not given) on that machine and
+/// model with every routed expert in host memory. Measured on a 4090 with Qwen4-35B-A3B Q5_K_M
+/// (#1371): its misses are the rare experts, and a replay of the chats' routing showed a
+/// recently routed one beating a slot holder untouched for ~15 passes cuts the misses ~18%
+/// (VRAM routings 97.6% -> 98.0%); one-user decode +1-4% (most on code), the same outputs.
+pub const HOST_TIER_WHOLE_MARGIN: f32 = 0.5;
+
+/// With [`HOST_TIER_WHOLE_MARGIN`] there: the extra routings a newcomer needs to take one of
+/// the slots long prompts keep ([`crate::residency::ResidencyConfig::kept_bonus`]), so their
+/// margin stays 1.5. With the low margin everywhere the kept slots took the chats' experts, and
+/// a gated 8K prompt copied 19% more bytes (-1.2% prefill); with them held, the replay serves
+/// as many routings from VRAM as without.
+pub const HOST_TIER_WHOLE_KEPT_BONUS: f32 = 1.0;
+
 /// The fewest tokens a staged pass of the bounded host tier is capped to.
 pub const HOST_TIER_MIN_PASS: usize = 1024;
 
@@ -371,12 +385,13 @@ pub fn host_tier_plan(
         .ngram_table()
         .then(|| crate::model::core::Model::ngram_table_info(gguf))
         .flatten()
-        .map(|t| Table {
-            bytes: t.bytes(),
+        .map(|parts| parts.iter().map(|p| p.bytes()).sum::<u64>())
+        .map(|bytes| Table {
+            bytes,
             cache: table_cache(
                 cfg.ngram.ram,
                 cfg.ngram.ram_cache_bytes,
-                t.bytes(),
+                bytes,
                 crate::residency::lookup_table::MemInfo::read().available,
             ),
             in_ram: matches!(cfg.ngram.io, TableIo::Ram | TableIo::Mmap),

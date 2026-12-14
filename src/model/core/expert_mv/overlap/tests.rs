@@ -138,3 +138,14 @@ fn forced_off_beats_automatic() {
     FORCED.store(0, Ordering::Relaxed);
     assert!(!enabled());
 }
+
+/// The peer staging allocated at load (#1194) holds the slot table and at least one slot.
+#[test]
+fn peer_stage_bytes_hold_the_table_and_a_slot() {
+    assert_eq!(peer_stage_bytes(0), stage_header(MAX_PAIRS as usize));
+    assert_eq!(stage_header(MAX_PAIRS as usize) % 256, 0);
+    let slot = 3 << 20;
+    let b = peer_stage_bytes(slot);
+    assert!(b >= stage_header(MAX_PAIRS as usize) + slot);
+    assert_eq!((b - stage_header(MAX_PAIRS as usize)) % slot, 0);
+}

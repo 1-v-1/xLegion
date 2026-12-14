@@ -262,7 +262,10 @@ unsafe extern "C" {
     fn cudaSetDevice(d: c_int) -> c_int;
     fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> c_int;
     fn cudaFree(p: *mut c_void) -> c_int;
+    fn cudaHostAlloc(p: *mut *mut c_void, bytes: usize, flags: c_uint) -> c_int;
+    fn cudaFreeHost(p: *mut c_void) -> c_int;
     fn cudaStreamSynchronize(s: *mut c_void) -> c_int;
+    fn cudaDeviceSynchronize() -> c_int;
     fn cudaDeviceCanAccessPeer(can: *mut c_int, d: c_int, peer: c_int) -> c_int;
     fn cudaDeviceEnablePeerAccess(peer: c_int, flags: c_uint) -> c_int;
     fn cudaGetLastError() -> c_int;
@@ -305,6 +308,8 @@ struct Entry {
     shared: Vec<usize>,
     buf: usize,
     buf_bytes: usize,
+    /// `buf` is pinned host memory (VRAM was short, #1194), freed with `cudaFreeHost`.
+    buf_host: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -392,6 +397,7 @@ pub fn connect(device: usize, peer: usize, mut shared: Vec<usize>) -> Result<(),
             shared,
             buf: 0,
             buf_bytes: 0,
+            buf_host: false,
         });
     }
     Ok(())
@@ -444,7 +450,10 @@ pub(super) fn link(stacks: [*const u8; 3]) -> Result<Option<Link>, String> {
 /// The staging buffer of `l`'s device for a pair of ops the peer fills alone, at least `bytes`
 /// (and what [`reserve`] asked for so far) and 256-byte aligned. Growing it waits for `main`
 /// first: the ops queued before may still read the old one (and the peer's copies into it are
-/// done once `main` has waited for them, by the end of their JOIN op).
+/// done once `main` has waited for them, by the end of their JOIN op). When VRAM is short the
+/// buffer is pinned host memory that both GPUs reach over their links (#1194: its `cudaMalloc`
+/// failing ended the server; [`preallocate`] now takes it at load):
+/// slower staging for those steps, the same bytes, so the same outputs.
 ///
 /// # Safety
 /// `main` is a live stream of `l`'s device, the current device; only ops on `main` use the
@@ -462,15 +471,99 @@ pub(super) unsafe fn buffer(main: *mut c_void, l: Link, bytes: usize) -> Result<
         unsafe {
             if e.buf != 0 {
                 rt(cudaStreamSynchronize(main), "cudaStreamSynchronize")?;
-                rt(cudaFree(e.buf as *mut c_void), "cudaFree")?;
-                (e.buf, e.buf_bytes) = (0, 0);
+                free_buffer(e)?;
             }
-            let mut p = std::ptr::null_mut();
-            rt(cudaMalloc(&mut p, want), "cudaMalloc (expert peer staging)")?;
-            (e.buf, e.buf_bytes) = (p as usize, want);
+            alloc_buffer(e, want)?;
         }
     }
     Ok(e.buf as *mut u8)
+}
+
+/// Frees `e`'s staging buffer.
+///
+/// # Safety
+/// Nothing queued still uses it.
+#[cfg(feature = "cuda")]
+unsafe fn free_buffer(e: &mut Entry) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe {
+        if e.buf_host {
+            rt(cudaFreeHost(e.buf as *mut c_void), "cudaFreeHost")?;
+        } else {
+            rt(cudaFree(e.buf as *mut c_void), "cudaFree")?;
+        }
+    }
+    (e.buf, e.buf_bytes, e.buf_host) = (0, 0, false);
+    Ok(())
+}
+
+/// Allocates `want` bytes of staging for `e`, which holds none, on the current device (its
+/// own): VRAM, or pinned host memory both GPUs reach when VRAM is short.
+///
+/// # Safety
+/// The current device is `e`'s.
+#[cfg(feature = "cuda")]
+unsafe fn alloc_buffer(e: &mut Entry, want: usize) -> Result<(), String> {
+    const OUT_OF_MEMORY: c_int = 2; // cudaErrorMemoryAllocation
+    const PORTABLE_MAPPED: c_uint = 1 | 2; // cudaHostAllocPortable | cudaHostAllocMapped
+    let mut p = std::ptr::null_mut();
+    // SAFETY: plain runtime calls writing their out-parameter.
+    unsafe {
+        match cudaMalloc(&mut p, want) {
+            OUT_OF_MEMORY => {
+                cudaGetLastError();
+                rt(
+                    cudaHostAlloc(&mut p, want, PORTABLE_MAPPED),
+                    "cudaHostAlloc (expert peer staging)",
+                )?;
+                e.buf_host = true;
+                tracing::warn!(
+                    device = e.link.device,
+                    mib = want >> 20,
+                    "expert peer staging: VRAM is short, staging in pinned host memory"
+                );
+            }
+            r => rt(r, "cudaMalloc (expert peer staging)")?,
+        }
+    }
+    (e.buf, e.buf_bytes) = (p as usize, want);
+    Ok(())
+}
+
+/// Allocates every connected device's staging buffer at load (#1194), at `bytes`: what the
+/// pairs of ops stage at most over the model's experts (`overlap::peer_stage_bytes`), so the
+/// buffer is in VRAM before anything grows beside the expert cache instead of a `cudaMalloc`
+/// at the first decode step that splits a layer. A buffer that already holds as much stays.
+/// Per device: (CUDA index, bytes, whether in host memory).
+#[cfg(feature = "cuda")]
+pub fn preallocate(bytes: usize) -> Result<Vec<(usize, usize, bool)>, String> {
+    reserve(bytes);
+    let want = RESERVED.load(Ordering::Relaxed);
+    let mut links = LINKS.lock().unwrap();
+    let mut current = 0;
+    let mut out = Vec::new();
+    // SAFETY: plain runtime calls; no op uses a buffer yet at load (no step ran with the
+    // links), and the current device is put back before returning.
+    unsafe {
+        rt(cudaGetDevice(&mut current), "cudaGetDevice")?;
+        let made = (|| -> Result<(), String> {
+            for e in links.iter_mut() {
+                if e.buf_bytes < want {
+                    rt(cudaSetDevice(e.link.device), "cudaSetDevice")?;
+                    if e.buf != 0 {
+                        rt(cudaDeviceSynchronize(), "cudaDeviceSynchronize")?;
+                        free_buffer(e)?;
+                    }
+                    alloc_buffer(e, want)?;
+                }
+                out.push((e.link.device as usize, e.buf_bytes, e.buf_host));
+            }
+            Ok(())
+        })();
+        cudaSetDevice(current);
+        made?;
+    }
+    Ok(out)
 }
 
 /// The FORK op's part on `l`'s peer ([`link`]): the peer's stream waits for what `main` has

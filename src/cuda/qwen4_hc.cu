@@ -6,7 +6,8 @@
 //   lo     = silu((down . xn) / hc)           down: Q8_0 [n_embd * hc -> rank]
 //   gate   = up . lo                          up:   Q8_0 [rank -> n_embd * hc]
 //   mixed  = (1/hc) sum_c xn[c] * sigmoid(gate[c])
-//   inject = inject_w . xn                    F32 [n_embd * hc -> hc], optional
+//   inject = inject_w . xn                    F32 [n_embd * hc -> hc], optional; or Q8_0 against
+//                                             xn as Q8_1, as down (`inject_q8`, #1228, opt-in)
 //
 // Three kernels:
 // - `norm`: per (stream, token), the stream's RMS (block reduction) and xn, in F32 and quantized
@@ -73,7 +74,7 @@ struct legion_hc_mix {
     int64_t down_nb1;
     const char * up;          // Q8_0 (BF16 with `bf16`) [hc * n_embd][rank], up_nb1 bytes per row
     int64_t up_nb1;
-    const float * inject_w;   // F32 [hc][hc * n_embd] (inject_nb1 bytes per row), or null
+    const float * inject_w;   // F32 (Q8_0 with `inject_q8`) [hc][hc * n_embd] (inject_nb1 bytes per row), or null
     int64_t inject_nb1;
     float * xn;               // scratch F32 [n][hc * n_embd]
     block_q8_1 * xq;          // scratch: xn as Q8_1, [n][hc * n_embd / 32]
@@ -89,6 +90,7 @@ struct legion_hc_mix {
     int32_t l2_ahead;         // ahead path: L2_DOWN | L2_UP, the next kernel's weights read into L2
     int32_t variant;          // ahead path: V_NORM_REGS | V_DOWN_SPLIT | V_DOWN_HOIST | V_UP_STAGE, with V_DEFAULTS where cc 7.x picks
     int32_t gb10;             // GB10 Q8_0 path (#1176): 0 the defaults, else G_SET | G_RING | G_EARLY (sm80/qwen4_hc.cuh)
+    int32_t inject_q8;        // nonzero: inject_w is Q8_0 rows, dotted with xq as the down rows are (#1228; Q8_0 path)
 };
 
 // Launches the kernels on `stream`; returns a cudaError_t.
@@ -372,9 +374,39 @@ __device__ __forceinline__ void dot_units(const int (&v)[IT][Q8_VDR], const floa
     }
 }
 
+// inject_row for Q8_0 inject rows (`inject_q8`, #1228: a GGUF's merged hc_*_down_inject): the
+// row against xn as Q8_1 with ggml's Q8_0 dot products, as `down`'s rows (without the 1/hc and
+// SiLU), the CTA's INJ_THREADS threads over its units.
+template <int NT>
+__device__ __forceinline__ void inject_row_q8(const legion_hc_mix & p, int h, float * red) {
+    const int K = p.hc * p.n_embd;
+    constexpr int VDR = VDR_Q8_0_Q8_1_MMVQ, lanes_per_block = QI8_0 / VDR;
+    const char * row = (const char *) p.inject_w + h * p.inject_nb1;
+    float s[NT] = {};
+    for (int c = threadIdx.x; c < K / QK8_0 * lanes_per_block; c += INJ_THREADS) {
+        const int kbx = c / lanes_per_block;
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            s[t] += vec_dot_q8_0_q8_1(row, &p.xq[(int64_t) t * (K / QK8_1) + kbx], kbx,
+                                      VDR * (c % lanes_per_block));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+        const float v = block_sum<INJ_THREADS>(s[t], red);
+        if (threadIdx.x == 0) {
+            p.inject[t * p.hc + h] = v;
+        }
+    }
+}
+
 // inject[h] = inject_w[h] . xn for all NT tokens, a CTA (INJ_THREADS threads).
 template <int NT>
 __device__ __forceinline__ void inject_row(const legion_hc_mix & p, int h, float * red) {
+    if (p.inject_q8) {
+        inject_row_q8<NT>(p, h, red);
+        return;
+    }
     const int K = p.hc * p.n_embd;
     const float * w = (const float *) ((const char *) p.inject_w + h * p.inject_nb1);
     float s[NT] = {};
@@ -1074,6 +1106,10 @@ extern "C" int legion_hc_mix_launch(const legion_hc_mix * p, void * stream) {
         return cudaErrorInvalidValue;
     }
     if (p->n < 1 || p->n > 8) {
+        return cudaErrorInvalidValue;
+    }
+    // Q8_0 inject rows meet xn's Q8_1 blocks, which the Q8_0 path makes only.
+    if (p->inject_q8 && (p->bf16 || !p->inject_w)) {
         return cudaErrorInvalidValue;
     }
     // mixed's Q8_1 blocks come from the Q8_0 path with its loads ahead only.

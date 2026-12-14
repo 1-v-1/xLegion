@@ -71,6 +71,38 @@ fn record_capped_skips_unowned_experts() {
 }
 
 #[test]
+fn protected_slots_go_last() {
+    // Slot 0 (protected) holds cold expert 0, slot 1 a warmer expert 1 (0.5); a hot newcomer 3
+    // takes slot 0 without protection, slot 1 with it.
+    let plan = |bonus: f32| {
+        let mut l = LayerSlots::new(4, 2);
+        l.set_protect(1, bonus);
+        l.fill(&[0, 1]);
+        l.record(&[1]);
+        l.decay(0.5);
+        l.record(&[2 + 3; 4]);
+        plan_swaps(
+            &mut [Some(&mut l)],
+            SwapRule {
+                budget: 1,
+                ..SwapRule::default()
+            },
+        )
+    };
+    assert_eq!(plan(0.0)[0].slot, 0);
+    assert_eq!(plan(1.0)[0].slot, 1);
+    // A newcomer that beats the unprotected holder but not the protected one by the margin
+    // plus the bonus takes only the unprotected slot.
+    let mut l = LayerSlots::new(4, 2);
+    l.set_protect(1, 1.0);
+    l.fill(&[0, 1]);
+    l.record(&[2 + 2, 2 + 2, 2 + 3, 2 + 3]);
+    let swaps = plan_swaps(&mut [Some(&mut l)], SwapRule::default());
+    assert_eq!(swaps.len(), 1);
+    assert_eq!(swaps[0].slot, 1);
+}
+
+#[test]
 fn heat_pass_cap_keeps_one_pass_burst_out() {
     // A host expert chosen by all 3 tokens of one pass: uncapped it beats a cold holder by
     // more than the default margin (3 > 1.5) and is copied in; capped at 1 it waits for a
@@ -962,4 +994,36 @@ fn even_cuts_take_a_slot_a_layer_from_the_last_one_down() {
     assert!(hi - lo <= 1, "{cuts:?}");
     let freed: u64 = cuts.iter().map(|&c| cut_bytes(&b, &p, c, G)).sum();
     assert!(freed >= 960 << 20 && freed < (960 << 20) + 3 * G as u64);
+}
+
+#[test]
+fn refill_placed_takes_the_same_experts_where_their_bytes_are() {
+    let mut a = LayerSlots::new(8, 5);
+    a.fill(&[5, 2, 7, 1, 6]);
+    let prev = a.ready();
+    a.clear_from(2);
+    let mut b = a.clone();
+    // Ranked 3, 1, 4, 7: the refill takes 3, 1 and 4 (three empty slots), in order.
+    let ranked = [3, 1, 4, 7];
+    assert_eq!(a.refill(&ranked), vec![(2, 3), (3, 1), (4, 4)]);
+    // Placed: 1 goes back to slot 3, where its bytes are; 3 and 4 take the others.
+    assert_eq!(
+        b.refill_placed(&ranked, &prev),
+        vec![(2, 3), (3, 1), (4, 4)]
+    );
+    let mut c = LayerSlots::new(8, 5);
+    c.fill(&[5, 2, 7, 1, 6]);
+    c.clear_from(2);
+    // 7 and 6 are kept at slots 2 and 4; 0 takes slot 3.
+    assert_eq!(
+        c.refill_placed(&[6, 0, 7, 3], &prev),
+        vec![(2, 7), (3, 0), (4, 6)]
+    );
+    // The same experts as the plain refill.
+    let mut d = LayerSlots::new(8, 5);
+    d.fill(&[5, 2, 7, 1, 6]);
+    d.clear_from(2);
+    let mut got: Vec<u32> = d.refill(&[6, 0, 7, 3]).iter().map(|p| p.1).collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![0, 6, 7]);
 }

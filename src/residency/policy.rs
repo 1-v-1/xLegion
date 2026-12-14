@@ -42,6 +42,9 @@ pub struct LayerSlots {
     owned: Option<std::ops::Range<u32>>,
     /// The slots from here on have no memory now ([`Self::set_limit`]): they stay empty.
     limit: usize,
+    /// The slots `0..protect.0` (those a long prompt's lend keeps) count their holder's heat
+    /// `protect.1` higher when a swap picks the slot to give up ([`Self::set_protect`]).
+    protect: (usize, f32),
 }
 
 /// One planned copy: `new` goes into `slot` of `layer`, replacing `old`.
@@ -63,7 +66,18 @@ impl LayerSlots {
             misses: 0,
             owned: None,
             limit: n_slots,
+            protect: (0, 0.0),
         }
+    }
+
+    /// Makes a swap give up one of the slots `0..slots` only for a newcomer hotter than its
+    /// holder by `bonus` routings more than the margin (#1371). Those are the slots a long
+    /// prompt's lend keeps (`ExpertResidency::lend_for`); the swaps then churn the others,
+    /// and the kept ones hold what the load filled them with (the hottest experts of the saved
+    /// routing heat) instead of the last chats' experts, which serve a long prompt worse.
+    /// `bonus` 0 (the default) changes nothing. Placement only.
+    pub fn set_protect(&mut self, slots: usize, bonus: f32) {
+        self.protect = (slots, bonus.max(0.0));
     }
 
     /// Only the slots `0..limit` have memory from now on (all of them: `n_slots`): the others
@@ -244,6 +258,53 @@ impl LayerSlots {
         out
     }
 
+    /// [`Self::refill`] of the same experts, each placed where `prev` (per slot, the expert
+    /// its bytes still hold) has it if that slot is empty, the others in the empty slots left
+    /// in order (#1369: a lean lend's slot tails kept their bytes, and those copies can go).
+    pub fn refill_placed(&mut self, experts: &[u32], prev: &[Option<u32>]) -> Vec<(u32, u32)> {
+        let free = (0..self.limit)
+            .filter(|&s| self.slots[s] == Slot::Empty)
+            .count();
+        let mut chosen: Vec<u32> = Vec::with_capacity(free);
+        for &e in experts {
+            if chosen.len() == free {
+                break;
+            }
+            if self.slot_of[e as usize].is_none() && !chosen.contains(&e) {
+                chosen.push(e);
+            }
+        }
+        let mut out = Vec::with_capacity(chosen.len());
+        let mut rest = Vec::new();
+        for e in chosen {
+            let at = (prev.iter().take(self.limit))
+                .position(|p| *p == Some(e))
+                .filter(|&s| self.slots[s] == Slot::Empty);
+            match at {
+                Some(s) => {
+                    self.slots[s] = Slot::Filling(e);
+                    self.slot_of[e as usize] = Some(s as u32);
+                    out.push((s as u32, e));
+                }
+                None => rest.push(e),
+            }
+        }
+        let mut s = 0;
+        for e in rest {
+            while s < self.limit && self.slots[s] != Slot::Empty {
+                s += 1;
+            }
+            if s == self.limit {
+                break;
+            }
+            self.slots[s] = Slot::Filling(e);
+            self.slot_of[e as usize] = Some(s as u32);
+            out.push((s as u32, e));
+        }
+        out.sort_unstable();
+        out
+    }
+
     /// Slots holding a ready expert.
     pub fn ready_count(&self) -> usize {
         self.slots
@@ -415,6 +476,9 @@ impl LayerSlots {
             .take(self.limit)
             .filter_map(|(s, slot)| match *slot {
                 Slot::Empty => Some((f32::NEG_INFINITY, s as u32, None)),
+                Slot::Ready(e) if s < self.protect.0 => {
+                    Some((self.heat[e as usize] + self.protect.1, s as u32, Some(e)))
+                }
                 Slot::Ready(e) => Some((self.heat[e as usize], s as u32, Some(e))),
                 Slot::Filling(_) => None,
             })

@@ -16,7 +16,13 @@
 //! yet keep their allocations here for that lend's step buffers, so the driver does not clear
 //! them right before the lend's unmaps and the KV tail's new pieces.
 //!
-//! `LEGION_DEBUG_LEND_HANDOFF=0` releases the slots' allocations at once, as before.
+//! Off by default (#1226): the slots' allocations are released at once, as before the
+//! hand-over. With it on, an RTX 4090 (Qwen4-35B-A3B Q5_K_M, Qwen3.8-Flash-Next UD-Q4_K_XL with
+//! 128 GB) read corrupted memory in lent steps: greedy replies changed from one request to the
+//! next and some steps hit an illegal address (`ids_remap`, the staging copies). Not tied to the
+//! step buffers (still corrupt with them making new allocations) and not cured by zeroing the
+//! handed-over memory; the slots' side is suspect. `LEGION_DEBUG_LEND_HANDOFF=1` turns it on
+//! for the hunt.
 
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,10 +42,10 @@ fn pool() -> std::sync::MutexGuard<'static, Vec<(usize, CUmemGenericAllocationHa
     POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the hand-over is on (`LEGION_DEBUG_LEND_HANDOFF=0`: off).
+/// Whether the hand-over is on (`LEGION_DEBUG_LEND_HANDOFF=1`; off by default, see above).
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LEGION_DEBUG_LEND_HANDOFF").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| std::env::var("LEGION_DEBUG_LEND_HANDOFF").is_ok_and(|v| v == "1"))
 }
 
 fn bit(device: usize) -> u64 {

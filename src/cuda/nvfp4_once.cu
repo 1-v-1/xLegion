@@ -38,6 +38,9 @@
 // - `mvh<MATS, UMAX, OCC>`: `mvw`'s items, each picking its pass on the device from its
 //   expert's pairs in the plan (the plan lists the experts with most pairs first): a singleton
 //   on the one-pair body, a shared expert on 2, 4 or 8 pairs a pass (up to UMAX), in one launch.
+// - `mv1<MATS, RPW, KS, HALF>` (#1241): one token, ggml's mul_mat_vec_q<GGML_TYPE_NVFP4, 1>
+//   with ids: a warp (or with HALF a half warp, for rows of at most 8 blocks) per (slot, RPW
+//   rows) item, every K step's weights loaded before the first dot, the sums in ggml's order.
 // - The epilogue: times the expert's scale when there is one (ggml's `mul` after mul_mat_id,
 //   one rounding, as ggml-cuda's MMVQ fusion does it), and for MATS 2 ggml's
 //   silu(gate) * up (unary.cuh's ggml_cuda_op_silu_single, then the product), the bits of
@@ -658,6 +661,160 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, OCC) mvh(const legion_nvfp4_on
     });
 }
 
+// One token (#1241): ggml's mul_mat_vec_q<GGML_TYPE_NVFP4, 1> with ids (and its scale and
+// SwiGLU epilogue for MATS 2), each (slot, rows) item on one warp that loads every K step of
+// its rows before the first dot. ggml runs a token's NVFP4 expert rows of fewer than 64 blocks
+// (its `small_k` case) on CTAs of 4 warps, 4 rows each, in one pass over K: warp w lane l takes
+// block 16 w + l / 2, half l % 2, of every row; the warps' sums are added in warp order, then
+// warp_reduce_sum. Below 32 blocks warps 2 and 3 have nothing to do, below 16 blocks warps 1-3,
+// and at 8 blocks or fewer (Qwen4-35B-A3B's 512-wide down rows) half of warp 0 too. Here lane l
+// adds block l / 2 + 16 ks for ks = 0, 1, ... in that order, so each output is the same sum:
+// ggml's `0 + v` per warp is never -0, so `(0 + a) + (0 + b)` and `(0 + a) + b` agree, and so do
+// the zeros an idle warp or lane adds (`x + 0 == x` for any x that is not -0). With HALF (rows
+// of at most 8 blocks) each half warp takes rows of its own: ggml's first reduction step (xor
+// 16) adds 0 to every busy lane, so the 16-lane reduction of the rest is its sum.
+template <int MATS, int RPW, int KS, bool HALF>
+__global__ void __launch_bounds__(NW * WARP_SIZE, min_ctas(MATS * RPW * KS)) mv1(const legion_nvfp4_once p) {
+    constexpr int qk  = QK_NVFP4;
+    constexpr int qi  = QI_NVFP4;
+    constexpr int vdr = VDR_NVFP4_Q8_1_MMVQ;
+    constexpr int warp_size = WARP_SIZE;
+    constexpr int blocks_per_iter = vdr * warp_size / qi;  // 16 blocks per K step of a warp
+    constexpr int G = HALF ? warp_size / 2 : warp_size;    // lanes per row group
+    constexpr int ROWS = RPW * (warp_size / G);            // rows of an item
+    static_assert(vdr == 4 && qi == 8, "the loads below are ggml's NVFP4 MMVQ layout");
+    static_assert(!HALF || KS == 1, "half warps take rows of one K step");
+
+    const int lane = threadIdx.x;
+    const int sub  = lane % G;
+    const int blocks_per_row_x = p.k / qk;
+    const int stride_row_x     = (int) p.w_nb1;
+    const int kb_lane = sub / (qi/vdr);
+    const int kqs     = vdr * (sub % (qi/vdr));
+    const int n_tiles = p.rows / ROWS;
+    const int item = blockIdx.x * NW + threadIdx.y;
+
+    pdl_wait();
+    const int j = item / n_tiles;
+    const int e = item < p.n_used * n_tiles ? p.ids[j] : -1;
+    if (e < 0 || e >= p.n_expert) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int row0 = (item - j * n_tiles) * ROWS + (lane / G) * RPW;
+
+    const block_nvfp4 * vx[MATS];
+    vx[0] = (const block_nvfp4 *) p.w + (int64_t) e * p.w_nb2 + (int64_t) row0 * stride_row_x;
+    if constexpr (MATS == 2) {
+        vx[1] = (const block_nvfp4 *) p.wg + (int64_t) e * p.w_nb2 + (int64_t) row0 * stride_row_x;
+    }
+
+    // Every weight word of the item first: the qs ints kqs .. kqs + 3 and the four UE4M3
+    // scales of each block.
+    int      wq[KS][MATS][RPW][4];
+    uint32_t wd[KS][MATS][RPW];
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+        const int kbx = kb_lane + ks * blocks_per_iter;
+#pragma unroll
+        for (int m = 0; m < MATS; ++m) {
+#pragma unroll
+            for (int i = 0; i < RPW; ++i) {
+                if (kbx < blocks_per_row_x) {
+                    const block_nvfp4 * b = vx[m] + i * stride_row_x + kbx;
+                    wd[ks][m][i] = *(const uint32_t *) b->d;
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        wq[ks][m][i][l] = get_int_b4(b->qs, kqs + l);
+                    }
+                } else {
+                    wd[ks][m][i] = 0;
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        wq[ks][m][i][l] = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    const block_q8_1 * y = scratch_q8 + (int64_t) (p.n_x == 1 ? 0 : j) * (p.k / QK8_1);
+
+    float tmp[MATS][RPW];
+#pragma unroll
+    for (int m = 0; m < MATS; ++m) {
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) {
+            tmp[m][i] = 0.0f;
+        }
+    }
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+        const int kbx = kb_lane + ks * blocks_per_iter;
+        if (kbx >= blocks_per_row_x) {
+            continue;
+        }
+        // vec_dot_nvfp4_q8_1's Q8_1 block of this lane (the same for both sub-steps).
+        const block_q8_1 * bq8 = y + kbx * (qk/QK8_1) + (kqs >> 2);
+        const float yd = __low2float(bq8->ds);
+        int yq[8];
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            yq[l] = get_int_b4(bq8->qs, l);
+        }
+#pragma unroll
+        for (int m = 0; m < MATS; ++m) {
+#pragma unroll
+            for (int i = 0; i < RPW; ++i) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const int2 v0 = get_int_from_table_16(wq[ks][m][i][2*s + 0], kvalues_mxfp4);
+                    const int2 v1 = get_int_from_table_16(wq[ks][m][i][2*s + 1], kvalues_mxfp4);
+                    const int is = (kqs >> 1) + s;
+                    const int i8 = 4 * s;
+                    int sumi = ggml_cuda_dp4a(v0.x, yq[i8 + 0], 0);
+                    sumi = ggml_cuda_dp4a(v0.y, yq[i8 + 2], sumi);
+                    sumi = ggml_cuda_dp4a(v1.x, yq[i8 + 1], sumi);
+                    sumi = ggml_cuda_dp4a(v1.y, yq[i8 + 3], sumi);
+
+                    const float dd = ggml_cuda_ue4m3_to_fp32((uint8_t) (wd[ks][m][i] >> (8 * is))) * yd;
+                    sum += dd * float(sumi);
+                }
+                tmp[m][i] += sum;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < MATS; ++m) {
+#pragma unroll
+        for (int i = 0; i < RPW; ++i) {
+            tmp[m][i] = warp_reduce_sum<G>(tmp[m][i]);
+        }
+    }
+    float * dst = p.dst + (int64_t) j * p.dst_nb1 + row0;
+#pragma unroll
+    for (int i = 0; i < RPW; ++i) {
+        if (sub != i) {
+            continue;
+        }
+        float result = tmp[0][i];
+        if (p.s_w) {
+            result *= p.s_w[e];
+        }
+        if constexpr (MATS == 2) {
+            float gate_value = tmp[1][i];
+            if (p.s_g) {
+                gate_value *= p.s_g[e];
+            }
+            result = ggml_cuda_op_silu_single(gate_value) * result;
+        }
+        dst[i] = result;
+    }
+    pdl_launch_dependents();
+}
+
 }  // namespace
 
 // The kernels as the CUDA runtime knows them (their host stubs), in the order of
@@ -699,7 +856,20 @@ __global__ void __launch_bounds__(NW * WARP_SIZE, OCC) mvh(const legion_nvfp4_on
     LEGION_NVFP4_ONCE_HYBRID_OCC(MATS, 4),                             \
     LEGION_NVFP4_ONCE_HYBRID_OCC(MATS, 8)
 
-extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 2 * 2 + 2 * 3 * 3] = {
+// Then the one-token matvecs (`mv1`): for the matmul and the SwiGLU pair, for 1, 2 and 4 rows
+// per row group, 1-4 K steps of whole warps, then half warps (one K step).
+#define LEGION_NVFP4_ONCE_ONE_RPW(MATS, RPW)                           \
+    reinterpret_cast<const void *>(&mv1<MATS, RPW, 1, false>),         \
+    reinterpret_cast<const void *>(&mv1<MATS, RPW, 2, false>),         \
+    reinterpret_cast<const void *>(&mv1<MATS, RPW, 3, false>),         \
+    reinterpret_cast<const void *>(&mv1<MATS, RPW, 4, false>),         \
+    reinterpret_cast<const void *>(&mv1<MATS, RPW, 1, true>)
+#define LEGION_NVFP4_ONCE_ONE(MATS)                                    \
+    LEGION_NVFP4_ONCE_ONE_RPW(MATS, 1),                                \
+    LEGION_NVFP4_ONCE_ONE_RPW(MATS, 2),                                \
+    LEGION_NVFP4_ONCE_ONE_RPW(MATS, 4)
+
+extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 2 * 2 + 2 * 3 * 3 + 2 * 3 * 5] = {
     reinterpret_cast<const void *>(&quantize),
     LEGION_NVFP4_ONCE_TILE(1),
     LEGION_NVFP4_ONCE_TILE(2),
@@ -709,6 +879,8 @@ extern "C" const void * const legion_nvfp4_once_kernels[1 + 4 * 4 * 3 + 2 * 4 * 
     LEGION_NVFP4_ONCE_WARP(2),
     LEGION_NVFP4_ONCE_HYBRID(1),
     LEGION_NVFP4_ONCE_HYBRID(2),
+    LEGION_NVFP4_ONCE_ONE(1),
+    LEGION_NVFP4_ONCE_ONE(2),
 };
 
 int legion_nvfp4_once_plan(void ** ptr) {

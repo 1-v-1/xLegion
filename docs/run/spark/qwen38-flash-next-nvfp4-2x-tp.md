@@ -4,9 +4,10 @@
 
 `--model` is the downloaded snapshot of `nvidia/Qwen3.8-Flash-Next-NVFP4` on each Spark. One process per Spark.
 Rank 0 serves HTTP; `--tp-peers` lists the two ranks' addresses on the QSFP link (rank 0 first) and is the same on
-both. MTP uses the checkpoint's own head, so there is no `--spec-draft` file. Decode (46-60 tok/s at 1 user, median
-53.4; 125.3 at 4, 262.3 at 16; deterministic client) and prefill (3,515 / 3,551 / 3,381 tok/s at 8K / 32K / 123K),
-2026-11-20, medians over three sessions:
+both. MTP uses the checkpoint's own head, so there is no `--spec-draft` file. Decode (46-61 tok/s at 1 user, median
+53.5; 125.4 at 4, 265.3 at 16; deterministic client) and prefill (3,611 / 3,689 / 3,590 tok/s at 8K / 32K / 123K),
+2026-12-11, medians over three sessions (2026-11-20: 46-60, 53.4 / 125.3 / 262.3 decode, 3,515 / 3,551 / 3,381
+prefill; the gain since is in prefill):
 
 ```sh
 # rank 0

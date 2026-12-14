@@ -11,11 +11,11 @@
 //! kernel is a programmatic dependent launch: its weight rows start loading while the kernel
 //! ahead still runs.
 //!
-//! On by default where it applies (CUDA, compute capability 9.0+); `legion serve
+//! On by default where it applies (CUDA, compute capability 8.9 or 9.0+); `legion serve
 //! --no-router-mv` keeps the three launches. The CPU implementation is the reference (F32 sums
 //! in row order).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -70,6 +70,58 @@ static ON: AtomicBool = AtomicBool::new(true);
 pub fn set_router_mv(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
+
+/// Whether the op's kernel runs on a side stream beside the shared expert ([`set_side`]):
+/// [`SIDE_AUTO`], or forced on or off (`legion serve --router-side` / `--no-router-side`).
+static SIDE: AtomicU8 = AtomicU8::new(SIDE_AUTO);
+const SIDE_AUTO: u8 = 0;
+const SIDE_ON: u8 = 1;
+const SIDE_OFF: u8 = 2;
+
+/// Forces whether graphs built from now on run the op's kernel on a side stream (#1371): the
+/// MoE layer then builds its shared expert before its routed experts, on the compute stream
+/// while the router runs on the side stream, and a join before the routed experts brings the
+/// side stream back. The same kernels and sums, so the same bits; only the order of the
+/// launches changes. Automatic (unforced): on an RTX 40 ([`side_cc`]).
+pub fn set_router_side(on: bool) {
+    SIDE.store(if on { SIDE_ON } else { SIDE_OFF }, Ordering::Relaxed);
+}
+
+/// Whether a GPU of compute capability `cc` (`10 * major + minor`) runs the op on a side
+/// stream unless forced ([`set_router_side`]): an RTX 40 (8.9), where it was measured (#1371;
+/// no programmatic dependent launch there, so every launch boundary costs a ramp).
+pub fn side_cc(cc: Option<i32>) -> bool {
+    cc == Some(89)
+}
+
+/// Whether graphs built now run the op's kernel on a side stream ([`set_router_side`]).
+pub fn side() -> bool {
+    match SIDE.load(Ordering::Relaxed) {
+        SIDE_ON => true,
+        SIDE_OFF => false,
+        _ => cfg!(feature = "cuda") && side_cc(crate::model::dense_mv::compute_capability()),
+    }
+}
+
+/// Makes the op whose weights node is `wts` (from [`router_mv`]) launch its kernel on the side
+/// stream forked from the compute stream at its node ([`super::l2_prefetch::on_side`]); the
+/// caller puts a [`super::l2_prefetch::side_join`] keeping the op's nodes and input after the
+/// work that may run beside it.
+pub fn set_side(wts: Tensor<'_>) {
+    let node = wts.raw();
+    // SAFETY: a live tensor of the graph being built; a node made by `router_mv`
+    // (`external_with`) has room for P_SIDE.
+    unsafe {
+        assert!(
+            crate::ggml::op_of(node).is_some_and(|op| std::ptr::eq(op, &ROUTER_MV)),
+            "router_mv: not the op's node"
+        );
+        crate::ggml::set_external_param(node, P_SIDE, 1);
+    }
+}
+
+/// The op's parameter that says it runs on the side stream ([`set_side`]).
+const P_SIDE: usize = 1;
 
 /// Whether the router weight `w` (F32 `[k_embd, n_expert]`) of layer `il` over `x` (F32
 /// `[k_embd, n]`) takes the op for the top `k`: switched on, a CUDA build on a GPU that runs it
@@ -172,7 +224,8 @@ pub(crate) fn pdl_cc_with(cc: i32, hopper: bool) -> bool {
     cc / 10 == 12 || (cc == 90 && hopper)
 }
 
-/// Whether the current GPU runs the op: compute capability 9.0 or newer (false without CUDA).
+/// Whether the current GPU runs the op: compute capability 8.9 (RTX 40, #1371) or 9.0 and newer
+/// (false without CUDA).
 pub fn device_supported() -> bool {
     #[cfg(feature = "cuda")]
     {
@@ -211,7 +264,7 @@ pub fn router_mv<'a>(
         types::F32,
         [k, n, 1, 1],
         &[logits, ids, w, x],
-        &[il as i32],
+        &[il as i32, 0],
     );
     (logits, ids, wts)
 }
@@ -333,9 +386,18 @@ unsafe fn cuda_router_mv(
             slot: crate::ggml::external_params(dst)[0],
             wb: i32::from(wb),
         };
-        match legion_router_mv_launch(&p, stream) {
-            0 => Ok(()),
-            e => Err(format!("router_mv: error {e}")),
+        let launch = |s: *mut std::os::raw::c_void| {
+            // SAFETY: `p` holds the node's device pointers; `s` a stream of their device.
+            match unsafe { legion_router_mv_launch(&p, s) } {
+                0 => Ok(()),
+                e => Err(format!("router_mv: error {e}")),
+            }
+        };
+        if crate::ggml::external_params(dst)[P_SIDE] != 0 {
+            // `set_side`: forked here, joined by the layer's `side_join`.
+            super::l2_prefetch::on_side(stream, launch)
+        } else {
+            launch(stream)
         }
     }
 }

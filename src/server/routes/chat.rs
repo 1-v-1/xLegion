@@ -157,7 +157,7 @@ impl ChatStream {
 
     fn on_event(&mut self, ev: TokenEvent) -> Vec<Event> {
         match ev {
-            TokenEvent::Started { .. } => vec![],
+            TokenEvent::Started { .. } | TokenEvent::PromptLogprobs(_) => vec![],
             TokenEvent::Logprobs(l) => {
                 self.pending_logprobs.extend(l);
                 vec![]

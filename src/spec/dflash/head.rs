@@ -25,6 +25,18 @@ pub const HEAD: &str = "target.output.weight";
 /// Its scale's (an NVFP4 head's per-tensor scale, an FP8 head's one or per row).
 pub const SCALE: &str = "target.output.scale";
 
+/// Whether the output head of the target GGUF at `path` (its `output.weight`, or the token
+/// embeddings of a model with tied embeddings) is 16- or 32-bit (the Qwen4 NVFP4 checkpoints'
+/// BF16 head), so a 4-bit copy reads a quarter of it.
+pub fn is_wide(path: &Path) -> Result<bool, String> {
+    let gguf = GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let info = gguf
+        .tensor("output.weight")
+        .or_else(|| gguf.tensor("token_embd.weight"))
+        .ok_or("the target model has no output head")?;
+    Ok([types::BF16, types::F16, types::F32].contains(&info.ggml_type))
+}
+
 /// Loads the first `rows` rows (0: all) of the output head of the target GGUF at `path` (its
 /// `output.weight`, or the token embeddings of a model with tied embeddings) as [`HEAD`], with
 /// its scale's matching values as [`SCALE`]; with [`DraftLmHead::Q4`] as a 4-bit copy that has

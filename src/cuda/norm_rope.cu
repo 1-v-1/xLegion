@@ -56,8 +56,9 @@ struct legion_pool_key {
     const int32_t * members;  // [kpool * n_new]: pool j's member rows at j * kpool
     const int32_t * pos;      // [4 * n_new]: as norm_rope's
     const int64_t * rep;      // [n_new]: the row pool j's key goes to
-    __half * pooled;          // pool keys: row r at pooled + r * ld (halves)
+    __half * pooled;          // pool keys: row r at pooled + r * pld (halves)
     int64_t ld;
+    int64_t pld;              // the pool keys' row stride: ld, or less with packed keys (#1378)
     const float * w;          // [ncols]
     int32_t ncols, kpool, n_new;
     float inv_kpool;          // 1 / kpool as ggml_scale takes it
@@ -247,7 +248,7 @@ __global__ void __launch_bounds__(NR_BLOCK) pool_key_kernel(const legion_pool_ke
     nr_norm(get, p.w, y, p.ncols, p.eps, s_sum);
     nr_rotate(y, o, p.ncols, r, p.pos, j, p.n_new);
     __syncthreads();
-    __half * dst = p.pooled + p.rep[j] * p.ld;
+    __half * dst = p.pooled + p.rep[j] * p.pld;
     for (int col = threadIdx.x; col < p.ncols; col += NR_BLOCK) {
         dst[col] = __float2half(o[col]);
     }

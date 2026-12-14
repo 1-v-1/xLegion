@@ -49,12 +49,26 @@ Strata-AC922
   expert share, Volta (sm_70) attention and expert kernels, prefetched decode
   expert kernels.
 
+Basalt
+  https://github.com/jesdga95/basalt
+  Copyright (c) 2026 Jesús Gulfo
+  The .basalt pack format (container header and sections, dense index, expert
+  layout, int8 / FP8 row sections), read by src/basalt.rs and
+  src/basalt/qwen4.rs.
+
 Project Maya
   https://github.com/mw00/project-maya
   Copyright (c) 2026 Peasant Smith and the Project Maya contributors
   Copyright (c) 2026 Niko1221 and the Strata contributors
   Two-GPU prefill staging through bounce buffers and copy engines; shared-memory
   weight tile streaming in the GLM K-quant kernels.
+
+Basalt
+  https://github.com/jesdga95/basalt
+  Copyright (c) 2026 Jesús Gulfo
+  The Qwen4 MTP draft vocabulary (data/draft-vocab/qwen4-mtp.txt, copied from
+  its data/draft-vocab/qwen4-mtp.txt) and the idea of drafting over a fixed
+  token list (src/spec/draft_vocab.rs).
 
 DFlash
   https://github.com/z-lab/dflash

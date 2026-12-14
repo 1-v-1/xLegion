@@ -49,7 +49,9 @@ pub struct RunArgs {
 }
 
 pub async fn run(args: RunArgs) -> anyhow::Result<()> {
-    let m = args.model;
+    let mut m = args.model;
+    m.resolve_device();
+    m.log_device();
     let residency = m.residency();
     let model_path = m.resolve_model()?;
     anyhow::ensure!(m.ctx_size != Some(0), "--ctx-size must be at least 1");
@@ -84,6 +86,10 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.nvfp4_a4 = m.nvfp4_a4;
     cfg.dense_fp8 = m.dense_fp8;
     cfg.dense_fp8_prompt = m.dense_fp8_prompt;
+    cfg.head_fp8 = m.head_fp8;
+    cfg.hc_fp8 = m.hc_fp8;
+    cfg.dense_nvfp4 = m.dense_nvfp4;
+    cfg.glm_hc_f32 = m.glm_hc_f32;
     cfg.attention = m.attention;
     cfg.moe_kernel = m.moe_kernel;
     cfg.split_batches = m.split_batches;
@@ -93,6 +99,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.residency = residency;
     cfg.mmproj = m.mmproj.clone();
     cfg.no_mmproj = m.no_mmproj;
+    cfg.chat_template_file = m.chat_template_file.clone();
     cfg.gpus = m.gpus;
     cfg.tp = m.tp;
     cfg.tp_per_gpu = m.tp_per_gpu;
@@ -104,6 +111,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.paged_quant_decode = m.paged_quant_decode;
     cfg.glm_route_bias = m.glm_route_bias;
     cfg.glm_prune = m.glm_prune()?;
+    cfg.glm_loop = m.glm_loop;
     cfg.switches = m.switches.switches();
     cfg.max_seqs = 1;
     let engine = tokio::task::spawn_blocking(move || LmEngine::load(cfg)).await??;

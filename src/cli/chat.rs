@@ -311,15 +311,13 @@ fn error_message(err: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser as _;
-
-    use super::super::{Cli, Command};
+    use super::super::Command;
     use super::*;
 
     /// Parses `argv` through the real `Cli`, so the registration and defaults are covered.
     fn args(argv: &[&str]) -> ChatArgs {
         let argv = ["legion", "chat"].into_iter().chain(argv.iter().copied());
-        match Cli::try_parse_from(argv).unwrap().command {
+        match crate::cli::try_parse(argv).unwrap().command {
             Command::Chat(args) => args,
             _ => unreachable!("the parser returned a command other than chat"),
         }

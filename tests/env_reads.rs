@@ -24,6 +24,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/model/moe_ffn/tests.rs", "LEGION_MOE_SPEED_TYPES"),
     ("src/model/qwen4/qsa_attn/tests.rs", "LEGION_TINY"),
     ("src/residency/experts.rs", "LEGION_EXPERT_COUNTS"),
+    ("src/residency/cuda.rs", "LEGION_COPY_RANGE_AUDIT"),
     ("src/residency/ssd_experts.rs", "LEGION_SSD_EXPERT_TRACE"),
 ];
 

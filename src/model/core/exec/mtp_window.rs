@@ -45,6 +45,10 @@ impl InputSink for Queued<'_> {
     fn bytes(&mut self, t: Tensor<'_>, bytes: &[u8]) {
         self.io.write_bytes(self.backend, t, bytes);
     }
+
+    fn pools(&mut self, p: &crate::ggml::pinned_io::pools::PoolTables<'_, '_>) -> bool {
+        self.io.write_pools(self.backend, p)
+    }
 }
 
 /// The layers whose share of a target step's deferred expert-cache work waits for a later

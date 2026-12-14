@@ -34,7 +34,7 @@ struct legion_router_mv {
 
 int legion_router_mv_launch(const legion_router_mv * p, void * stream);
 
-// Whether the current device runs the op (compute capability 9.0+).
+// Whether the current device runs the op (compute capability 8.9 and 9.0+).
 int legion_router_mv_supported(void);
 
 // `--hopper-pdl` (#1215): programmatic dependent launch through launch_pdl.cuh on compute
@@ -188,8 +188,10 @@ int launch_tokens(const legion_router_mv * p, dim3 grid, int bs, cudaStream_t s)
 
 int legion_router_mv_supported(void) {
     // Not on a V100 (#814): there one launch of this kernel takes longer (~36 us at 3 tokens)
-    // than ggml's matmul and the two selection launches together (~25 us).
-    return legion_device::compute_capability() >= 90 ? 1 : 0;
+    // than ggml's matmul and the two selection launches together (~25 us). An RTX 40 (8.9,
+    // #1371) runs ggml's mul_mat_vec_f for up to 3 tokens as 9.0+ does (ampere_mma_available).
+    const int cc = legion_device::compute_capability();
+    return cc >= 90 || cc == 89 ? 1 : 0;
 }
 
 void legion_set_hopper_pdl(int on) {

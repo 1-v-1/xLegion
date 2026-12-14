@@ -614,3 +614,22 @@ fn whole_vocab_draw_edge_rows() {
     one[42] = -3.0;
     assert_eq!(draw_whole_vocab(&one, 0.99), Some(42));
 }
+
+/// A device argmax that is no token (-1 for an all-NaN row, a split head's `u32::MAX`, anything
+/// past the vocabulary) comes back as token 0, the host's argmax of such a row; tokens stay.
+#[test]
+fn device_argmax_that_is_no_token_is_token_0() {
+    assert_eq!(device_token(-1i32 as u32, 1000), 0);
+    assert_eq!(device_token(u32::MAX, 1000), 0);
+    assert_eq!(device_token(1000, 1000), 0);
+    assert_eq!(argmax(&[f32::NAN; 8]), 0);
+    // No device argmax here either (nothing above -f32::MAX), but the host's is 1: a step reads
+    // such greedy rows back for it (`picks::Need::of`), so only a row-less output lands here.
+    assert_eq!(
+        argmax(&[f32::NEG_INFINITY, -f32::MAX, f32::NEG_INFINITY]),
+        1
+    );
+    for t in [0, 1, 517, 999] {
+        assert_eq!(device_token(t, 1000), t);
+    }
+}

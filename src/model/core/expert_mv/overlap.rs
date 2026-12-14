@@ -139,6 +139,13 @@ fn stage_pairs() -> usize {
 /// Most pairs (tokens x experts per token) of a step `stage_copy` takes.
 const MAX_PAIRS: i64 = 512;
 
+/// Bytes the peer alone stages at most for a pair of ops over experts of `slot` bytes (gate,
+/// up and down): the slot table and its share of the staged slots
+/// ([`super::peer::preallocate`] sizes the buffers with it at load, #1194).
+pub fn peer_stage_bytes(slot: usize) -> usize {
+    stage_header(MAX_PAIRS as usize) + super::peer::slots(stage_pairs()) * slot
+}
+
 /// Bytes of the staging buffer's slot table: an i32 per pair, rounded up so that the slots start
 /// 256-byte aligned.
 pub(super) fn stage_header(n_pairs: usize) -> usize {
@@ -233,9 +240,7 @@ pub(super) fn glu_down_node<'a>(
             &[gate, ids],
         ))
     } else {
-        super::peer::reserve(
-            stage_header(MAX_PAIRS as usize) + super::peer::slots(stage_pairs()) * slot,
-        );
+        super::peer::reserve(peer_stage_bytes(slot));
         None
     };
     let slot = i32::try_from(slot).expect("an expert's bytes fit an i32");

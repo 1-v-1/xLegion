@@ -37,6 +37,7 @@ fn shape(n_pool: usize, n_new: usize) -> GroupShape {
         n_pool,
         n_new,
         pick_all: false,
+        depth: 0,
         kv_slots: Vec::new(),
         par: false,
         pair: false,
@@ -88,6 +89,10 @@ fn only_a_move_of_the_pools_is_built_ahead() {
     let mut all = shape(1024, 48);
     all.pick_all = true;
     assert!(pools_moved(&cur, &[all]));
+    // A deeper class of the prompt attention's launch (#1375) moves with the pools.
+    let mut deeper = shape(1088, 48);
+    deeper.depth = 2;
+    assert!(pools_moved(&cur, &[deeper]));
     // The same shape, another shape, no sparse attention: nothing.
     assert!(!pools_moved(&cur, &cur));
     let mut other = shape(1088, 48);

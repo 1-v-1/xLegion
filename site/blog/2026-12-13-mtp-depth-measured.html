@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MTP drafting that prices each depth from what it measures · Legion</title>
+  <meta name="description" content="Adaptive MTP depth now picks how far to draft from each user's own measured tokens per millisecond: up to +7% at 4 users on Spark and V100, with one user unchanged or better.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="MTP drafting that prices each depth from what it measures · Legion">
+  <meta property="og:description" content="Adaptive MTP depth now picks how far to draft from each user's own measured tokens per millisecond: up to +7% at 4 users on Spark and V100, with one user unchanged or better.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-13 · <a href="./">all posts</a></p>
+      <h1>MTP drafting that prices each depth from what it measures</h1>
+      <p class="lede">With <code>--spec mtp</code>, Legion picks how many tokens to draft ahead on every step. It now
+      makes that pick from what it measures on your machine: how many tokens each depth actually gets accepted, and how
+      long each depth's steps really take, host time included. Four users now get up to 7% more tokens per second on a
+      DGX Spark and on two V100s, and one user stays the same or gets a little faster. It's the default with
+      <code>--spec mtp</code>, so there's nothing to turn on.</p>
+      <div class="stats">
+        <div class="stat"><b>+7.3%</b><span>4 users, Qwen4-35B-A3B Q4_K_M on 2x V100 (AC922)</span></div>
+        <div class="stat"><b>+4.9%</b><span>4 users, Qwen4-35B-A3B NVFP4 on one DGX Spark</span></div>
+        <div class="stat"><b>+5.7%</b><span>4 users, Gemma 4 31B on 2x V100</span></div>
+      </div>
+      <h2>Drafting deeper isn't always better</h2>
+      <p>The MTP head drafts tokens one after another, and the model checks them all in one verify step. A deeper draft
+      gets more tokens when the guesses are right, but each extra draft costs a head pass and makes the verify step
+      wider. Whether it pays depends on the text (code is easy to guess, prose less so) and on the GPU: on a Spark a
+      wider verify step costs almost nothing, on a V100 it costs more. So the depth can't be a fixed number.</p>
+      <p>Legion already adjusted the depth as it went. Now each user's depth is priced from that user's own last
+      chains: the tokens per step it got at each depth, against the same chains one draft shorter, at the step time it
+      measured for each depth. A batch of users also tries the next depth early, so four users climb to the depth that
+      pays in a dozen steps instead of sitting one below it (<a href="https://github.com/eelgaev/Legion/pull/401">#401</a>).</p>
+      <h2>The V100 caught it</h2>
+      <p>The first version was tested on a Spark and looked good. On the AC922 overnight, one user got
+      3-4% slower with Qwen4-35B-A3B, and up to 7% slower in Gemma chats. The cost model only counted GPU work, so it
+      missed the 0.5-0.9 ms of host time every V100 step pays. That made one draft look cheaper than it is, and the
+      policy dropped to depth 1 on half the steps, where main does it on a fifth. Now the host share of a step is
+      measured too (only on steps that keep the same shape and have no prompt work in them), a user that dropped can
+      climb back at its own long-run rate, and one user always gets to try the next depth up. Same night, both models
+      pass on both machines.</p>
+      <figure class="chart">
+        <h3>4 users decode, before and after</h3>
+        <p class="note">tok/s, main vs #401, same docs commands. Gemma is the fixed-prompt 4-user run.</p>
+        <div class="legend"><span><i></i>main</span><span><i class="after"></i>#401</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">Qwen4-35B-A3B<small>2x V100, Q4_K_M</small></div>
+            <div class="track">
+              <div class="b"><i style="width:93.2%"></i><span>156.8</span></div>
+              <div class="b after"><i style="width:100%"></i><span>168.3 (+7.3%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">Qwen4-35B-A3B<small>DGX Spark, NVFP4</small></div>
+            <div class="track">
+              <div class="b"><i style="width:92.6%"></i><span>155.9</span></div>
+              <div class="b after"><i style="width:97.1%"></i><span>163.5 (+4.9%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">Gemma 4 31B<small>2x V100, QAT Q4_K_XL</small></div>
+            <div class="track">
+              <div class="b"><i style="width:91.7%"></i><span>154.3</span></div>
+              <div class="b after"><i style="width:96.9%"></i><span>163.1 (+5.7%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>One user: Qwen4-35B-A3B on the V100s +1.0%, on the Spark (NVFP4) +0.5% in chats and +2.0% decoding after an 8K
+      document; Gemma +0.2% on fixed prompts and +2.6% on the code chat. 16 users and prefill don't move. On the Spark,
+      Qwen4-35B-A3B Q5_K_M now runs adaptive again in the run docs instead of <code>--spec-k 1</code>: chats are within
+      half a percent and the long-document recall test gets 18% faster.</p>
+      <h2>What it costs</h2>
+      <p>Nothing to set up. Text with drafting on depends on the depth anyway, so replies can differ from before.
+      When you need the same bits every run, <code>--deterministic</code> still gives them (it fixes the draft width and
+      the other things that can move a reply); <code>--spec-fixed</code> alone only fixes the draft width. One honest note: in my three Gemma chats on the V100s the middle one wrote different text and came out
+      3.7% slower; all three together took the same time as before.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

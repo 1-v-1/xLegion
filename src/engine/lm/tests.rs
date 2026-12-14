@@ -42,6 +42,50 @@ fn qwen4exp_windows_the_mtp_head_on_integrated_gpus() {
 }
 
 #[test]
+fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
+    assert!(default_mtp_ungated("qwen4exp", true, false, true, true));
+    // A discrete GPU, a fixed depth, no MTP head, several GPUs or machines: the gate stays.
+    assert!(!default_mtp_ungated("qwen4exp", true, false, false, true));
+    assert!(!default_mtp_ungated("qwen4exp", true, true, true, true));
+    assert!(!default_mtp_ungated("qwen4exp", false, false, true, true));
+    assert!(!default_mtp_ungated("qwen4exp", true, false, true, false));
+    // Other architectures keep it until measured.
+    assert!(!default_mtp_ungated("qwen35", true, false, true, true));
+    assert!(!default_mtp_ungated("gemma4", true, false, true, true));
+}
+
+#[test]
+fn block_drafters_draft_ungated_on_one_integrated_gpu() {
+    assert!(default_block_ungated("qwen4exp", true, false, true, true));
+    // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
+    assert!(!default_block_ungated("qwen4exp", false, false, true, true));
+    assert!(!default_block_ungated("qwen4exp", true, true, true, true));
+    assert!(!default_block_ungated("qwen4exp", true, false, false, true));
+    assert!(!default_block_ungated("qwen4exp", true, false, true, false));
+    // Other targets' DFlash commands keep the gate (#1373 is qwen4exp's).
+    assert!(!default_block_ungated("gemma4", true, false, true, true));
+    assert!(!default_block_ungated("qwen35", true, false, true, true));
+}
+
+#[test]
+fn muse_dflash_has_its_own_max_batch_default() {
+    let muse = crate::model::muse::ARCH;
+    assert_eq!(
+        default_max_batch(muse, true, true, false, true),
+        Some(MUSE_DFLASH_MAX_BATCH)
+    );
+    assert!(MUSE_DFLASH_MAX_BATCH > crate::spec::DEFAULT_MAX_BATCH);
+    // Not DFlash, drafts one by one, a fixed depth, not one integrated GPU: the general 8.
+    assert_eq!(default_max_batch(muse, false, true, false, true), None);
+    assert_eq!(default_max_batch(muse, true, false, false, true), None);
+    assert_eq!(default_max_batch(muse, true, true, true, true), None);
+    assert_eq!(default_max_batch(muse, true, true, false, false), None);
+    // Other models keep theirs.
+    assert_eq!(default_max_batch("qwen4exp", true, true, false, true), None);
+    assert_eq!(default_max_batch("gemma4", true, true, false, true), None);
+}
+
+#[test]
 fn draft_head_type_flag_wins_over_the_default() {
     use crate::model::core::DraftHeadType as T;
     assert!(draft_head_q8(T::Q8_0, "qwen4exp", false, false));
@@ -177,6 +221,28 @@ fn short_prompts_borrow_the_cache_for_staging() {
     // At or above the long-prompt threshold, a prompt is a long one.
     assert_eq!(with(2048, 2048).short_from(), None);
     assert_eq!(with(4096, 2048).short_from(), None);
+}
+
+/// `--short-image-tokens` (#1369): prompts with images borrow the cache for staging by
+/// default over several stages, on the shared expert graph only, and only below
+/// `--long-prompt-tokens`.
+#[test]
+fn image_prompts_borrow_the_cache_over_several_stages() {
+    assert_eq!(short_image_default(2, true), SHORT_IMAGE_PROMPT);
+    assert_eq!(short_image_default(4, true), SHORT_IMAGE_PROMPT);
+    // One GPU, or GLM's and DeepSeek's own graphs: off.
+    assert_eq!(short_image_default(1, true), 0);
+    assert_eq!(short_image_default(2, false), 0);
+    assert_eq!(LongPrompts::default().short_image_from(), None);
+    let with = |image: usize, min: usize| LongPrompts {
+        short_image_tokens: Some(image),
+        min_tokens: min,
+        ..LongPrompts::default()
+    };
+    assert_eq!(with(0, 2048).short_image_from(), None);
+    assert_eq!(with(384, 2048).short_image_from(), Some(384));
+    assert_eq!(with(384, 0).short_image_from(), None);
+    assert_eq!(with(2048, 2048).short_image_from(), None);
 }
 
 /// #37: short prompts borrow the cache by default only where the prompt steps are
@@ -621,6 +687,23 @@ fn draft_vocab_applies_to_qwen4exp_qwen35_and_glm_mtp_and_dflash_only() {
 }
 
 #[test]
+fn draft_vocab_list_applies_to_the_qwen4exp_mtp_head_on_one_machine() {
+    assert_eq!(draft_vocab_list_unused(true, "qwen4exp", true), None);
+    assert!(
+        draft_vocab_list_unused(false, "qwen4exp", true)
+            .unwrap()
+            .contains("without --spec mtp")
+    );
+    assert!(draft_vocab_list_unused(true, "glm5-next", true).is_some());
+    assert!(draft_vocab_list_unused(true, "qwen35", true).is_some());
+    assert!(
+        draft_vocab_list_unused(true, "qwen4exp", false)
+            .unwrap()
+            .contains("one machine")
+    );
+}
+
+#[test]
 fn mtp_lm_head_applies_to_qwen4exp_qwen35_and_glm_only() {
     use crate::spec::DraftLmHead::{Auto, Model, Q4};
     for arch in ["qwen4exp", "qwen35", "qwen35moe", "glm5-next"] {
@@ -871,6 +954,46 @@ fn saved_states_go_to_host_memory_with_the_expert_cache_on_discrete_gpus() {
     assert!(!saved_states_host(true, true, 8, false, 1, None));
 }
 
+/// #1263: a context that does not fit beside the saved states in VRAM moves them to the host,
+/// only when it then fits; a context that fits keeps them where they were.
+#[test]
+fn saved_states_make_room_only_for_a_context() {
+    let room = |n: usize| move || Some(n);
+    // A 6 GB card: no blocks with them in VRAM, 40 or 48 without, 48 needed.
+    assert!(!saved_states_make_room(
+        true,
+        8,
+        None,
+        Some(0),
+        room(40),
+        48
+    ));
+    assert!(saved_states_make_room(true, 8, None, Some(0), room(48), 48));
+    // A context that fits as it is: unchanged, and `without` is not asked.
+    let never = || -> Option<usize> { panic!("asked") };
+    assert!(!saved_states_make_room(true, 8, None, Some(48), never, 48));
+    assert!(!saved_states_make_room(true, 8, None, None, never, 48));
+    // Not eligible, no saved states, or `--prefix-states-vram`: unchanged.
+    assert!(!saved_states_make_room(false, 8, None, Some(0), never, 48));
+    assert!(!saved_states_make_room(true, 0, None, Some(0), never, 48));
+    assert!(!saved_states_make_room(
+        true,
+        8,
+        Some(true),
+        Some(0),
+        never,
+        48
+    ));
+    assert!(saved_states_make_room(
+        true,
+        8,
+        Some(false),
+        Some(10),
+        room(60),
+        48
+    ));
+}
+
 #[test]
 fn draft_head_type_f16_copies_to_f16() {
     use crate::ggml::types;
@@ -939,11 +1062,10 @@ fn engram_tables_load_as_a_lookup_table() {
 }
 
 #[test]
-fn qwen4exp_keeps_more_graph_shapes_with_mtp_on_integrated_gpus() {
-    assert_eq!(default_kept_graphs("qwen4exp", true, true), Some((256, 32)));
-    assert_eq!(default_kept_graphs("qwen4exp", true, false), None);
-    assert_eq!(default_kept_graphs("qwen4exp", false, true), None);
-    assert_eq!(default_kept_graphs("qwen35moe", true, true), None);
+fn qwen4exp_keeps_more_graph_shapes_with_mtp() {
+    assert_eq!(default_kept_graphs("qwen4exp", true), Some((256, 32)));
+    assert_eq!(default_kept_graphs("qwen4exp", false), None);
+    assert_eq!(default_kept_graphs("qwen35moe", true), None);
 }
 
 #[test]
@@ -1321,6 +1443,34 @@ fn dense_fp8_runs_over_machines_not_one_machines_tp() {
         ..base()
     };
     assert!(check_dense_fp8(&net).is_ok());
+    // `--head-fp8` (#1375): one machine only.
+    assert!(
+        check_dense_fp8(&LmConfig {
+            head_fp8: true,
+            ..base()
+        })
+        .is_ok()
+    );
+    let e = check_dense_fp8(&LmConfig {
+        head_fp8: true,
+        ..net.clone()
+    })
+    .unwrap_err();
+    assert!(e.contains("--head-fp8"), "{e}");
+    // `--hc-fp8` (#1375): one machine only too.
+    assert!(
+        check_dense_fp8(&LmConfig {
+            hc_fp8: true,
+            ..base()
+        })
+        .is_ok()
+    );
+    let e = check_dense_fp8(&LmConfig {
+        hc_fp8: true,
+        ..net
+    })
+    .unwrap_err();
+    assert!(e.contains("--hc-fp8"), "{e}");
     let e = check_dense_fp8(&LmConfig { tp: 2, ..base() }).unwrap_err();
     assert!(e.contains("--tp"), "{e}");
     // Without the flag nothing is checked.
@@ -1351,9 +1501,10 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
     let mut tp = cfg.clone();
     tp.tp_per_gpu = true;
     assert!(!vision_cpu_retry(&tp));
+    // Local tensor parallelism is one process: the tower on its first GPU may move (#1217).
     let mut tp2 = cfg.clone();
     tp2.tp = 2;
-    assert!(!vision_cpu_retry(&tp2));
+    assert!(vision_cpu_retry(&tp2));
     // Nor over machines: a second load would connect to the peers again.
     let mut net = cfg.clone();
     net.tp_net = Some(crate::tp_net::TpNetConfig {
@@ -1362,4 +1513,18 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
         ..Default::default()
     });
     assert!(!vision_cpu_retry(&net));
+}
+
+#[test]
+fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
+    let e = tp_fit_error(fit::FitError::NoRoom {
+        ctx: 512,
+        compute: 3 << 20,
+    });
+    match e {
+        LoadError::NoRoom(m) => assert!(m.contains("512 tokens") && m.contains("3 MiB")),
+        other => panic!("expected NoRoom, got {other}"),
+    }
+    let e = tp_fit_error(fit::FitError::Measure(LoadError::Device("x".into())));
+    assert!(matches!(e, LoadError::Device(m) if m == "x"));
 }

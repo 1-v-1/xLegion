@@ -925,10 +925,23 @@ fn flash_next_mixer(tokens: Vec<i64>) -> bench::Config {
     }
 }
 
+/// Qwen4-35B-A3B's mixer (#1375: 2,048 columns, rank 256, the KS = 16 form) at token counts
+/// around the default's 512-token threshold: 512 (whole tiles), 527 (a part tile and a part run)
+/// and 511 (the default runs `up_mix_bf16`).
+fn qwen4_35b_a3b_mixer(tokens: Vec<i64>) -> bench::Config {
+    bench::Config {
+        e: 2048,
+        rank: 256,
+        tokens,
+        ..bench::Config::default()
+    }
+}
+
 /// Every `up_mix_bf16_reg` option alone and together, with `lo` through L1 (kernel 2 on a GB10)
 /// and L2 only (1002), the default and `up_mix_bf16`: the same bits as the kernel without
 /// options in every mode, the docs command's forms (F32 streams with and without lazy streams,
-/// BF16 streams, `xn`) included. Each check must have run the options it forced.
+/// BF16 streams, `xn`) included, for Qwen3.8-Flash-Next's rank-320 mixer and Qwen4-35B-A3B's
+/// rank-256 one. Each check must have run the options it forced.
 #[test]
 #[ignore = "needs an sm_80+ GPU"]
 fn cuda_up_mix_reg_options_are_the_same_bits() {
@@ -943,10 +956,7 @@ fn cuda_up_mix_reg_options_are_the_same_bits() {
         REG_XS | REG_LD,
         REG_ALL,
     ];
-    let mut cfg = flash_next_mixer(vec![12288, 8067, 129, 1]);
-    cfg.copies = 1;
-    cfg.reference = Variant::new(2, Some(0));
-    cfg.variants = [2, 1002]
+    let variants: Vec<Variant> = [2, 1002]
         .iter()
         .flat_map(|&k| all.iter().map(move |&o| Variant::new(k, Some(o))))
         .chain([
@@ -954,33 +964,48 @@ fn cuda_up_mix_reg_options_are_the_same_bits() {
             Variant::new(1, Some(0)),
         ])
         .collect();
-    let checks = bench::check(&mut gpu, &cfg).unwrap();
-    assert_eq!(checks.len(), 4 * bench::MODES.len() * cfg.variants.len());
-    for c in &checks {
-        eprintln!(
-            "{:>6} {:<5} {:>14} ran {}:{} differing {} of {}",
-            c.tokens,
-            c.mode,
-            c.variant.to_string(),
-            c.ran,
-            c.ran_opts,
-            c.differing,
-            c.values
-        );
-    }
-    for c in &checks {
-        let what = format!("{} tokens {} {}", c.tokens, c.mode, c.variant);
-        assert!(
-            c.variant.ran_as(c.ran, c.ran_opts),
-            "{what}: ran {}:{}",
-            c.ran,
-            c.ran_opts
-        );
+    for mut cfg in [
+        flash_next_mixer(vec![12288, 8067, 129, 1]),
+        qwen4_35b_a3b_mixer(vec![512, 527, 511]),
+    ] {
+        cfg.copies = 1;
+        cfg.reference = Variant::new(2, Some(0));
+        cfg.variants = variants.clone();
+        let checks = bench::check(&mut gpu, &cfg).unwrap();
         assert_eq!(
-            c.differing, 0,
-            "{what}: {} of {} values",
-            c.differing, c.values
+            checks.len(),
+            cfg.tokens.len() * bench::MODES.len() * cfg.variants.len()
         );
+        for c in &checks {
+            eprintln!(
+                "rank {} {:>6} {:<5} {:>14} ran {}:{} differing {} of {}",
+                cfg.rank,
+                c.tokens,
+                c.mode,
+                c.variant.to_string(),
+                c.ran,
+                c.ran_opts,
+                c.differing,
+                c.values
+            );
+        }
+        for c in &checks {
+            let what = format!(
+                "rank {} {} tokens {} {}",
+                cfg.rank, c.tokens, c.mode, c.variant
+            );
+            assert!(
+                c.variant.ran_as(c.ran, c.ran_opts),
+                "{what}: ran {}:{}",
+                c.ran,
+                c.ran_opts
+            );
+            assert_eq!(
+                c.differing, 0,
+                "{what}: {} of {} values",
+                c.differing, c.values
+            );
+        }
     }
 }
 

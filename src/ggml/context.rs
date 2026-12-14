@@ -395,7 +395,10 @@ impl Context {
         placements: &[(&str, u64)],
     ) -> Result<Vec<usize>, GgmlError> {
         // SAFETY: see above; the file is only read through the mapping.
-        let map = unsafe { memmap2::MmapOptions::new().map_copy(file) }
+        // No swap reserved: only the few padding bytes written below ever get private copies,
+        // and with the reservation the kernel's default overcommit check refuses a file bigger
+        // than RAM + swap (a 38.6 GB model on a 16 GB box streaming its experts from the SSD).
+        let map = unsafe { memmap2::MmapOptions::new().no_reserve_swap().map_copy(file) }
             .map_err(|e| GgmlError::Map(e.to_string()))?;
         let mut map = map;
         // Ask for readahead of the whole mapping; best effort.
@@ -566,6 +569,21 @@ impl Context {
             None => 0,
             Some(Alloc::Own(a)) => a.buffer_size(),
             Some(Alloc::Shared(a)) => a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size(),
+        }
+    }
+
+    /// Whether this context's graph was allocated from `allocator`
+    /// ([`Self::alloc_graph_shared`]).
+    pub fn shares(&self, allocator: &SharedAllocator) -> bool {
+        matches!(&*self.allocator.borrow(), Some(Alloc::Shared(a)) if std::sync::Arc::ptr_eq(a, allocator))
+    }
+
+    /// The buffer type of the compute allocator of an allocated graph of its own (`None`
+    /// before one, or for a shared one).
+    pub fn allocator_type(&self) -> Option<BufferType> {
+        match &*self.allocator.borrow() {
+            Some(Alloc::Own(a)) => Some(a.base_type()),
+            _ => None,
         }
     }
 
@@ -1343,6 +1361,8 @@ impl<'a> Graph<'a> {
 /// Every run then sees the same tensors at the same addresses, which is what lets the CUDA
 /// backend replay the graph as a captured CUDA graph.
 pub struct KeptGraph {
+    /// Its `--meta-co-init` registry entry: first, so it is dropped before the context.
+    _co_init: super::co_init::Registration,
     graph: NonNull<ffi::ggml_cgraph>,
     tensors: Vec<NonNull<ffi::ggml_tensor>>,
     /// Unique among kept graphs (a dropped graph's address may be reused, its serial not).
@@ -1459,7 +1479,10 @@ impl KeptGraph {
             }
         }
         super::stage_graph::stats::count_build();
+        let co_init =
+            super::co_init::Registration::new(serial, parts.graph, &parts.tensors, &resident);
         Self {
+            _co_init: co_init,
             graph: parts.graph,
             tensors: parts.tensors,
             serial,
@@ -1532,6 +1555,11 @@ impl KeptGraph {
         }
     }
 
+    /// Whether the graph was allocated from `allocator` ([`Context::alloc_graph_shared`]).
+    pub fn shares(&self, allocator: &SharedAllocator) -> bool {
+        self.ctx.shares(allocator)
+    }
+
     /// Ends the graph and returns its compute allocator for reuse.
     pub fn into_allocator(self) -> Option<ComputeAllocator> {
         self.ctx.into_allocator()
@@ -1555,8 +1583,35 @@ impl KeptGraph {
     /// re-initializes only its tensors in the others (its cache writes, say).
     /// Returns how many tensors it initialized again.
     pub fn reinit_where(&self, stale: impl Fn(usize) -> bool) -> Result<usize, GgmlError> {
-        let g = self.graph.as_ptr();
-        // SAFETY: the graph and its tensors live as long as `self` (its context); every node
+        // SAFETY: the graph and its tensors live as long as `self` (its context).
+        unsafe { Self::reinit_raw(self.graph, &self.tensors, &self.resident, stale) }
+            .map(|(n, _)| n)
+    }
+
+    /// [`Self::reinit_where`], also returning the buffers it initialized again whole.
+    pub(crate) fn reinit_where_buffers(
+        &self,
+        stale: impl Fn(usize) -> bool,
+    ) -> Result<(usize, Vec<usize>), GgmlError> {
+        // SAFETY: as in `reinit_where`.
+        unsafe { Self::reinit_raw(self.graph, &self.tensors, &self.resident, stale) }
+    }
+
+    /// [`Self::reinit_where`] of a kept graph by its parts (`--meta-co-init`'s registry,
+    /// [`super::co_init`]). Returns how many tensors it initialized and the buffers it
+    /// initialized again whole.
+    ///
+    /// # Safety
+    /// `graph` is a live kept graph whose kept tensors are `tensors` and resident buffers
+    /// `resident`, not running on another thread.
+    pub(crate) unsafe fn reinit_raw(
+        graph: NonNull<ffi::ggml_cgraph>,
+        tensors: &[NonNull<ffi::ggml_tensor>],
+        resident: &[usize],
+        stale: impl Fn(usize) -> bool,
+    ) -> Result<(usize, Vec<usize>), GgmlError> {
+        let g = graph.as_ptr();
+        // SAFETY: the graph and its tensors are live (the caller's); every node
         // and src pointer ggml returns is a tensor of that graph, null-checked where it may be
         // null (a missing src, an unallocated tensor's buffer). Re-initializing a tensor in its
         // own meta buffer only rebuilds the per-device views of the same memory.
@@ -1578,12 +1633,8 @@ impl KeptGraph {
             };
             // The buffers to redo whole: the stale ones, and those holding a node that reads a
             // tensor redone, until nothing changes.
-            let mut redo: std::collections::HashSet<usize> = self
-                .resident
-                .iter()
-                .copied()
-                .filter(|&b| stale(b))
-                .collect();
+            let mut redo: std::collections::HashSet<usize> =
+                resident.iter().copied().filter(|&b| stale(b)).collect();
             loop {
                 let before = redo.len();
                 let mut marked = std::collections::HashSet::new();
@@ -1616,7 +1667,7 @@ impl KeptGraph {
             // Initialized again: read by a node, it is initialized again too.
             let mut redone = std::collections::HashSet::new();
             // The kept tensors first: inputs no node reads still get filled.
-            for t in &self.tensors {
+            for t in tensors {
                 let t = t.as_ptr();
                 if input(t) && in_stale(t) && redone.insert(t as usize) {
                     init(t)?;
@@ -1639,7 +1690,7 @@ impl KeptGraph {
                     init(node)?;
                 }
             }
-            Ok(count.get())
+            Ok((count.get(), redo.into_iter().collect()))
         }
     }
 
@@ -1651,6 +1702,11 @@ impl KeptGraph {
     /// Bytes its compute allocator reserves.
     pub fn allocator_size(&self) -> usize {
         self.ctx.allocator_size()
+    }
+
+    /// Its own compute allocator's buffer type ([`Context::allocator_type`]).
+    pub fn allocator_type(&self) -> Option<BufferType> {
+        self.ctx.allocator_type()
     }
 }
 
@@ -1737,6 +1793,9 @@ impl Shadow {
     /// # Safety
     /// A live graph none of whose unplanned tensors has memory yet.
     unsafe fn plan(&self, raw: *mut ffi::ggml_cgraph, fresh: bool) -> bool {
+        // SAFETY: the caller's; as in `ComputeAllocator::plan`, a plan whose leaf slots do
+        // not fit the graph's leaves is made afresh (#1375).
+        let fresh = fresh || unsafe { stale_leafs(self.raw, raw) };
         // SAFETY: the caller's; as in `ComputeAllocator::plan`.
         let ok = unsafe {
             (!fresh || ffi::ggml_gallocr_reserve(self.raw.as_ptr(), raw))
@@ -1764,6 +1823,26 @@ impl Shadow {
         // SAFETY: the shadow's own allocator.
         unsafe { ffi::ggml_gallocr_get_buffer_size(self.raw.as_ptr(), 0) }
     }
+}
+
+/// Whether ggml would keep its plan for `graph` and give a leaf a slot it does not fit
+/// ([`super::leaf_plan::misfit`], logged): then the graph is planned afresh.
+///
+/// # Safety
+/// A live allocator and graph.
+unsafe fn stale_leafs(galloc: NonNull<ffi::ggml_gallocr>, graph: *mut ffi::ggml_cgraph) -> bool {
+    // SAFETY: the caller's.
+    let misfit = unsafe { super::leaf_plan::misfit(galloc.as_ptr(), graph) };
+    if let Some(m) = &misfit {
+        tracing::debug!(
+            leaf = m.leaf,
+            name = m.name,
+            bytes = m.bytes,
+            slot = ?m.slot,
+            "a graph's leaf does not fit the plan ggml would reuse: planned afresh"
+        );
+    }
+    misfit.is_some()
 }
 
 /// The tensors of `graph` an allocation gives memory: its nodes, their sources and its leafs
@@ -2018,6 +2097,11 @@ pub fn set_fresh_plans(on: bool) {
     FRESH_PLANS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether compute allocators made now plan every graph afresh ([`set_fresh_plans`]).
+pub fn fresh_plans() -> bool {
+    FRESH_PLANS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 // SAFETY: owned exclusively; moved between contexts, never shared.
 unsafe impl Send for ComputeAllocator {}
 
@@ -2253,7 +2337,9 @@ impl ComputeAllocator {
     /// the failed plan and frees the buffer it could not grow, and a graph fitting that plan
     /// would get memory in no buffer.
     fn plan(&self, raw: *mut ffi::ggml_cgraph, fresh: bool) -> bool {
-        let fresh = fresh || self.failed.get();
+        // SAFETY: a live allocator and graph. A plan whose leaf slots do not fit the graph's
+        // leaves (ggml would give them none, or too little: #1375) is made afresh.
+        let fresh = fresh || self.failed.get() || unsafe { stale_leafs(self.raw, raw) };
         // SAFETY: a live allocator and graph; reserving plans the graph and grows the buffer
         // if needed, and the allocation then finds the plan valid for this graph.
         let ok = unsafe {
@@ -2265,6 +2351,12 @@ impl ComputeAllocator {
             self.moved.set(true);
         }
         ok
+    }
+
+    /// ggml's allocator, for tests that read its plan ([`super::leaf_plan`]).
+    #[cfg(test)]
+    pub(crate) fn raw_for_tests(&self) -> *const ffi::ggml_gallocr {
+        self.raw.as_ptr()
     }
 
     /// This allocator taking `r` on every graph it allocates (whatever its buffer type), as

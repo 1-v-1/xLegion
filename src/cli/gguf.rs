@@ -21,6 +21,10 @@ pub enum GgufCommand {
         /// With `--json`, print long arrays in full instead of summarising them.
         #[arg(long)]
         full: bool,
+        /// For a safetensors checkpoint directory: its embedded MTP head as `--spec mtp`
+        /// opens it, instead of the model.
+        #[arg(long, conflicts_with = "chat_template")]
+        mtp: bool,
         /// Print `tokenizer.chat_template` verbatim and nothing else.
         #[arg(long, conflicts_with_all = ["json", "tensors", "full"])]
         chat_template: bool,
@@ -50,12 +54,13 @@ pub fn run(cmd: GgufCommand) -> anyhow::Result<()> {
             tensors,
             json,
             full,
+            mtp,
             chat_template,
         } => {
             if chat_template {
                 print_chat_template(&path)
             } else {
-                inspect(&path, tensors, json, full)
+                inspect(&path, tensors, json, full, mtp)
             }
         }
         GgufCommand::Diff { a, b } => diff(&a, &b),
@@ -220,8 +225,12 @@ fn print_tokenizer(f: &GgufFile) {
     );
 }
 
-fn inspect(path: &Path, list: bool, as_json: bool, full: bool) -> anyhow::Result<()> {
-    let f = GgufFile::open(path)?;
+fn inspect(path: &Path, list: bool, as_json: bool, full: bool, mtp: bool) -> anyhow::Result<()> {
+    let f = if mtp {
+        legion::hf::open_mtp(path, &Default::default())?
+    } else {
+        GgufFile::open(path)?
+    };
 
     if as_json {
         let mut metadata = serde_json::Map::new();

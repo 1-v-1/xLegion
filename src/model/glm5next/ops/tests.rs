@@ -185,6 +185,33 @@ fn router_picks_biased_top_k_and_weighs_unbiased() {
     );
 }
 
+/// Two picked logits near -16: GLM's clamp at 2^-14 leaves the weights far below 1, Kimi's
+/// sum plus 1e-20 normalizes them.
+#[test]
+fn router_w_norm_modes_on_tiny_weights() {
+    let logits = vec![-16.0f32, -16.5, 3.0];
+    let ids = vec![0i32, 1];
+    let w = |norm| {
+        run(
+            &[
+                (&[3, 1], Data::F32(logits.clone())),
+                (&[2, 1], Data::I32(ids.clone())),
+            ],
+            move |ctx, t| router_w_norm(ctx, t[0], t[1], norm, 1.0),
+        )
+    };
+    let (a, b) = (sigm(-16.0), sigm(-16.5));
+    close(
+        &w(RouterNorm::SumPlusTiny),
+        &[a / (a + b), b / (a + b)],
+        1e-6,
+    );
+    let floor = 6.103_515_6e-5f32;
+    close(&w(RouterNorm::Clamped), &[a / floor, b / floor], 1e-6);
+    // The weights are ~1e-7: a tolerance below them, so zeros fail.
+    close(&w(RouterNorm::Off), &[a, b], 1e-9);
+}
+
 #[test]
 fn route_bias_favours_cached_experts_in_selection_only() {
     let (ne, k) = (6usize, 2i64);
@@ -309,6 +336,26 @@ fn gated_rms_normalizes_rows() {
         }
     }
     close(&got, &want, 1e-5);
+}
+
+/// A DFlash drafter's tap (#1382): each token's mean over its streams, element by element,
+/// not normed (SGLang's `hc_contract`: `x.unflatten(-1, (hc, -1)).mean(-2)`).
+#[test]
+fn stream_mean_averages_each_tokens_streams() {
+    let (e, hc, n) = (5usize, 4usize, 3usize);
+    let x = noise(e * hc * n, 31);
+    let got = run(
+        &[(&[e as i64, hc as i64, n as i64], Data::F32(x.clone()))],
+        |ctx, t| stream_mean(ctx, t[0]),
+    );
+    let mut want = Vec::new();
+    for t in 0..n {
+        for i in 0..e {
+            let s: f32 = (0..hc).map(|j| x[(t * hc + j) * e + i]).sum();
+            want.push(s / hc as f32);
+        }
+    }
+    close(&got, &want, 1e-6);
 }
 
 /// [`run`] with several outputs: each output's values, then every input's after the run
@@ -1520,10 +1567,103 @@ fn cuda_argmax_wide_is_argmax() {
     }
 }
 
+/// wide_best reads each column's pick and its value out of argmax_wide's node (the CUDA layout:
+/// picks, then the chunk bests' values, then their indices), the value from the chunk holding
+/// the pick; a node of another size or a pick no chunk holds is not one.
+#[test]
+fn wide_best_reads_the_pick_and_its_value() {
+    let s = ARGMAX_SPLIT as usize;
+    let rows = 2;
+    let mut node = vec![0u32; rows * (1 + 2 * s)];
+    node[..rows].copy_from_slice(&[40, 7]);
+    let (vals, idx) = node[rows..].split_at_mut(rows * s);
+    for t in 0..rows {
+        for c in 0..s {
+            vals[t * s + c] = (c as f32 - 100.0).to_bits();
+            idx[t * s + c] = (c * 10) as u32;
+        }
+    }
+    // Row 0's pick 40 sits in chunk 4; row 1's 7 in a chunk of its own, tied with chunk 9.
+    vals[4] = 5.0f32.to_bits();
+    idx[s + 3] = 7;
+    vals[s + 3] = 2.5f32.to_bits();
+    vals[s + 9] = 2.5f32.to_bits();
+    let (cols, v) = wide_best(&node, rows).unwrap();
+    assert_eq!(cols, [40, 7]);
+    assert_eq!(v, [5.0, 2.5]);
+    assert!(wide_best(&node[..node.len() - 1], rows).is_none());
+    node[0] = 41;
+    assert!(wide_best(&node, rows).is_none());
+}
+
+/// On CUDA, a head split in two shares (#1382, `--tp-head-split`): each share's argmax_wide node
+/// read by wide_best, its columns offset, and the shares joined first-of-ties, gives the whole
+/// row's argmax_wide pick, also with the largest value tied on both sides of the split, at the
+/// split's first column, and in a column of -inf.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_split_head_picks_are_argmax_wide() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    use crate::model::core::head_split::{join, range};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let (v, n) = (154_880usize, 5usize);
+    let mut x: Vec<f32> = noise(v * n, 91).iter().map(|e| e * 20.0).collect();
+    let (b0, _) = range(v, 2);
+    let col = |t: usize| t * v..(t + 1) * v;
+    x[10] = 30.0;
+    x[b0 + 10] = 30.0;
+    x[v + b0] = 31.0;
+    x[col(2)].fill(f32::NEG_INFINITY);
+    x[3 * v + b0 + 5] = 33.0;
+    x[3 * v + v - 1] = 33.0;
+    x[4 * v + b0 - 1] = 34.0;
+    let whole = run_on(
+        &mut gpu,
+        &[(&[v as i64, n as i64][..], Data::F32(x.clone()))],
+        |ctx, t| argmax_wide(ctx, t[0]),
+    );
+    let share = |gpu: &mut crate::ggml::Backend, half: u8| {
+        let (off, len) = range(v, half);
+        let part: Vec<f32> = (0..n)
+            .flat_map(|t| x[t * v + off..t * v + off + len].to_vec())
+            .collect();
+        let ctx = Context::new(16, 16);
+        let t = ctx
+            .new_tensor(types::F32, &[len as i64, n as i64])
+            .as_input();
+        let out = argmax_wide_node(&ctx, t).as_output();
+        let mut graph = ctx.new_graph(16);
+        graph.expand(out);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        t.set_f32(&part);
+        gpu.compute(&graph).unwrap();
+        let node: Vec<u32> = out.to_i32().into_iter().map(|c| c as u32).collect();
+        let (cols, vals) = wide_best(&node, n).unwrap();
+        let cols: Vec<u32> = cols.into_iter().map(|c| c + off as u32).collect();
+        (cols, vals)
+    };
+    let (a, b) = (share(&mut gpu, 1), share(&mut gpu, 2));
+    let got = join((&a.0[..], &a.1[..]), (&b.0[..], &b.1[..]), true).unwrap();
+    let got: Vec<f32> = got.into_iter().map(|c| c as f32).collect();
+    assert_eq!(got, whole);
+    assert_eq!(got[0], 10.0);
+    assert_eq!(got[1], b0 as f32);
+    assert_eq!(got[2], 0.0);
+    assert_eq!(got[3], (b0 + 5) as f32);
+    assert_eq!(got[4], (b0 - 1) as f32);
+}
+
 /// On CUDA, linear_mv_f32 (F32 weights, 1-8 tokens) gives linear_mv's bits: each lane's blocks
 /// in order, a 16-term FMA chain a half block added to its sum, then the warp's butterfly sum,
 /// emulated here; at the routers' size and with rows a whole round of blocks does not cover.
-/// Up to 4096 rows take linear_mv_f32_split (a block a row, #831), the last case the warp a row.
+/// Up to 4096 rows take linear_mv_f32_split (a block a row, #831), the last case the warp a row;
+/// with the GB10 GEMV (on by default) 2-8 tokens take linear_mv_f32_xs.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -1542,7 +1682,8 @@ fn cuda_linear_f32_sums_like_linear_mv() {
         (32 * 3, 4100),
     ] {
         let w = noise(k * m, 90 + k as u64);
-        for n in [1usize, 2, 3, 5, 8] {
+        // 2-8 tokens on the GB10 GEMV's linear_mv_f32_xs (5-8 in chunks of 4, #1382 r4).
+        for n in [1usize, 2, 3, 4, 5, 6, 7, 8] {
             let x = noise(k * n, 91 + n as u64);
             let got = run_on(
                 &mut gpu,
@@ -1593,6 +1734,90 @@ fn cuda_linear_f32_sums_like_linear_mv() {
             );
         }
     }
+}
+
+/// On CUDA with the GB10 kernels, BF16 rows of 128, 256 and 512 values at 1-8 tokens (5-8 on
+/// linear_mv_bf16_short, #1382 r4: KDA's ssm_f_b / ssm_g_b, MLA's per-head k_b / v_b) give
+/// linear_mv's bits: each lane's block as two 16-term FMA chains added to 0, the warp's
+/// butterfly sum over 32 lanes (the idle ones' zeros included), times the row scale; one matrix
+/// and per-head ones, rows that are not a whole block's.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_linear_bf16_short_rows_sum_like_linear_mv() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    set_gb10_linear(true);
+    let bf = |v: f32| f32::from_bits(v.to_bits() & 0xFFFF_0000);
+    for k in [128usize, 256, 512] {
+        for (m, h) in [(4096usize, 1usize), (37, 1), (136, 3)] {
+            let w: Vec<f32> = noise(k * m * h, 70 + k as u64)
+                .iter()
+                .map(|&v| bf(v))
+                .collect();
+            let raw: Vec<u8> = w
+                .iter()
+                .flat_map(|&x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+                .collect();
+            let ws = noise(m, 71);
+            for n in 1usize..=8 {
+                let x = noise(k * h * n, 72 + n as u64);
+                let xne: Vec<i64> = if h == 1 {
+                    vec![k as i64, n as i64]
+                } else {
+                    vec![k as i64, h as i64, n as i64]
+                };
+                let got = run_on(
+                    &mut gpu,
+                    &[
+                        (
+                            &[k as i64, m as i64, h as i64][..],
+                            Data::Raw(types::BF16, raw.clone()),
+                        ),
+                        (&xne[..], Data::F32(x.clone())),
+                        (&[m as i64][..], Data::F32(ws.clone())),
+                    ],
+                    |ctx, t| linear(ctx, t[0], t[1], 0.75, Some(t[2])),
+                );
+                let mut want = vec![0f32; n * h * m];
+                for t in 0..n {
+                    for i in 0..h {
+                        for r in 0..m {
+                            let wr = &w[(i * m + r) * k..][..k];
+                            let xr = &x[(t * h + i) * k..][..k];
+                            let mut lanes = [0f32; 32];
+                            for (b, acc) in lanes.iter_mut().enumerate().take(k / 32) {
+                                for hh in 0..2 {
+                                    let o = b * 32 + 16 * hh;
+                                    let mut s = 0f32;
+                                    for j in 0..16 {
+                                        s = wr[o + j].mul_add(xr[o + j], s);
+                                    }
+                                    *acc += s;
+                                }
+                            }
+                            for o in [16, 8, 4, 2, 1] {
+                                let prev = lanes;
+                                for (l, a) in lanes.iter_mut().enumerate() {
+                                    *a = prev[l] + prev[l ^ o];
+                                }
+                            }
+                            want[(t * h + i) * m + r] = lanes[0] * (ws[r] * 0.75);
+                        }
+                    }
+                }
+                let diff = (0..want.len())
+                    .filter(|&j| got[j].to_bits() != want[j].to_bits())
+                    .count();
+                assert_eq!(diff, 0, "k {k} m {m} h {h} n {n}: {diff} differ");
+            }
+        }
+    }
+    set_gb10_linear(false);
 }
 
 /// glu_mv's gate and up products and their GLU, on `backend`, against linear, linear and glu

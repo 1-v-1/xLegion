@@ -14,6 +14,7 @@ fn group(slot: usize, n_seqs: usize) -> GroupShape {
         n_pool: 0,
         n_new: 0,
         pick_all: false,
+        depth: 0,
         kv_slots: Vec::new(),
         par: false,
         pair: false,

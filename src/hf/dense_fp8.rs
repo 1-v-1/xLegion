@@ -35,15 +35,23 @@
 //! Which weights ([`takes`]): attention Q (with its gate), K, V and output, the DeltaNet `qkv`,
 //! `z` and output projections, and the shared expert's gate, up and down. The rest has no copy:
 //! the hyper-connection mixers and the n-gram projections (their own kernels), the DeltaNet
-//! alpha / beta and the indexer (small), the router, the embeddings and the output head, the
-//! routed experts (NVFP4) and the MTP layer. Nor does a weight whose row length is not a
-//! multiple of 64.
+//! alpha / beta and the indexer (small), the router, the embeddings and the output head (but
+//! see `--head-fp8`, [`HEAD`]), the routed experts (NVFP4) and the MTP layer. Nor does a weight
+//! whose row length is not a multiple of 64.
 //!
 //! The MTP layer (`blk.<num_hidden_layers>`, the checkpoint's `mtp.*`) keeps its BF16 weights:
 //! only the model's own layers get copies ([`takes_trunk`]), and the head, a model of its own
 //! (`super::open_mtp`), is opened without `--dense-fp8`. The drafter's guesses are checked
 //! against the model's tokens; a head that keeps the weights it was trained with does not add
 //! its own 8-bit rounding to the target's.
+//!
+//! GLM-5.3-Flash (`glm5_next`, #1382) takes the same copies: its KDA layers' q / k / v and
+//! output, its MLA layers' `q_a`, `q_b`, latent (`kv_a_mqa`) and output projections, the
+//! shared experts and the first layers' dense FFN where it is BF16 (the NVFP4 release ships
+//! that one in NVFP4, which keeps it). The per-head `k_b` / `v_b` matrices, the
+//! indexer, the KDA gates, the routers and the hyper-connection mixers keep their weights, and
+//! the MTP block keeps BF16 as Flash-Next's does. Its matmuls read an `I8` weight through the
+//! same W8A16 route ([`crate::model::fp8::mul_mat`]).
 //!
 //! After Infernix's `qwen3_8_flash_next_nvfp4_dense8` recipe (Apache-2.0), which stores the same
 //! classes of dense weights in 8 bits (int8 in groups of 32 there); no Infernix code is used.
@@ -105,7 +113,52 @@ pub const PROJECTIONS: &[&str] = &[
     "ffn_gate_shexp",
     "ffn_up_shexp",
     "ffn_down_shexp",
+    // GLM-5.3-Flash (`glm5_next`, #1382): the MLA layers' query and latent projections and the
+    // first layers' dense FFN (its KDA layers' q / k / v / output and the shared experts are
+    // named as above). Qwen3.8-Flash-Next has no weights of these names.
+    "attn_q_a",
+    "attn_q_b",
+    "attn_kv_a_mqa",
+    "ffn_gate",
+    "ffn_up",
+    "ffn_down",
 ];
+
+/// `--head-fp8` (#1375): the output head, copied as a projection is (one scale per vocabulary
+/// row) on `qwen4_exp` checkpoints. Its copy is not listed under [`KEY`]: the BF16 head stays
+/// loaded, and only the core's head reads the copy, in the graphs of the steps that read the
+/// projections' copies ([`crate::model::core::Model::head_twin`]). On Qwen4-35B-A3B the head is
+/// ~0.95 GiB of the ~4.8 GiB a decode step reads with the BF16 dense weights.
+pub const HEAD: &str = "output.weight";
+
+/// `--hc-fp8` (#1375): the hyper-connection mixers' low-rank down and up matrices on
+/// `qwen4_exp` checkpoints, copied as a projection is (one scale per row): every layer's
+/// attention and FFN mixer (the model's own layers, [`takes_trunk`]'s) and the final mixer
+/// before the head. As the head's copy, theirs are not listed under [`KEY`]: the BF16 matrices
+/// stay loaded for the prompt steps' kernels, and only the few-token mixer op reads the copies
+/// ([`crate::model::qwen4::hc_fp8`]). On Qwen4-35B-A3B they are 81 x 8 MiB of BF16 (~0.64 GiB) a
+/// decode step reads.
+pub fn takes_mixer(name: &str, trunk: u64) -> bool {
+    const MATS: [&str; 2] = ["down", "up"];
+    if let Some(m) = name
+        .strip_prefix("output_hc_")
+        .and_then(|r| r.strip_suffix(".weight"))
+    {
+        return MATS.contains(&m);
+    }
+    let Some(il) = layer(name) else {
+        return false;
+    };
+    il < trunk
+        && name
+            .strip_prefix(&format!("blk.{il}."))
+            .and_then(|r| r.strip_suffix(".weight"))
+            .and_then(|r| {
+                r.strip_prefix("hc_attn_")
+                    .or_else(|| r.strip_prefix("hc_ffn_"))
+            })
+            .is_some_and(|m| MATS.contains(&m))
+}
 
 /// Runs of [`PROJECTIONS`] that `--dense-fp8-prompt` steps read as one W8A8 GEMM (the BF16
 /// weights' joined runs: a full-attention layer's query + gate, key and value, and a shared
@@ -277,13 +330,23 @@ impl Builder {
         bytes: Option<Transform>,
         shape: Option<&[u64]>,
     ) -> Result<(), String> {
-        if !self.dense_fp8_on || !takes(name) {
+        // `--head-fp8`: the output head too ([`HEAD`]).
+        let head = self.head_fp8 && name == HEAD;
+        // `--hc-fp8`: the mixers' down and up matrices ([`takes_mixer`], the model's own
+        // layers and the final mixer).
+        let mixer = self.hc_fp8
+            && self
+                .dense_fp8_layers
+                .is_some_and(|(trunk, _)| takes_mixer(name, trunk));
+        if !self.dense_fp8_on || !(head || mixer || takes(name)) {
             return Ok(());
         }
         // The model's own layers only: an MTP layer keeps BF16 ([`takes_trunk`]).
-        if !self
-            .dense_fp8_layers
-            .is_some_and(|(trunk, _)| takes_trunk(name, trunk))
+        if !head
+            && !mixer
+            && !self
+                .dense_fp8_layers
+                .is_some_and(|(trunk, _)| takes_trunk(name, trunk))
         {
             self.dense_fp8_skipped += 1;
             return Ok(());
@@ -314,6 +377,14 @@ impl Builder {
         let rows: Option<Arc<Vec<(u64, u64)>>> = rows.map(|r| Arc::new(r.to_vec()));
         let ckpt = self.ckpt.clone();
         let src = src.to_string();
+        if self.dense_nvfp4 && !head && !mixer {
+            if dtype != Dtype::BF16 {
+                return Ok(());
+            }
+            self.nvfp4_copy(name, ckpt, src, rows, bytes, m, k, row_bytes);
+            self.dense_fp8_names.push((name.to_string(), shape));
+            return Ok(());
+        }
         // The rows' scales, read once for both tensors.
         let memo: Arc<OnceLock<Result<Vec<f32>, String>>> = Arc::default();
         let scales = {
@@ -376,8 +447,96 @@ impl Builder {
                 Ok(scales()?.iter().flat_map(|v| v.to_le_bytes()).collect())
             })),
         );
-        self.dense_fp8_names.push((name.to_string(), shape));
+        if head {
+            self.head_fp8_shape = Some(shape);
+        } else if mixer {
+            self.hc_fp8_names.push((name.to_string(), shape));
+        } else {
+            self.dense_fp8_names.push((name.to_string(), shape));
+        }
         Ok(())
+    }
+}
+
+/// Rows a thread of [`Builder::nvfp4_copy`] quantizes at a time (at most).
+const NVFP4_ROWS: usize = 256;
+
+/// What [`Builder::nvfp4_copy`] makes of a source's selected rows (row-major BF16 bytes).
+type FromRows<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
+
+impl Builder {
+    /// `--dense-nvfp4` (#1382): the copy of `name` in NVFP4, from the BF16 source `src` (`rows`
+    /// and `bytes` as the weight takes them, `m` rows of `k`): ModelOpt's quantization of a BF16
+    /// weight ([`super::nvfp4::quantize_bf16_nvfp4`]), the per-tensor scale over the rows the
+    /// copy holds ([`super::nvfp4::bf16_nvfp4_scale2`]) as its one-value `.fp8.scale`, which
+    /// the NVFP4 matmul multiplies its output by. Its recipes only; [`Self::finish`] pushes the
+    /// tensors.
+    #[allow(clippy::too_many_arguments)]
+    fn nvfp4_copy(
+        &mut self,
+        name: &str,
+        ckpt: Arc<Checkpoint>,
+        src: String,
+        rows: Option<Arc<Vec<(u64, u64)>>>,
+        bytes: Option<Transform>,
+        m: usize,
+        k: usize,
+        row_bytes: usize,
+    ) {
+        use super::nvfp4::{bf16_nvfp4_scale2, quantize_bf16_nvfp4};
+        let memo: Arc<OnceLock<Result<f32, String>>> = Arc::default();
+        let read = Arc::new(move |f: FromRows<'_>| -> Result<Vec<u8>, String> {
+            with_rows(
+                &ckpt,
+                &src,
+                rows.as_deref().map(Vec::as_slice),
+                bytes.as_ref(),
+                row_bytes,
+                f,
+            )
+        });
+        let scale2 = {
+            let read = read.clone();
+            Arc::new(move || -> Result<f32, String> {
+                memo.get_or_init(|| {
+                    let b = read(&|data| {
+                        Ok(bf16_nvfp4_scale2(&data[..m * row_bytes])
+                            .to_le_bytes()
+                            .to_vec())
+                    })?;
+                    Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                })
+                .clone()
+            })
+        };
+        let per_row = k / 64 * 36;
+        // Whole chunks of rows a thread: the largest divisor of `m` up to NVFP4_ROWS.
+        let chunk = (1..=NVFP4_ROWS.min(m))
+            .rev()
+            .find(|d| m.is_multiple_of(*d))
+            .unwrap_or(1);
+        let codes: Compute = {
+            let scale2 = scale2.clone();
+            Arc::new(move || {
+                let s2 = scale2()?;
+                read(&|data| {
+                    let mut out = vec![0u8; m * per_row];
+                    par_items(&mut out, chunk * per_row, &|c, o| {
+                        let r0 = c * chunk;
+                        let w = &data[r0 * row_bytes..(r0 + chunk) * row_bytes];
+                        o.copy_from_slice(&quantize_bf16_nvfp4(w, chunk, k, s2));
+                        Ok(())
+                    })?;
+                    Ok(out)
+                })
+            })
+        };
+        let (codes_name, scale_name) = copy_names(name);
+        self.recipes.insert(codes_name, Recipe::Computed(codes));
+        self.recipes.insert(
+            scale_name,
+            Recipe::Computed(Arc::new(move || Ok(scale2()?.to_le_bytes().to_vec()))),
+        );
     }
 }
 

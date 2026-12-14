@@ -64,10 +64,14 @@ fn gb10_takes_2_to_8_columns() {
     assert!(!cols_on(false, 0));
     assert!(!cols_on(false, MAX_TOKENS + 1));
     assert!(!cols_on(true, MAX_TOKENS + 1));
-    // Without a GPU this is not a GB10 nor any 12.x, and every column count is the device's.
-    assert!(!gb10());
-    assert!(!sm12x());
-    assert!(device_takes_cols(1));
+    // The device's column counts are its own GB10 or not: without a GPU (or a CUDA build) it is
+    // neither a GB10 nor any 12.x, and every column count is the device's.
+    assert!(!gb10() || sm12x());
+    assert_eq!(device_takes_cols(1), !gb10());
+    if !cfg!(feature = "cuda") {
+        assert!(!gb10());
+        assert!(!sm12x());
+    }
     // A GB10 keeps the mixer's Q8_1 blocks and the experts reading them off.
     assert_eq!(GB10_NO_PARTS, PART_HC | PART_EXPERTS);
     assert_eq!(

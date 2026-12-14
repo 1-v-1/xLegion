@@ -107,6 +107,12 @@ fn tensors() -> Vec<(&'static str, Vec<i64>)> {
 }
 
 fn tiny(path: &std::path::Path) -> GgufFile {
+    tiny_with(path, &[])
+}
+
+/// [`tiny`] with `extra` tensors after the model's (`I8` ones of bytes `0, 1, 2, ..`, wrapping;
+/// the rest F32 ramps): name, type and shape.
+fn tiny_with(path: &std::path::Path, extra: &[(&str, ffi::ggml_type, Vec<i64>)]) -> GgufFile {
     let mut g = GgufWriter::new();
     let u = |v: i64| Value::U32(v as u32);
     for (k, v) in [
@@ -130,6 +136,15 @@ fn tiny(path: &std::path::Path) -> GgufFile {
         let n: i64 = shape.iter().product();
         g.add_tensor(name, types::F32, &shape, &ramp(n as usize))
             .unwrap();
+    }
+    for (name, ty, shape) in extra {
+        let n = shape.iter().product::<i64>() as usize;
+        let data = if *ty == types::I8 {
+            (0..n).map(|i| i as u8).collect()
+        } else {
+            ramp(n)
+        };
+        g.add_tensor(name, *ty, shape, &data).unwrap();
     }
     g.write(path).unwrap();
     GgufFile::open(path).unwrap()
@@ -293,4 +308,109 @@ fn nvfp4_expert_cuts_are_the_whole_repack_cut() {
     // 36 bytes per 64-element block.
     assert_eq!(got, cols(&whole, k / 64, 36, 1, 2));
     assert!(nvfp4_cols(st, &paths, 32, 64)().is_err());
+}
+
+/// `--dense-fp8` copies (#1382): the codes go as the weight goes, the row scales by the same
+/// rows where the weight's rows are cut and whole where its columns are or it is mirrored.
+#[test]
+fn copies_cut_as_their_weights() {
+    assert_eq!(
+        copy_piece(Piece::Outer(4, 8), false),
+        Ok(Piece::Outer(4, 8))
+    );
+    assert_eq!(copy_piece(Piece::Outer(4, 8), true), Ok(Piece::Outer(4, 8)));
+    assert_eq!(
+        copy_piece(Piece::Cols(64, 64), false),
+        Ok(Piece::Cols(64, 64))
+    );
+    assert_eq!(copy_piece(Piece::Cols(64, 64), true), Ok(Piece::Mirrored));
+    assert_eq!(copy_piece(Piece::Mirrored, false), Ok(Piece::Mirrored));
+    assert_eq!(copy_piece(Piece::Mirrored, true), Ok(Piece::Mirrored));
+    assert!(copy_piece(Piece::Rows(0, 4), false).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let kda = KDA_HEAD * N_KDA;
+    let whole = tiny_with(
+        &dir.path().join("glm.gguf"),
+        &[
+            ("blk.0.attn_q.fp8.weight", types::I8, vec![E, kda]),
+            ("blk.0.attn_q.fp8.scale", types::F32, vec![kda]),
+            ("blk.1.attn_q_a.fp8.weight", types::I8, vec![E, 8]),
+            ("blk.1.attn_q_a.fp8.scale", types::F32, vec![8]),
+            ("blk.1.ffn_gate_shexp.fp8.weight", types::I8, vec![E, N_FF]),
+            ("blk.1.ffn_gate_shexp.fp8.scale", types::F32, vec![N_FF]),
+        ],
+    );
+    let (e, f) = (E as usize, 4);
+    let (half_kda, ff) = (kda as usize / 2, N_FF as usize / 2);
+    for r in 0..2usize {
+        let share = view(&whole, r, 2).unwrap();
+        let got = |n: &str| bytes(&share, n);
+        let w = |n: &str| bytes(&whole, n);
+        let q = "blk.0.attn_q.fp8.weight";
+        assert_eq!(got(q), outer(&w(q), e, r * half_kda, half_kda));
+        let qs = "blk.0.attn_q.fp8.scale";
+        assert_eq!(got(qs), outer(&w(qs), f, r * half_kda, half_kda));
+        assert_eq!(share.tensor(qs).unwrap().shape, vec![half_kda as u64]);
+        for n in ["blk.1.attn_q_a.fp8.weight", "blk.1.attn_q_a.fp8.scale"] {
+            assert_eq!(got(n), w(n), "{n}: mirrored");
+        }
+        let g = "blk.1.ffn_gate_shexp.fp8.weight";
+        assert_eq!(got(g), outer(&w(g), e, r * ff, ff));
+        let gs = "blk.1.ffn_gate_shexp.fp8.scale";
+        assert_eq!(got(gs), outer(&w(gs), f, r * ff, ff));
+    }
+}
+
+/// A copy cut by columns needs each rank's share to be whole 64-column steps of the FP8
+/// matmul; a copy of a weight the file lacks, or of another shape, is refused.
+#[test]
+fn copies_the_fp8_matmul_cannot_take_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let kda = KDA_HEAD * N_KDA;
+    let narrow = tiny_with(
+        &dir.path().join("a.gguf"),
+        &[("blk.0.attn_output.fp8.weight", types::I8, vec![kda, E])],
+    );
+    let e = view(&narrow, 0, 2).err().unwrap();
+    assert!(e.contains("not a multiple of 64"), "{e}");
+    let orphan = tiny_with(
+        &dir.path().join("b.gguf"),
+        &[("blk.1.attn_q.fp8.weight", types::I8, vec![E, kda])],
+    );
+    let e = view(&orphan, 0, 2).err().unwrap();
+    assert!(e.contains("not in the file"), "{e}");
+    let bent = tiny_with(
+        &dir.path().join("c.gguf"),
+        &[("blk.0.attn_q.fp8.scale", types::F32, vec![kda / 2])],
+    );
+    let e = view(&bent, 0, 2).err().unwrap();
+    assert!(e.contains("is not a copy of"), "{e}");
+}
+
+/// `--dense-nvfp4`'s copies have one scale for the whole tensor: every rank keeps it, whatever
+/// the codes' cut.
+#[test]
+fn a_per_tensor_copy_scale_is_mirrored() {
+    let dir = tempfile::tempdir().unwrap();
+    let kda = KDA_HEAD * N_KDA;
+    let whole = tiny_with(
+        &dir.path().join("glm.gguf"),
+        &[
+            ("blk.0.attn_q.fp8.weight", types::I8, vec![E, kda]),
+            ("blk.0.attn_q.fp8.scale", types::F32, vec![1]),
+        ],
+    );
+    let half_kda = kda as usize / 2;
+    for r in 0..2usize {
+        let share = view(&whole, r, 2).unwrap();
+        let s = "blk.0.attn_q.fp8.scale";
+        assert_eq!(bytes(&share, s), bytes(&whole, s));
+        assert_eq!(share.tensor(s).unwrap().shape, vec![1]);
+        let q = "blk.0.attn_q.fp8.weight";
+        assert_eq!(
+            bytes(&share, q),
+            outer(&bytes(&whole, q), E as usize, r * half_kda, half_kda)
+        );
+    }
 }

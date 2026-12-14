@@ -2,7 +2,9 @@
 
 use futures::StreamExt;
 
-use crate::engine::{FinishReason, TokenEvent, TokenLogprob, TokenStream, ToolCall, Usage};
+use crate::engine::{
+    FinishReason, PromptTokenLogprob, TokenEvent, TokenLogprob, TokenStream, ToolCall, Usage,
+};
 
 #[derive(Debug, Default)]
 pub struct Collected {
@@ -10,6 +12,8 @@ pub struct Collected {
     pub reasoning: String,
     /// In output order, aligned with `text`; empty unless the request asked for logprobs.
     pub logprobs: Vec<TokenLogprob>,
+    /// The scored prompt tokens, in prompt order; empty unless the request asked for them.
+    pub prompt_logprobs: Vec<PromptTokenLogprob>,
     pub tool_calls: Vec<ToolCall>,
     pub finish: Option<FinishReason>,
     pub stop_sequence: Option<String>,
@@ -24,6 +28,7 @@ pub async fn collect(mut stream: TokenStream) -> Result<Collected, String> {
             TokenEvent::Started { prompt_tokens } => out.usage.prompt_tokens = prompt_tokens,
             TokenEvent::Text(t) => out.text.push_str(&t),
             TokenEvent::Logprobs(l) => out.logprobs.extend(l),
+            TokenEvent::PromptLogprobs(l) => out.prompt_logprobs.extend(l),
             TokenEvent::Reasoning(t) => out.reasoning.push_str(&t),
             TokenEvent::ToolCall(c) => out.tool_calls.push(c),
             TokenEvent::Finished {

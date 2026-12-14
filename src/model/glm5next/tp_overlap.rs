@@ -149,17 +149,22 @@ impl Model {
         st.pending = Some(([s0, s1], pres));
     }
 
-    /// Layer `il` (of a whole-model graph) in two micro-batches.
+    /// Layer `il` (of a whole-model graph) in two micro-batches. With `tap`, also returns the
+    /// mean of layer `il - 1`'s output streams over this rank's share (`[n_embd, share]`,
+    /// [`ops::stream_mean`], a DFlash drafter's capture, #1382): that output is only complete
+    /// here, once its pending sum is combined in.
     pub(super) fn glm_micro_layer<'a>(
         &'a self,
         pass: &Pass<'a>,
         il: usize,
         st: &mut Micro<'a>,
         sp: Option<(i32, usize, usize)>,
-    ) -> Result<(), ModelError> {
+        tap: bool,
+    ) -> Result<Option<Tensor<'a>>, ModelError> {
         let ctx = pass.ctx;
         let p = self.glm();
         let (h, pres) = self.glm_micro_input(pass, st, il, "attn")?;
+        let tap = tap.then(|| Self::glm_micro_mean(ctx, st));
         let out = if p.mla[il] {
             self.glm_dsa_on(pass, il, h, super::Part::WHOLE, sp)?
         } else {
@@ -177,7 +182,26 @@ impl Model {
             ops::add(ctx, moe, sh)
         };
         self.glm_micro_output(pass, st, out, pres);
-        Ok(())
+        Ok(tap)
+    }
+
+    /// The mean of both micro-batches' streams, this rank's share in token order
+    /// (`[n_embd, share]`).
+    fn glm_micro_mean<'a>(ctx: &'a Context, st: &Micro<'a>) -> Tensor<'a> {
+        let [a, b] = st.res.map(|r| ops::stream_mean(ctx, r));
+        ctx.concat(a, b, 1)
+    }
+
+    /// [`Self::glm_micro_join`] with the mean of the last layer's output streams over this
+    /// rank's share too, when `tap` (see [`Self::glm_micro_layer`]).
+    pub(super) fn glm_micro_join_tap<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        st: Micro<'a>,
+        tap: bool,
+    ) -> (Tensor<'a>, Option<Tensor<'a>>) {
+        let res = self.glm_micro_join(pass, st);
+        (res, tap.then(|| ops::stream_mean(pass.ctx, res)))
     }
 
     /// Back to one share per rank: the pending output finished and combined into each

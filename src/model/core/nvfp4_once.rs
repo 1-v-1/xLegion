@@ -21,10 +21,19 @@
 //! `legion serve --nvfp4-once` ([`set_nvfp4_once`]). `legion nvfp4-once-bench` times the ops
 //! against ggml's pair and checks their bits ([`bench`]). The CPU implementation is a plain f32
 //! reference, for tests of the wiring.
+//!
+//! The same two ops also take one-token steps on those GPUs (#1241, on by default for rows that
+//! fill the kernel's warps, [`one_by_default`]; `legion serve --nvfp4-mv1` / `--no-nvfp4-mv1`,
+//! [`set_nvfp4_mv1`]): ggml's 1-token MMVQ (`mul_mat_vec_q<NVFP4, 1>` with ids) sums an expert
+//! row of fewer than 64 blocks in one pass of 4 warps, of which only as many work as the row has
+//! 16-block steps, so a 2048-wide row keeps 2 of 4 warps busy and a 512-wide one half a warp.
+//! The ops' `mv1` kernel gives each (slot, rows) item one warp (half a warp for rows of at most
+//! 8 blocks) that loads every K step of its rows before the first dot, the same sums in the
+//! same order ([`fits_one`]).
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, external_params, ffi, types};
 
@@ -75,8 +84,22 @@ pub const ROW_MULTIPLE: i64 = 32;
 const QK: i64 = 64;
 const BLOCK_BYTES: usize = 36;
 
+/// Most NVFP4 blocks of a row the one-token kernel takes: ggml's 1-token MMVQ sums rows of
+/// fewer than 64 blocks in one pass of its 4 warps (its `small_k` case), longer ones in several
+/// passes per warp, an order the kernel does not reproduce.
+pub const ONE_MAX_BLOCKS: i64 = 63;
+
 static ON: AtomicBool = AtomicBool::new(false);
+/// One-token steps: 0 by row length ([`one_by_default`]), 1 always, 2 never.
+static ONE: AtomicU8 = AtomicU8::new(0);
 static GPU: AtomicBool = AtomicBool::new(false);
+
+/// Whether graphs built from now on take the ops for every one-token step they fit (`legion
+/// serve --nvfp4-mv1`, #1241) or none (`--no-nvfp4-mv1`, ggml's MMVQ); by default those of
+/// [`one_by_default`].
+pub fn set_nvfp4_mv1(on: bool) {
+    ONE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
 
 /// Whether graphs built from now on take the ops where they fit (`legion serve --nvfp4-once`)
 /// or ggml's MMVQ (the default).
@@ -84,10 +107,28 @@ pub fn set_nvfp4_once(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+/// Back to the default for one-token steps ([`one_by_default`]): for tests.
+#[doc(hidden)]
+pub fn reset_nvfp4_mv1() {
+    ONE.store(0, Ordering::Relaxed);
+}
+
+/// Whether a one-token expert matmul of rows of `k` values takes the ops by default (#1241):
+/// rows whose K steps fill every lane of the kernel's warps, so at most 8 blocks (half warps)
+/// or a multiple of 16 (whole warps of 1-3 K steps): Qwen4-35B-A3B's 2048-wide gate and up and
+/// 512-wide down rows, 0.86x ggml's time per layer on a GB10 with the same bits. Rows with a
+/// part-filled last step (Flash-Next's 2560 and 640) were not faster there (1.02x) and stay on
+/// ggml's MMVQ unless `--nvfp4-mv1` forces them on (the same bits either way).
+pub fn one_by_default(k: i64) -> bool {
+    let blocks = k / QK;
+    blocks <= 8 || (blocks % 16 == 0 && blocks <= ONE_MAX_BLOCKS)
+}
+
 /// The engine's GPU: the ops are used on compute capability 12.x (#1200: the GB10, where their
 /// bits were checked against ggml's MMVQ and where they were measured, and the RTX 50, whose SM
 /// is the GB10's; its bits there want a `legion nvfp4-once-bench` check before anyone relies
-/// on them). Opt-in either way ([`set_nvfp4_once`]).
+/// on them). Steps of 2-8 tokens opt-in either way ([`set_nvfp4_once`]), one-token steps by
+/// default ([`set_nvfp4_mv1`]).
 pub fn set_gpu(cc: Option<(i32, i32)>) {
     GPU.store(gpu_takes(cc), Ordering::Relaxed);
 }
@@ -114,7 +155,24 @@ fn gpu_for_by(
 
 /// Whether the ops are switched on for the weight `w` (its device's answer, [`gpu_for`]).
 pub(crate) fn on(w: Tensor<'_>) -> bool {
-    ON.load(Ordering::Relaxed) && cfg!(feature = "cuda") && gpu_for(w.cuda_device())
+    ON.load(Ordering::Relaxed) && gpu_ok(w)
+}
+
+/// Whether the GPU of the weight `w` takes the ops ([`gpu_for`]) in a CUDA build.
+fn gpu_ok(w: Tensor<'_>) -> bool {
+    cfg!(feature = "cuda") && gpu_for(w.cuda_device())
+}
+
+/// Whether the ops take a step of `x` and `ids` with the weight `w`: `--nvfp4-once` for
+/// [`fits_shape`]'s steps of 2-8 tokens, `--nvfp4-mv1` for [`fits_one`]'s one token, on a GPU
+/// that takes them.
+fn takes(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
+    let many = ON.load(Ordering::Relaxed) && fits_shape(w, x, ids);
+    let one = match ONE.load(Ordering::Relaxed) {
+        0 => one_by_default(w.ne()[0]),
+        mode => mode == 1,
+    } && fits_one(w, x, ids);
+    (many || one) && gpu_ok(w)
 }
 
 /// Whether a router of `n_used` experts for `n` tokens of the layer with the weight `w` (on the
@@ -131,10 +189,11 @@ pub fn plan_shape(n_used: i64, n: i64) -> bool {
     n_used > 0 && (MIN_TOKENS..=MAX_TOKENS).contains(&n) && n_used * n <= MAX_PAIRS
 }
 
-/// Whether [`mul_mat_id`] takes `mul_mat_id(w, x, ids)` times `scale`: switched on, a GB10,
-/// [`fits_shape`] and [`scale_fits`].
+/// Whether [`mul_mat_id`] takes `mul_mat_id(w, x, ids)` times `scale`: switched on for the
+/// step's size, a GB10, the step's shape check ([`fits_shape`] or [`fits_one`]) and
+/// [`scale_fits`].
 pub fn usable(w: Tensor<'_>, scale: Option<Tensor<'_>>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
-    ON.load(Ordering::Relaxed) && fits_shape(w, x, ids) && scale_fits(w, scale) && on(w)
+    scale_fits(w, scale) && takes(w, x, ids)
 }
 
 /// Whether [`swiglu_id`] takes the gate and up matmuls `(weight, scale)` of `x`: switched on, a
@@ -145,22 +204,29 @@ pub fn glu_usable(
     x: Tensor<'_>,
     ids: Tensor<'_>,
 ) -> bool {
-    ON.load(Ordering::Relaxed) && glu_fits(gate, up, x, ids) && on(gate.0)
+    glu_pair_fits(gate, up) && takes(gate.0, x, ids) && takes(up.0, x, ids)
 }
 
-/// [`glu_usable`]'s shape checks: both weights fit ([`fits_shape`], [`scale_fits`]) with the
-/// same shapes and strides, and both have a scale or neither does.
+/// [`glu_usable`]'s shape checks for steps of 2-8 tokens: both weights fit ([`fits_shape`],
+/// [`scale_fits`]) with the same shapes and strides, and both have a scale or neither does.
 pub fn glu_fits(
     gate: (Tensor<'_>, Option<Tensor<'_>>),
     up: (Tensor<'_>, Option<Tensor<'_>>),
     x: Tensor<'_>,
     ids: Tensor<'_>,
 ) -> bool {
+    glu_pair_fits(gate, up) && fits_shape(gate.0, x, ids) && fits_shape(up.0, x, ids)
+}
+
+/// The gate and up weights' checks of their own: the same shapes and strides, both scales
+/// fitting ([`scale_fits`]), both with a scale or neither.
+fn glu_pair_fits(
+    gate: (Tensor<'_>, Option<Tensor<'_>>),
+    up: (Tensor<'_>, Option<Tensor<'_>>),
+) -> bool {
     gate.0.ne() == up.0.ne()
         && gate.0.nb() == up.0.nb()
         && gate.1.is_some() == up.1.is_some()
-        && fits_shape(gate.0, x, ids)
-        && fits_shape(up.0, x, ids)
         && scale_fits(gate.0, gate.1)
         && scale_fits(up.0, up.1)
 }
@@ -183,6 +249,23 @@ pub fn scale_fits(w: Tensor<'_>, scale: Option<Tensor<'_>>) -> bool {
 /// (`[k, n_used, n]`), I32 ids `[n_used, n]`, [`MIN_TOKENS`] <= n <= [`MAX_TOKENS`], and the
 /// pairs and the activations' blocks within [`MAX_PAIRS`] and [`SCRATCH_BLOCKS`].
 pub fn fits_shape(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
+    fits_tokens(w, x, ids, MIN_TOKENS..=MAX_TOKENS)
+}
+
+/// Whether the one-token kernel (#1241) can compute `mul_mat_id(w, x, ids)` with ggml's 1-token
+/// MMVQ bits: [`fits_shape`]'s checks for a step of one token, with rows of at most
+/// [`ONE_MAX_BLOCKS`] blocks.
+pub fn fits_one(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
+    w.ne()[0] <= ONE_MAX_BLOCKS * QK && fits_tokens(w, x, ids, 1..=1)
+}
+
+/// [`fits_shape`]'s checks for steps of `tokens`.
+fn fits_tokens(
+    w: Tensor<'_>,
+    x: Tensor<'_>,
+    ids: Tensor<'_>,
+    tokens: std::ops::RangeInclusive<i64>,
+) -> bool {
     let [k, rows, n_expert, w3] = w.ne();
     let [xk, n_x, n, x3] = x.ne();
     let [n_used, n_ids, i2, i3] = ids.ne();
@@ -202,7 +285,7 @@ pub fn fits_shape(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
         && n_ids == n
         && i2 == 1
         && i3 == 1
-        && (MIN_TOKENS..=MAX_TOKENS).contains(&n)
+        && tokens.contains(&n)
         && n_used * n <= MAX_PAIRS
         && n_x * n * (k / 32) <= SCRATCH_BLOCKS
         && (1..=1 << 16).contains(&n_expert)
@@ -563,6 +646,101 @@ pub fn force_own_plan(own: bool) {
     IGNORE_ROUTER_PLAN.store(own, Ordering::Relaxed);
 }
 
+/// A one-token kernel (the kernels' `mv1`, #1241): `rows` rows per row group, a whole warp per
+/// row group or (`half`, rows of at most 8 blocks only) half a warp. Every one gives the same
+/// bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct One {
+    /// Rows per row group: 1, 2 or 4.
+    pub rows: u32,
+    /// Half warps where the rows have at most 8 blocks (else whole warps).
+    pub half: bool,
+}
+
+/// Rows per row group of the [`One`] kernels, in table order.
+pub const ONE_ROWS: [u32; 3] = [1, 2, 4];
+
+/// The [`One`] kernel of the SwiGLU op (`glu`) and the down matmul when none is forced: one
+/// row per row group for both, half warps on short rows. On Qwen4-35B-A3B's experts on a GB10
+/// 0.86x ggml's time per layer (router and scales as served), where 2 or 4 rows were 0.93-0.95x
+/// and whole warps on the 512-wide down rows the same as half warps (`legion
+/// nvfp4-once-bench --toks 1`, #1241).
+pub fn default_one(_glu: bool) -> One {
+    One {
+        rows: 1,
+        half: true,
+    }
+}
+
+impl One {
+    /// Its kernel in `legion_nvfp4_once_kernels` for the op (`glu`) and rows of `blocks`
+    /// blocks (at most [`ONE_MAX_BLOCKS`]): after the [`Hybrid`] ones, per op and rows the
+    /// whole-warp kernels of 1-4 K steps of 16 blocks, then the half-warp one.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    fn kernel(self, glu: bool, blocks: usize) -> usize {
+        let r = ONE_ROWS.iter().position(|&r| r == self.rows).unwrap_or(1);
+        let variant = if self.half && blocks <= 8 {
+            4
+        } else {
+            blocks.div_ceil(16).clamp(1, 4) - 1
+        };
+        1 + 12 * TILES.len()
+            + 2 * 4 * WARP_USERS.len()
+            + 2 * HYBRID_UMAX.len() * HYBRID_OCC.len()
+            + 5 * (ONE_ROWS.len() * usize::from(glu) + r)
+            + variant
+    }
+
+    /// Rows of one of its work items (a warp's) for rows of `blocks` blocks.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    fn item_rows(self, blocks: usize) -> usize {
+        self.rows as usize * if self.half && blocks <= 8 { 2 } else { 1 }
+    }
+
+    /// The kernel it launches on rows of `blocks` blocks: half warps only where they have at
+    /// most 8 blocks, so the bench labels what ran.
+    pub fn launched(self, blocks: usize) -> One {
+        One {
+            half: self.half && blocks <= 8,
+            ..self
+        }
+    }
+
+    /// Short name for the bench: `1 r2 half`.
+    pub fn name(self) -> String {
+        format!("1 r{}{}", self.rows, if self.half { " half" } else { "" })
+    }
+}
+
+/// The [`One`] kernels every launch takes from now on, the SwiGLU op's and the down matmul's
+/// (0: the default; else 1 + rows index + 3 * half).
+static FORCED_ONE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Launches every one-token op from now on on `glu` for the SwiGLU op and `down` for the
+/// matmul, `None` for the defaults: for the bench and tests (the same bits either way).
+#[doc(hidden)]
+pub fn force_one(glu: Option<One>, down: Option<One>) {
+    let enc = |o: Option<One>| {
+        o.map_or(0, |o| {
+            1 + ONE_ROWS.iter().position(|&r| r == o.rows).unwrap_or(1) + 3 * usize::from(o.half)
+        })
+    };
+    FORCED_ONE[1].store(enc(glu), Ordering::Relaxed);
+    FORCED_ONE[0].store(enc(down), Ordering::Relaxed);
+}
+
+/// The [`One`] kernel of a launch of the op (`glu`): forced, or [`default_one`].
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn one(glu: bool) -> One {
+    match FORCED_ONE[usize::from(glu)].load(Ordering::Relaxed) {
+        0 => default_one(glu),
+        v => One {
+            rows: ONE_ROWS[(v - 1) % 3],
+            half: v > 3,
+        },
+    }
+}
+
 struct Operands {
     glu: bool,
     /// The ids are a router's that wrote the routing plan for this stack's experts.
@@ -737,6 +915,30 @@ unsafe fn cuda_nvfp4_once(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         s_w: o.s_w as *const f32,
         s_g: o.s_g as *const f32,
     };
+    let block = launch::Dim3 {
+        x: 32,
+        y: WARPS as u32,
+        z: 1,
+    };
+    if o.n_tok == 1 {
+        // One token (#1241): the quantization (no routing plan), then a warp per item.
+        let quantize = launch::Dim3 {
+            x: o.k.div_ceil(256) as u32,
+            y: o.n_x as u32,
+            z: 1,
+        };
+        let threads = launch::Dim3 { x: 256, y: 1, z: 1 };
+        launch::launch(0, quantize, threads, &mut p, stream)?;
+        let blocks = o.k / QK as usize;
+        let one = one(o.glu);
+        let items = o.rows / one.item_rows(blocks) * o.n_used;
+        let grid = launch::Dim3 {
+            x: items.div_ceil(WARPS as usize).max(1) as u32,
+            y: 1,
+            z: 1,
+        };
+        return launch::launch(one.kernel(o.glu, blocks), grid, block, &mut p, stream);
+    }
     let family = family(o.glu, o.n_tok);
     // The warp kernels' routing plan: the router's if it wrote one, else one more z slice of
     // the quantization, whose first CTA writes it.
@@ -754,11 +956,6 @@ unsafe fn cuda_nvfp4_once(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         &mut p,
         stream,
     )?;
-    let block = launch::Dim3 {
-        x: 32,
-        y: WARPS as u32,
-        z: 1,
-    };
     let warp_kernel = match family {
         Family::Tiles => None,
         Family::Warp(w) => Some(w.kernel(o.glu)),
@@ -830,11 +1027,12 @@ mod launch {
     const ATTR_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
 
     /// Kernels of the table: the quantization, the tiles' matvecs, the warp-item matvecs, the
-    /// hybrid warp matvecs.
+    /// hybrid warp matvecs, the one-token matvecs.
     const KERNELS: usize = 1
         + 4 * 3 * super::TILES.len()
         + 2 * super::WARP_USERS.len() * 4
-        + 2 * super::HYBRID_UMAX.len() * super::HYBRID_OCC.len();
+        + 2 * super::HYBRID_UMAX.len() * super::HYBRID_OCC.len()
+        + 2 * super::ONE_ROWS.len() * 5;
 
     unsafe extern "C" {
         /// The kernels as the CUDA runtime knows them (their host stubs): the quantization,

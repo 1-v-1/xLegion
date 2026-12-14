@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bigger prompt steps on a Spark, same output · Legion</title>
+  <meta name="description" content="Qwen4-35B-A3B on one DGX Spark now prefills a long prompt in 16K steps that give byte-identical output to 4K steps: +2.9% at 32K, +2.8% at 123K, nothing slower.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Bigger prompt steps on a Spark, same output · Legion">
+  <meta property="og:description" content="Qwen4-35B-A3B on one DGX Spark now prefills a long prompt in 16K steps that give byte-identical output to 4K steps: +2.9% at 32K, +2.8% at 123K, nothing slower.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-12 · <a href="./">all posts</a></p>
+      <h1>Bigger prompt steps on a Spark, same output</h1>
+      <p class="lede">On one DGX Spark, Legion now prefills a long prompt for Qwen4-35B-A3B (and other qwen4exp MoE
+      models) in 16K-token steps instead of 4K ones. Each routed expert is read once per 16K tokens instead of once per
+      4K, so long prompts get a bit faster: +2.9% at 32K and +2.8% at 123K. Greedy output stays byte-identical to the
+      4K steps, and short prompts and decode don't move. It's the new default, so there's nothing to turn on.</p>
+
+      <div class="stats">
+        <div class="stat"><b>+2.9%</b><span>prefill, 32K prompt, Qwen4-35B-A3B NVFP4 on one DGX Spark</span></div>
+        <div class="stat"><b>+2.8%</b><span>prefill, 123K prompt, the same</span></div>
+        <div class="stat"><b>0</b><span>changed bits: chats, long replies and concurrent runs hash as before</span></div>
+      </div>
+
+      <h2>Why bigger steps weren't free before</h2>
+      <p>Changing the step size usually moves the output a little. The MoE router's logits come from a cuBLAS matmul,
+      and cuBLAS picks its algorithm by the number of tokens, so a 16K step gives slightly different router bits than
+      four 4K steps. Legion already had <code>--prompt-step-grid</code>, which cuts prompts only at multiples of a grid
+      so the other kernels keep their bits. Now the router matmul also runs once per grid cell, so each 4K cell of a 16K
+      step makes exactly the call a 4K step would. That's what makes the big steps exact
+      (<a href="https://github.com/eelgaev/Legion/pull/406">#406</a>).</p>
+
+      <h2>The catch at 8K</h2>
+      <p>The first version lost 4.5% at 8K. Qwen4-35B-A3B has a 19 GiB n-gram embedding table (FP8, one table that one of
+      its layers adds in) that Legion reads from the file row by row, and the read-ahead for a new prompt was sized by the step. With 16K steps, an 8K prompt's
+      first step waited for all 8K tokens' rows, while 4K steps start after 4K of them and read the rest while the GPU
+      works. Now a prompt's first step is one 4K cell and its read-ahead only covers that cell. After that come 16K
+      steps, read ahead a whole step at a time. The cuts still fall on the 4K grid, so the bits don't change.</p>
+      <p>The big steps are only for a prompt alone in its step. When a prompt shares a step with other users' decode
+      rows or other prompts, the step stays at 4K, just like before, so busy servers batch exactly as they always did.</p>
+
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B NVFP4, one DGX Spark (GB10): prefill</h3>
+        <p class="note">tok/s to the first token, the run-docs command as shipped, 4K steps vs 16K steps on the 4K
+        grid, mean of an ABBA pair each.</p>
+        <div class="legend"><span><i></i>4K steps</span><span><i class="after"></i>16K steps on the 4K grid</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">2K prompt</div>
+            <div class="track">
+              <div class="b"><i style="width:70.7%"></i><span>3,197</span></div>
+              <div class="b after"><i style="width:70.7%"></i><span>3,196 (0.0%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">8K prompt</div>
+            <div class="track">
+              <div class="b"><i style="width:90.0%"></i><span>4,071</span></div>
+              <div class="b after"><i style="width:89.9%"></i><span>4,065 (-0.1%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">32K prompt</div>
+            <div class="track">
+              <div class="b"><i style="width:97.2%"></i><span>4,393</span></div>
+              <div class="b after"><i style="width:100%"></i><span>4,521 (+2.9%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">123K prompt</div>
+            <div class="track">
+              <div class="b"><i style="width:94.5%"></i><span>4,274</span></div>
+              <div class="b after"><i style="width:97.2%"></i><span>4,396 (+2.8%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+
+      <p>Decode stays flat: 35.6 vs 35.5 tok/s for one user, 106.1 vs 106.5 for 4 users and 260.6 vs 260.8 for 16. The
+      test chats, the 2K/8K/32K/123K replies, and the 4- and 16-user runs with <code>--deterministic</code> (including a
+      long prompt arriving while 4 users decode) all hash identical to before.</p>
+
+      <h2>What it costs</h2>
+      <p>Memory. The three kept prompt-step graphs take 5.0 GiB each instead of 1.5 GiB, so about 10 GiB more of the
+      Spark's unified memory. The KV pool stays the same (262,144 tokens with the run-docs command). It only kicks in for
+      a qwen4exp MoE model alone on one integrated GPU, and only if you didn't set <code>--max-batch-tokens</code>,
+      <code>--prefill-chunk</code> or <code>--prompt-step-grid</code> yourself. Set any of them and you get your own
+      steps back.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

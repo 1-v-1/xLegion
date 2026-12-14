@@ -1,13 +1,11 @@
 //! Command-line parsing of `legion serve`'s engine settings.
 
-use clap::Parser as _;
-
 use super::super::{Cli, Command};
 use super::*;
 
 fn spec(argv: &[&str]) -> anyhow::Result<SpecConfig> {
     let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-    match Cli::try_parse_from(argv).unwrap().command {
+    match crate::cli::try_parse(argv).unwrap().command {
         Command::Serve(args) => args.engine.spec(),
         _ => unreachable!("the parser returned a command other than serve"),
     }
@@ -15,7 +13,7 @@ fn spec(argv: &[&str]) -> anyhow::Result<SpecConfig> {
 
 fn residency(argv: &[&str]) -> ResidencyConfig {
     let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-    match Cli::try_parse_from(argv).unwrap().command {
+    match crate::cli::try_parse(argv).unwrap().command {
         Command::Serve(args) => args.engine.model.residency(),
         _ => unreachable!("the parser returned a command other than serve"),
     }
@@ -40,8 +38,21 @@ fn cpu_expert_share_flag() {
     assert_eq!((c.share, c.auto, c.unset), (0.5, false, false));
     for bad in ["-0.1", "1.5", "on"] {
         let argv = ["legion", "serve", "--cpu-expert-share", bad];
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn expert_warm_refill_flag() {
+    assert_eq!(residency(&[]).warm_refill, 2048);
+    assert_eq!(ResidencyConfig::default().warm_refill, 0);
+    assert_eq!(residency(&["--expert-warm-refill", "0"]).warm_refill, 0);
+    assert_eq!(
+        residency(&["--expert-warm-refill", "8192"]).warm_refill,
+        8192
+    );
+    let argv = ["legion", "serve", "--expert-warm-refill", "-1"];
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -52,7 +63,7 @@ fn expert_heat_pass_cap_flag() {
     assert_eq!(c.heat_pass_cap, 1.0);
     for bad in ["-1", "nan", "inf"] {
         let argv = ["legion", "serve", "--expert-heat-pass-cap", bad];
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
     }
 }
 
@@ -65,7 +76,7 @@ fn expert_profile_split_only_flag() {
     assert_eq!(c.profile.as_deref(), Some(std::path::Path::new("p.bin")));
     // It needs a profile.
     let argv = ["legion", "serve", "--expert-profile-split-only"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -86,7 +97,7 @@ fn expert_split_misses_flag() {
         "--expert-profile",
         "p.bin",
     ];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
 }
 
 #[test]
@@ -117,6 +128,7 @@ fn expert_swap_rule_flags() {
         }
     );
     assert_eq!(c.decay, 0.9);
+    assert!(c.margin_given && !d.margin_given);
     // Out-of-range values are refused, not clamped.
     for bad in [
         &["--expert-heat-decay", "nan"][..],
@@ -126,7 +138,7 @@ fn expert_swap_rule_flags() {
         &["--expert-swap-ratio", "inf"],
     ] {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad:?}");
     }
     // The environment sets them too (a variable no other test reads).
     // SAFETY: no other test reads or writes LEGION_EXPERT_SWAP_RATIO.
@@ -149,7 +161,7 @@ fn expert_swaps_device_flag() {
     assert_eq!(c.swaps, SwapRule::default());
     for bad in ["-1", "x", "1.5"] {
         let argv = ["legion", "serve", "--expert-swaps-device", bad];
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
     }
 }
 
@@ -163,7 +175,7 @@ fn prefill_ring_flag() {
     // Out of range is refused, not clamped.
     for bad in ["0", "1", "9", "x"] {
         let argv = ["legion", "serve", "--prefill-ring", bad];
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
     }
 }
 
@@ -203,7 +215,7 @@ fn expert_cache_fill_prompt_room_flag() {
     assert_eq!(off.fill_prompt_room, Some(false));
     assert!(!off.fills_prompt_room(true));
     assert!(
-        Cli::try_parse_from([
+        crate::cli::try_parse([
             "legion",
             "serve",
             "--expert-cache-fill-prompt-room",
@@ -267,7 +279,7 @@ fn spec_flags() {
         assert!(spec(bad).is_err(), "{bad:?}");
     }
     assert!(
-        Cli::try_parse_from(["legion", "serve", "--spec", "medusa"]).is_err(),
+        crate::cli::try_parse(["legion", "serve", "--spec", "medusa"]).is_err(),
         "unknown drafter"
     );
 }
@@ -306,7 +318,7 @@ fn spec_mtp_ngram_flag() {
     let deep = ["legion", "serve", "--spec", "mtp", "--spec-mtp-ngram", "4"]
         .into_iter()
         .chain(["--spec-mtp-ngram-k", "17"]);
-    assert!(Cli::try_parse_from(deep).is_err(), "at most 16");
+    assert!(crate::cli::try_parse(deep).is_err(), "at most 16");
     // MTP only: the other drafters, and no drafter, refuse it.
     for bad in [
         &["--spec-mtp-ngram", "8"][..],
@@ -320,7 +332,7 @@ fn spec_mtp_ngram_flag() {
 fn mtp_window_flag() {
     let parse = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-        match Cli::try_parse_from(argv).unwrap().command {
+        match crate::cli::try_parse(argv).unwrap().command {
             Command::Serve(args) => args.engine.mtp_window,
             _ => unreachable!("the parser returned a command other than serve"),
         }
@@ -331,15 +343,35 @@ fn mtp_window_flag() {
     // Past i32 (the kernels' window parameter): refused, not truncated.
     for bad in ["4294967297", "3000000000", "-1"] {
         let argv = ["legion", "serve", "--mtp-window", bad];
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn spec_draft_vocab_list_flag() {
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        match crate::cli::try_parse(argv).unwrap().command {
+            Command::Serve(args) => args.engine.spec_draft_vocab_list,
+            _ => unreachable!("the parser returned a command other than serve"),
+        }
+    };
+    assert_eq!(parse(&[]), None);
+    assert_eq!(
+        parse(&["--spec-draft-vocab-list", "builtin"]).as_deref(),
+        Some("builtin")
+    );
+    assert_eq!(
+        parse(&["--spec-draft-vocab-list", "list.txt"]).as_deref(),
+        Some("list.txt")
+    );
 }
 
 #[test]
 fn spec_draft_head_type_flag() {
     let parse = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-        match Cli::try_parse_from(argv).unwrap().command {
+        match crate::cli::try_parse(argv).unwrap().command {
             Command::Serve(args) => args.engine.spec_draft_head_type,
             _ => unreachable!("the parser returned a command other than serve"),
         }
@@ -357,7 +389,7 @@ fn spec_draft_head_type_flag() {
         parse(&["--spec-draft-head-type", "f16"]),
         DraftHeadType::F16
     );
-    assert!(Cli::try_parse_from(["legion", "serve", "--spec-draft-head-type", "q4"]).is_err());
+    assert!(crate::cli::try_parse(["legion", "serve", "--spec-draft-head-type", "q4"]).is_err());
 }
 
 #[test]
@@ -380,7 +412,7 @@ fn spec_draft_weights_flag() {
         let e = spec(&argv).unwrap_err().to_string();
         assert!(e.contains("--spec-draft-weights needs"), "{e}");
     }
-    assert!(Cli::try_parse_from(["legion", "serve", "--spec-draft-weights", "q4_k"]).is_err());
+    assert!(crate::cli::try_parse(["legion", "serve", "--spec-draft-weights", "q4_k"]).is_err());
 }
 
 #[test]
@@ -403,7 +435,7 @@ fn spec_draft_lm_head_flag() {
         let e = spec(&argv).unwrap_err().to_string();
         assert!(e.contains("--spec-draft-lm-head needs"), "{e}");
     }
-    assert!(Cli::try_parse_from(["legion", "serve", "--spec-draft-lm-head", "q8_0"]).is_err());
+    assert!(crate::cli::try_parse(["legion", "serve", "--spec-draft-lm-head", "q8_0"]).is_err());
 }
 
 #[test]
@@ -421,7 +453,7 @@ fn spec_draft_batched_attn_flag() {
 
 fn serve_args(argv: &[&str]) -> Box<ServeArgs> {
     let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-    match Cli::try_parse_from(argv).unwrap().command {
+    match crate::cli::try_parse(argv).unwrap().command {
         Command::Serve(args) => args,
         _ => unreachable!("the parser returned a command other than serve"),
     }
@@ -447,23 +479,23 @@ fn numa_flag() {
         NumaMode::Nodes(vec![0, 8])
     );
     let argv = ["legion", "serve", "--numa", "eight"];
-    assert!(Cli::try_parse_from(argv).is_err());
+    assert!(crate::cli::try_parse(argv).is_err());
     // The mock engine and the CPU bind nothing (no GPUs to follow).
-    assert!(bind_numa(&serve_args(&[])).unwrap().is_none());
-    let cpu = serve_args(&["--model", "m.gguf", "--numa", "0"]);
-    assert!(bind_numa(&cpu).unwrap().is_none());
+    assert!(bind_numa(&mut serve_args(&[])).unwrap().is_none());
+    let mut cpu = serve_args(&["--model", "m.gguf", "--device", "cpu", "--numa", "0"]);
+    assert!(bind_numa(&mut cpu).unwrap().is_none());
 }
 
 #[test]
 fn glm_parallel_decode_runs_without_cuda_graphs() {
-    let args = serve_args(&[
+    let mut args = serve_args(&[
         "--model",
         "m.gguf",
         "--device",
         "cpu",
         "--glm-parallel-decode",
     ]);
-    assert!(bind_numa(&args).unwrap().is_none());
+    assert!(bind_numa(&mut args).unwrap().is_none());
     assert!(std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some());
     assert!(std::env::var_os("CUDA_MODULE_LOADING").is_some());
 }
@@ -588,8 +620,8 @@ fn tp_replicas_flag() {
     );
     let err = serve_args(&["--tp-replicas", "2"]).engine.model.replicas();
     assert!(err.unwrap_err().to_string().contains("--tp 2"));
-    assert!(Cli::try_parse_from(["legion", "serve", "--tp-replicas", "0"]).is_err());
-    assert!(Cli::try_parse_from(["legion", "serve", "--tp-replicas", "many"]).is_err());
+    assert!(crate::cli::try_parse(["legion", "serve", "--tp-replicas", "0"]).is_err());
+    assert!(crate::cli::try_parse(["legion", "serve", "--tp-replicas", "many"]).is_err());
 }
 
 #[test]
@@ -605,9 +637,9 @@ fn replica_node_needs_one_node() {
 #[test]
 fn pair_tp_flag() {
     assert!(!serve_args(&[]).engine.model.pair_tp, "off by default");
-    let args = serve_args(&["--model", "m.gguf", "--device", "cpu", "--pair-tp"]);
+    let mut args = serve_args(&["--model", "m.gguf", "--device", "cpu", "--pair-tp"]);
     assert!(args.engine.model.pair_tp);
-    assert!(bind_numa(&args).unwrap().is_none());
+    assert!(bind_numa(&mut args).unwrap().is_none());
     assert!(std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some());
 }
 
@@ -653,17 +685,19 @@ fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
     use clap::{CommandFactory, FromArgMatches};
 
     let check = |argv: &[&str]| {
-        let command = Cli::command().mut_subcommand("serve", |c| {
-            c.mut_arg("spec_draft_temperature", |a| a.env(None::<&str>))
-        });
-        let matches = command
-            .try_get_matches_from(["legion", "serve"].into_iter().chain(argv.iter().copied()))
-            .unwrap();
-        let Command::Serve(a) = Cli::from_arg_matches(&matches).unwrap().command else {
-            unreachable!()
-        };
-        a.engine
-            .check_deterministic(&a.engine.model.served_switches())
+        crate::cli::on_big_stack(|| {
+            let command = Cli::command().mut_subcommand("serve", |c| {
+                c.mut_arg("spec_draft_temperature", |a| a.env(None::<&str>))
+            });
+            let matches = command
+                .try_get_matches_from(["legion", "serve"].into_iter().chain(argv.iter().copied()))
+                .unwrap();
+            let Command::Serve(a) = Cli::from_arg_matches(&matches).unwrap().command else {
+                unreachable!()
+            };
+            a.engine
+                .check_deterministic(&a.engine.model.served_switches())
+        })
     };
     for args in [
         vec!["--spec-draft-temperature", "0.75"],
@@ -724,7 +758,7 @@ fn deterministic_gather_flag() {
         None
     );
     // It needs --deterministic.
-    assert!(Cli::try_parse_from(["legion", "serve", "--deterministic-gather-ms", "20"]).is_err());
+    assert!(crate::cli::try_parse(["legion", "serve", "--deterministic-gather-ms", "20"]).is_err());
 }
 
 #[test]
@@ -745,7 +779,7 @@ fn admit_gather_flag() {
     );
     // --deterministic gathers its waves itself.
     assert!(
-        Cli::try_parse_from([
+        crate::cli::try_parse([
             "legion",
             "serve",
             "--deterministic",
@@ -803,7 +837,7 @@ fn registry_flags() {
         ],
     ] {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad:?}");
     }
 }
 
@@ -815,7 +849,7 @@ fn stage_graphs_flag() {
             .into_iter()
             .chain(flags.iter().copied())
             .collect();
-        let args = serve_args(&argv);
+        let mut args = serve_args(&argv);
         assert!(args.engine.model.stage_graphs(), "{flags:?}");
         assert_eq!(
             args.engine.model.served_switches().stage_graphs,
@@ -823,7 +857,7 @@ fn stage_graphs_flag() {
             "{flags:?}"
         );
         // ggml's own CUDA graphs go off for them.
-        assert!(bind_numa(&args).unwrap().is_none());
+        assert!(bind_numa(&mut args).unwrap().is_none());
         assert!(std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some());
     }
     assert!(serve_args(&[]).engine.model.stage_graphs());
@@ -835,7 +869,7 @@ fn stage_graphs_flag() {
     assert_eq!(s.stage_graphs, None);
     assert_eq!(s.hc_fuse, Some(true));
     let argv = ["legion", "serve", "--stage-graphs", "--no-stage-graphs"];
-    assert!(Cli::try_parse_from(argv).is_err(), "the two conflict");
+    assert!(crate::cli::try_parse(argv).is_err(), "the two conflict");
     // Not with tensor parallelism or the spinning exchanges, given or not.
     for extra in [
         &["--pair-tp"][..],
@@ -874,7 +908,7 @@ fn prefix_debug_flags_default_off() {
 fn uma_free_gib_flag() {
     let parse = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-        Cli::try_parse_from(argv).map(|c| match c.command {
+        crate::cli::try_parse(argv).map(|c| match c.command {
             Command::Serve(args) => args.engine.uma_free_gib,
             _ => unreachable!("the parser returned a command other than serve"),
         })
@@ -897,7 +931,7 @@ fn uma_free_gib_flag() {
 
 fn ngram(argv: &[&str]) -> anyhow::Result<lookup_table::TableOptions> {
     let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-    match Cli::try_parse_from(argv).unwrap().command {
+    match crate::cli::try_parse(argv).unwrap().command {
         Command::Serve(args) => args.engine.model.ngram_options(),
         _ => unreachable!("the parser returned a command other than serve"),
     }
@@ -958,7 +992,7 @@ fn ngram_ram_flag() {
     // Not sizes.
     for bad in ["0", "0G", "-1G", "0%", "101%", "8X", "lots"] {
         let argv = ["legion", "serve", "--ngram-ram", bad];
-        assert!(Cli::try_parse_from(argv).is_err(), "{bad}");
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
     }
 }
 
@@ -966,7 +1000,7 @@ fn ngram_ram_flag() {
 fn tu_attn_ffma_flag() {
     let model = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-        match Cli::try_parse_from(argv).unwrap().command {
+        match crate::cli::try_parse(argv).unwrap().command {
             Command::Serve(args) => args.engine.model.tu_attn_ffma,
             _ => unreachable!("the parser returned a command other than serve"),
         }
@@ -982,7 +1016,7 @@ fn tu_attn_ffma_flag() {
 fn paged_quant_decode_flag() {
     let model = |argv: &[&str]| {
         let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
-        match Cli::try_parse_from(argv).unwrap().command {
+        match crate::cli::try_parse(argv).unwrap().command {
             Command::Serve(args) => args.engine.model.paged_quant_decode,
             _ => unreachable!("the parser returned a command other than serve"),
         }

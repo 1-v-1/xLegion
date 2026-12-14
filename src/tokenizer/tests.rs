@@ -156,3 +156,43 @@ fn deepseek3_pre_tokens() {
         assert_eq!(split(text), want, "{text:?}");
     }
 }
+
+/// The `kimi-k2` pre-tokenizer (Kimi-K3's tiktoken split): Han runs apart from the letters
+/// around them, case runs split, digits by three.
+#[test]
+fn kimi_pre_tokens() {
+    let (re, ignore_merges) = pre_regex("kimi-k2").unwrap();
+    assert!(!ignore_merges);
+    let re = Regex::new(re).unwrap();
+    let split = |t: &str| -> Vec<String> {
+        re.find_iter(t)
+            .map(|m| m.unwrap().as_str().to_string())
+            .collect()
+    };
+    assert_eq!(
+        split("Hello WORLDwide, it's 12345 cases.\n\nOK"),
+        [
+            "Hello",
+            " WORLDwide",
+            ",",
+            " it's",
+            " ",
+            "123",
+            "45",
+            " cases",
+            ".\n\n",
+            "OK"
+        ]
+    );
+    assert_eq!(split("abc中文def"), ["abc", "中文", "def"]);
+    assert_eq!(split("CamelCase"), ["Camel", "Case"]);
+}
+
+/// Qwen4's pre-tokenizer is Qwen3.5's regex with llama.cpp's `ignore_merges` (an in-vocabulary
+/// pre-token is one token, whatever its merges would make).
+#[test]
+fn qwen4_pre_tokenizer() {
+    assert_eq!(pre_regex("qwen4"), Some((RE_QWEN35, true)));
+    assert_eq!(pre_regex("qwen35"), Some((RE_QWEN35, false)));
+    assert!(pre_splits("qwen4").is_empty());
+}

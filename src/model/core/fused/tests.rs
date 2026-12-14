@@ -274,6 +274,38 @@ fn cuda_router_matches_cpu() {
     }
 }
 
+/// Router ids of `n` all-NaN logits rows of `n_expert` experts on the GPU: the first `k`
+/// experts, never INT_MAX (#1266: the expert matmuls index with them).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_router_on_nan_logits_picks_valid_experts() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (n_expert, k, n) in [(512, 10, 9), (64, 8, 5), (33, 1, 3)] {
+        let ctx = Context::new(32, 32);
+        let logits = ctx.new_tensor(types::F32, &[n_expert, n]).as_input();
+        let (ids, w) = router(&ctx, logits, k);
+        let (ids, w) = (ids.as_output(), w.as_output());
+        let mut graph = ctx.new_graph(32);
+        graph.expand(ids);
+        graph.expand(w);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        logits.set_f32(&vec![f32::NAN; (n_expert * n) as usize]);
+        gpu.compute(&graph).unwrap();
+        let ids: Vec<i32> = (ids.bytes().chunks(4))
+            .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
+            .collect();
+        let want: Vec<i32> = (0..n).flat_map(|_| 0..k as i32).collect();
+        assert_eq!(ids, want, "{n_expert} experts, top {k}");
+    }
+}
+
 /// `delta_prep` and ggml's chain (l2 norms, `sigmoid`, `add`, `softplus`, `mul`) on `backend`,
 /// with the replay stores: per output (q, k, g, beta), the op's and the chain's values, then
 /// per store (q, k, v, g, beta) what the op wrote and what the chain's value is.

@@ -9,7 +9,7 @@ use futures::StreamExt;
 use legion::engine::lm::{DeviceChoice, LmConfig, LmEngine};
 use legion::engine::{Engine, FinishReason, GenerateRequest, Prompt, SamplingParams, TokenEvent};
 use legion::model::qwen35::tiny::{self, TinyConfig};
-use legion::spec::dflash::tiny::{self as tiny_draft, HfDtype, TinyDraft};
+use legion::spec::dflash::tiny::{self as tiny_draft, HfDtype, TINY_V2, TinyDraft};
 use legion::spec::{SpecConfig, SpecCounters, SpecKind};
 use tokio_util::sync::CancellationToken;
 
@@ -202,6 +202,40 @@ async fn sampled_dflash_drafts_use_exact_rejection() {
         assert!(r.tokens > 0);
     }
     assert!(totals(&replies).drafted > 0);
+}
+
+/// qwen4exp (#1373): a DFlash 2 drafter reads the next layer's block input (the attention
+/// mixer's output, here after the per-layer embedding) for layer 0 and the final mixer's
+/// output for the last layer; greedy output stays bit-identical to plain decoding.
+#[tokio::test(flavor = "multi_thread")]
+async fn greedy_dflash2_on_qwen4exp_matches_plain_decoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("tiny-qwen4exp.gguf");
+    legion::model::qwen4::tiny::write(&target, None, 5).unwrap();
+    let draft = dir.path().join("dflash2.gguf");
+    let c = TinyDraft {
+        v2: Some(TINY_V2),
+        target_layers: vec![0, legion::model::qwen4::tiny::N_LAYER - 1],
+        ..Default::default()
+    };
+    tiny_draft::write_gguf(&draft, &c).unwrap();
+    let plain = run_all(&engine(&target, SpecConfig::default()), greedy()).await;
+    assert!(plain.iter().any(|r| r.tokens > 10), "{plain:?}");
+    let e = engine(&target, dflash(&draft));
+    for round in 0..2 {
+        let replies = run_all(&e, greedy()).await;
+        for (i, (a, b)) in plain.iter().zip(&replies).enumerate() {
+            assert_eq!(
+                (&a.text, a.reason, a.tokens),
+                (&b.text, b.reason, b.tokens),
+                "round {round}: prompt {i} differs"
+            );
+        }
+        assert!(
+            totals(&replies).drafted > 0,
+            "round {round}: nothing drafted"
+        );
+    }
 }
 
 #[test]

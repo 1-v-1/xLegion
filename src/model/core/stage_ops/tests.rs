@@ -84,6 +84,8 @@ fn decode_matmuls_are_listed() {
         "q_small_m_quantize",
         "q_small_m",
         "q4k_mv",
+        "hc_mv1_down",
+        "hc_mv1_up_mix",
         "l2_prefetch",
         "l2_join",
         "side_join",

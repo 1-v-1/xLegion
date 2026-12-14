@@ -37,6 +37,14 @@ pub(crate) const PURE: &[&str] = &[
     // The speed projection's node (`--speed-projection`): one kernel; its device tables are
     // uploaded at graph-build time, so the launch reads pointers that never move.
     "cvec_project",
+    // The combine and the grouped norm of decode steps in one kernel (#1375).
+    "hc_combine_rms",
+    // The inject matmul of decode steps (`--hc-inject-mv`, #1375): one kernel.
+    "hc_inject_mv",
+    // One-token Q8_0 mixer matvecs on a GB10 (#1228): one kernel each, picked by the node's
+    // shapes and parameters. Left out, each cut a decode step's capture (C=1 3% slower).
+    "hc_mv1_down",
+    "hc_mv1_up_mix",
     "ple_gate",
     "ple_conv",
     "qsa_pool_mask",
@@ -45,6 +53,7 @@ pub(crate) const PURE: &[&str] = &[
     "qsa_select_all",
     "qsa_scores",
     "qsa_scores_exact",
+    "qsa_scores_dec",
     "qsa_topk",
     "qsa_attn",
     // The shared blocks: gated DeltaNet, the fused norms and gates, the MoE router and tail.

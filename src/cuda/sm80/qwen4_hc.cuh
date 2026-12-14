@@ -135,6 +135,37 @@ __global__ void __launch_bounds__(DOWN_THREADS) down_g(const legion_hc_mix p, co
     ggml_cuda_pdl_lc();
     const int K    = p.hc * p.n_embd;
     const int warp = threadIdx.x / WARP_SIZE, lane = threadIdx.x % WARP_SIZE;
+    if ((int) blockIdx.x < n_inj && p.inject_q8) {
+        // Q8_0 inject rows (#1228): the row against token t's xn as Q8_1, ggml's Q8_0 dot
+        // products over the CTA's units as `down`'s rows split them, then block_sum.
+        const int h = blockIdx.x / p.n, t = blockIdx.x % p.n;
+        constexpr int VDR = VDR_Q8_0_Q8_1_MMVQ, lanes_per_block = QI8_0 / VDR;
+        const char * w     = (const char *) p.inject_w + h * p.inject_nb1;
+        const int    bytes = K / QK8_0 * (int) sizeof(block_q8_0);
+        for (int o = threadIdx.x * 128; o < bytes; o += DOWN_THREADS * 128) {
+            asm volatile("prefetch.global.L2 [%0];" : : "l"(w + o));
+        }
+        ggml_cuda_pdl_sync();
+        float s = 0.0f;
+        for (int c = threadIdx.x; c < K / QK8_0 * lanes_per_block; c += DOWN_THREADS) {
+            const int kbx = c / lanes_per_block;
+            s += vec_dot_q8_0_q8_1(w, &p.xq[(int64_t) t * (K / QK8_1) + kbx], kbx, VDR * (c % lanes_per_block));
+        }
+        s            = warp_reduce_sum(s);
+        float * ired = &red[0][0];
+        if (lane == 0) {
+            ired[warp] = s;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = lane < DOWN_THREADS / WARP_SIZE ? ired[lane] : 0.0f;
+            v       = warp_reduce_sum(v);
+            if (lane == 0) {
+                p.inject[t * p.hc + h] = v;
+            }
+        }
+        return;
+    }
     if ((int) blockIdx.x < n_inj) {
         const int h = blockIdx.x / p.n, t = blockIdx.x % p.n;
         const float * w  = (const float *) ((const char *) p.inject_w + h * p.inject_nb1);

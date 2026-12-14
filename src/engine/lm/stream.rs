@@ -43,10 +43,16 @@ pub(super) struct TextSpec {
     pub(super) tools: Option<Box<dyn ToolParser>>,
     pub(super) stop: StopMatcher,
     pub(super) logprobs: Option<u32>,
-    /// Control tokens the detokenizer prints for the parsers ([`ChatFormat::shown`]).
+    /// Control tokens the detokenizer prints for the parsers ([`ChatFormat::shown_for`]).
     ///
-    /// [`ChatFormat::shown`]: super::chat_format::ChatFormat::shown
+    /// [`ChatFormat::shown_for`]: super::chat_format::ChatFormat::shown_for
     pub(super) shown: Vec<u32>,
+    /// The `<think>` and `</think>` tokens of a reply whose reasoning parser reads them
+    /// ([`ChatFormat::think_tags`]): a control-token one that would not open or close the
+    /// reasoning stays hidden, as the detokenizer hides control tokens.
+    ///
+    /// [`ChatFormat::think_tags`]: super::chat_format::ChatFormat::think_tags
+    pub(super) think_tags: Option<(u32, u32)>,
     pub(super) out: UnboundedSender<TokenEvent>,
 }
 
@@ -56,6 +62,8 @@ pub(super) struct TextState<'t> {
     tokenizer: &'t Tokenizer,
     detok: DecodeStream<'t>,
     reasoning: Option<ReasoningParser>,
+    /// [`TextSpec::think_tags`].
+    think_tags: Option<(u32, u32)>,
     /// No content sent yet, and its leading whitespace is dropped ([`TextSpec::trim_content`]).
     trim_content: bool,
     tools: Option<Box<dyn ToolParser>>,
@@ -82,6 +90,7 @@ impl<'t> TextState<'t> {
             tokenizer,
             detok: tokenizer.decode_stream().show(&spec.shown),
             reasoning: spec.reasoning,
+            think_tags: spec.think_tags,
             trim_content: spec.trim_content,
             tools: spec.tools,
             stop: spec.stop,
@@ -100,7 +109,11 @@ impl<'t> TextState<'t> {
         raw: Option<Vec<f32>>,
         checking: bool,
     ) -> Option<String> {
-        let piece = self.detok.push(token);
+        let piece = if self.stray_think_tag(token) {
+            String::new()
+        } else {
+            self.detok.push(token)
+        };
         let mut visible = String::new();
         for ev in self.parse(&piece) {
             match ev {
@@ -130,6 +143,16 @@ impl<'t> TextState<'t> {
     }
 
     /// Model text through the reasoning and tool-call parsers.
+    /// Whether `token` is a control-token `<think>` inside the reasoning or `</think>` outside
+    /// it: hidden, as the detokenizer hides control tokens ([`TextSpec::think_tags`]).
+    fn stray_think_tag(&self, token: u32) -> bool {
+        let (Some((open, close)), Some(r)) = (self.think_tags, &self.reasoning) else {
+            return false;
+        };
+        let inside = r.inside();
+        ((token == open && inside) || (token == close && !inside)) && self.tokenizer.hides(token)
+    }
+
     fn parse(&mut self, piece: &str) -> Vec<TokenEvent> {
         let events = match &mut self.reasoning {
             Some(r) => r.push(piece),

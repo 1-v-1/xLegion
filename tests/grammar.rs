@@ -404,7 +404,7 @@ fn utf8_split_across_tokens_stays_valid() {
 
 /// Reports mask timings; run with `cargo test --release grammar_timing -- --ignored --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "a timing, not a check"]
 fn grammar_timing() {
     let tok = tokenizer();
     println!("vocab {}", tok.vocab_size());

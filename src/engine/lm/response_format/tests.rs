@@ -40,7 +40,8 @@ fn json_overrides_thinking_and_template_kwargs() {
 /// completion or another architecture, the content is as the model writes it.
 #[test]
 fn thinking_off_trims_the_qwen_reply_content() {
-    let qwen = engine(Some("qwen35"));
+    let think = think_vocab();
+    let qwen = engine_over(Some("qwen35"), think.clone());
     let mut req = request();
     // JSON: thinking off.
     assert!(qwen.prompt(&req).unwrap().1.trim_content);
@@ -60,7 +61,11 @@ fn thinking_off_trims_the_qwen_reply_content() {
     req.prompt = request().prompt;
     for arch in [None, Some("nemotron_h")] {
         assert!(
-            !engine(arch).prompt(&req).unwrap().1.trim_content,
+            !engine_over(arch, think.clone())
+                .prompt(&req)
+                .unwrap()
+                .1
+                .trim_content,
             "{arch:?}"
         );
     }
@@ -89,12 +94,43 @@ fn request() -> GenerateRequest {
     }
 }
 
-/// An engine over the Qwen3.5 vocabulary whose template opens or closes a think block, with
-/// the chat format of architecture `arch`.
+/// An engine over the Qwen3.5 test vocabulary whose template opens or closes a think block,
+/// with the chat format of architecture `arch`.
 fn engine(arch: Option<&str>) -> LmEngine {
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ggml-vocab-qwen35.gguf");
-    let tokenizer = Arc::new(Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap());
+    engine_over(
+        arch,
+        Arc::new(Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap()),
+    )
+}
+
+/// The test vocabulary with `<think>` and `</think>` in its last two (padding) slots. The
+/// fixture is a Qwen2 vocabulary without them, so a chat format over it has no reasoning at
+/// all (and nothing to trim after).
+fn think_vocab() -> Arc<Tokenizer> {
+    use crate::gguf::{GgufWriter, Value as GgufValue};
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ggml-vocab-qwen35.gguf");
+    let mut writer = GgufWriter::new();
+    for (key, mut value) in GgufFile::open(path).unwrap().metadata() {
+        if key == "tokenizer.ggml.tokens"
+            && let GgufValue::Array(tokens) = &mut value
+        {
+            let n = tokens.len();
+            tokens[n - 2] = GgufValue::String("<think>".into());
+            tokens[n - 1] = GgufValue::String("</think>".into());
+        }
+        writer.set(&key, &value).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("vocab.gguf");
+    writer.write(&out).unwrap();
+    Arc::new(Tokenizer::from_gguf(&GgufFile::open(out).unwrap()).unwrap())
+}
+
+/// [`engine`] over `tokenizer`.
+fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
     LmEngine {
         deterministic_waves: false,
         vision: None,

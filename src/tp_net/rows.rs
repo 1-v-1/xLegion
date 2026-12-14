@@ -11,7 +11,7 @@
 //!
 //! Rank 0 dials one such connection to every other rank after the control connection
 //! ([`super::dial_rows`]); each rank takes it on a thread of its own
-//! ([`super::ControlListener::accept_rows`]). Frames, little endian:
+//! ([`super::ControlListener::accept_side`]). Frames, little endian:
 //! - ask: `id: u64, urgent: u32, n: u32, rows: [u32; n]`;
 //! - answer: `id: u64, status: u32 (0 rows, 1 error), len: u64, bytes: [u8; len]` (the rows'
 //!   bytes in the order asked, or the error's text).

@@ -154,7 +154,8 @@ fn bad_loops_and_shapes_are_refused() {
 #[test]
 fn unknown_layouts_name_both_architectures() {
     assert!(crate::model::ARCHITECTURES.contains("inkling2_loop"));
-    assert!(crate::model::ARCHITECTURES.contains(", inkling2 "));
+    let list = crate::model::ARCHITECTURES;
+    assert!(list.contains(", inkling2 ") || list.contains(", inkling2,"));
 }
 
 /// The tiny model's weights by name, for [`reference`].

@@ -68,7 +68,9 @@ context, sequences, drafter, version), `engine` (requests by state, tokens, KV b
 and expert cache hits, speculative counts, model bytes by kind of step and by stage, step
 phases), `requests` (one row per request in flight), `latency` (TTFT and ITL p50/p95 over five
 minutes), `hw` (whether the hardware sampler runs, and why not), `gpus` (NVML per GPU with its
-link and memory gauges) and `network` (the tensor-parallel exchange between machines). Values a
+link and memory gauges; another rank's GPU has its `rank`), `network` (the tensor-parallel
+exchange between machines) and `ranks` (with tensor parallelism over machines: each rank's host
+and whether its sampler runs). Values a
 backend cannot report are `null`, never a made-up number. New fields can appear without a
 version bump; a changed meaning bumps it.
 
@@ -79,6 +81,22 @@ Nothing runs until someone asks. The first stats request (or `--tui`) starts an 
 per draft position); 60 s after the last stats request both stop again. Without a client the
 engine pays one relaxed atomic load per step (and the TP exchange one relaxed add per frame). `--hw-counters` keeps its own sampler, which the
 dashboard then shares. The sampler only queries NVML; it never touches the GPUs' streams.
+
+## Tensor parallelism over machines
+
+With `--tp-rank`/`--tp-peers` only rank 0 serves HTTP, so `legion top` and `--tui` run against
+rank 0, and they show every rank's GPUs (#1222). While a dashboard watches, rank 0 opens one
+small connection to each other rank on its `--tp-peers` port, next to the control connection
+the steps take; that rank starts the same NVML sampler and sends its GPUs' readings four times a
+second (a few hundred bytes of JSON a GPU), and stops its sampler when rank 0 hangs up (60 s
+after the last stats request). The steps never wait for it: the readings have their own
+connection and threads.
+
+Rank 0's GPUs come first, then TP net (titled `TP net r0-r1`), then the other ranks' GPUs,
+named `r1 GPU0 C2C` (`r1G0 C2C` when narrow); the GPU panel lists them as `1:0` and its title
+names every rank's host (`GPUs  r0 gb10-a  r1 gb10-b`, `n/a` for a rank that sends no
+readings). Legion's own bytes are counted by rank 0's engine, so another rank's links show only
+their hardware counters, and its memory dial needs GPM.
 
 ## Throughput and latency
 

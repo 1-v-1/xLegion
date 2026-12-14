@@ -398,3 +398,78 @@ fn gpu_fence_over_all_copies_ends_the_pass() {
     }
     io.finish(&mut backend);
 }
+
+/// Marks `t`'s buffer as a compute buffer (what the graph allocator makes graphs' inputs in).
+fn compute_usage(t: Tensor<'_>) {
+    // SAFETY: an allocated tensor's live buffer; the call sets its usage field.
+    unsafe {
+        ffi::ggml_backend_buffer_set_usage(
+            (*t.raw()).buffer,
+            ffi::ggml_backend_buffer_usage_GGML_BACKEND_BUFFER_USAGE_COMPUTE,
+        );
+    }
+}
+
+/// A meta device over CPUs has no pinned memory: its inputs keep the synchronous writes
+/// (#1131), and a write lands at once on every device.
+#[test]
+fn cpu_meta_keeps_plain_writes() {
+    use crate::ggml::meta::{Split, meta_device};
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let cpu = device_by_kind(DeviceKind::Cpu).unwrap();
+    let dev = meta_device(&[cpu, cpu], Box::new(|_: &str, _, _| Split::Mirrored)).unwrap();
+    let mut backend = dev.init().unwrap();
+    let ctx = Context::new(1, 0);
+    let a = ctx.new_tensor(types::I32, &[5]).named("a");
+    ctx.alloc_tensors(dev.buffer_type()).unwrap();
+    compute_usage(a);
+    assert!(!backend.queues_writes_of(a));
+    let mut io = PinnedIo::default();
+    io.begin(&mut backend, 1 << 20);
+    io.write_i32(&mut backend, a, &[1, 2, 3, 4, 5]);
+    assert_eq!(io.capacity(), 0);
+    assert_eq!(a.bytes(), as_bytes(&[1i32, 2, 3, 4, 5]));
+    io.finish(&mut backend);
+}
+
+/// On a meta device over a GPU (twice): a graph input in a compute buffer of the meta
+/// buffer type is written as queued copies once the pinned buffer has room (#1131); a view
+/// of it, or the same tensor in a weights buffer, keeps the synchronous write. Every device's
+/// copy holds the values after `finish`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_meta_queues_input_writes() {
+    use crate::ggml::meta::{Split, meta_device};
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU");
+    let dev = meta_device(&[gpu, gpu], Box::new(|_: &str, _, _| Split::Mirrored)).unwrap();
+    let mut backend = dev.init().unwrap();
+    let ctx = Context::new(3, 0);
+    let a = ctx.new_tensor(types::I32, &[1000]).named("a");
+    let b = ctx.new_tensor(types::F32, &[3000]).named("b");
+    ctx.alloc_tensors(dev.buffer_type()).unwrap();
+    // Still a weights buffer: not an input.
+    assert!(!backend.queues_writes_of(a));
+    compute_usage(a);
+    assert!(backend.queues_writes_of(a) && backend.queues_writes_of(b));
+    assert!(!backend.queues_copies_of(a), "reads stay synchronous");
+    let mut io = PinnedIo::default();
+    for round in 0..3 {
+        io.begin(&mut backend, 1 << 20);
+        let ints: Vec<i32> = (0..1000).map(|i| i * 7 - round).collect();
+        let floats: Vec<f32> = (0..3000).map(|i| i as f32 * 0.25 + round as f32).collect();
+        io.write_i32(&mut backend, a, &ints);
+        io.write_f32(&mut backend, b, &floats);
+        if round > 0 {
+            assert!(io.capacity() >= 4000 + 12000, "round {round}");
+        }
+        let ra = io.read(&mut backend, a);
+        assert!(!ra.is_queued());
+        io.finish(&mut backend);
+        assert_eq!(io.take_i32(ra), ints);
+        assert_eq!(b.bytes(), as_bytes(&floats));
+    }
+}

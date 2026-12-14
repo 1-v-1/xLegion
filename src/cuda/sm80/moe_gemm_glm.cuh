@@ -459,7 +459,11 @@ __device__ __forceinline__ uint32_t ld_h2(const __half * row, int64_t k) {
     return row ? __ldg((const unsigned int *) (row + k)) : 0u;
 }
 
-template <class W, Kind K, int NW, int DP, int SPAN, bool REG>
+// PF: each item's weight rows into L2 as one bulk prefetch per contiguous run when the warp takes
+// it up (sm_90+), so the item's later super-blocks find their lines in L2. ALN: SPAN even, the
+// super-blocks in pairs with the low bits of their slot offsets known (see below). Both change
+// only when bytes arrive and how the loop is scheduled, never a product or a sum: the same bits.
+template <class W, Kind K, int NW, int DP, int SPAN, bool REG, bool PF, bool ALN>
 __global__ void __launch_bounds__(GlmDec<W, NW, DP, SPAN, REG>::NT)
     gemm_glm_dec_kernel(const legion_moe_args p, int n_tiles) {
     using S = GlmDec<W, NW, DP, SPAN, REG>;
@@ -499,7 +503,18 @@ __global__ void __launch_bounds__(GlmDec<W, NW, DP, SPAN, REG>::NT)
         if (i_item < items) {
             int kt;
             const Tile t = group_of(p, (int) (i_item / groups), 1, kt);
-            src = wrow(t.slot, (int64_t) (i_item % groups) * 16 + lane % 16);
+            const int64_t grp = i_item % groups;
+            src = wrow(t.slot, grp * 16 + lane % 16);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            // PF: gate/up's 8 gate rows (lane 0) and 8 up rows (lane 1), down's 16 rows (lane 0)
+            if (PF && lane < (K == GU ? 2 : 1)) {
+                const uint8_t * a = K == GU ? (lane ? p.up : p.gate) + t.slot * p.gu_nb2 + grp * 8 * p.gu_nb1 :
+                                              p.down + t.slot * p.down_nb2 + grp * 16 * p.down_nb1;
+                const uint32_t n = (uint32_t) (K == GU ? 8 * p.gu_nb1 : 16 * p.down_nb1);
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(__cvta_generic_to_global(a)), "r"(n)
+                             : "memory");
+            }
+#endif
         }
     };
     // the next stage into ring slot i_q % DP (an empty group past the warp's last item): the
@@ -590,10 +605,8 @@ __global__ void __launch_bounds__(GlmDec<W, NW, DP, SPAN, REG>::NT)
             }
             issue();
             const unsigned char * ws = ring + (REG ? 0 : (q % DP) * S::STAGE);
-#pragma unroll 1
-            for (int R = R0; R < R0 + SPAN; R++) {
-                // super-block R at byte sh of the rows' slots
-                const int sh = ((R0 * W::SB) & 15) + (R - R0) * W::SB;
+            // super-block R at byte sh of the rows' slots
+            auto sblock = [&](const int R, const int sh) {
 #pragma unroll
                 for (int c = 0; c < S::SPW; c++) {
                     uint32_t bq[2][4][2];
@@ -622,6 +635,23 @@ __global__ void __launch_bounds__(GlmDec<W, NW, DP, SPAN, REG>::NT)
 #pragma unroll
                         for (int v = 0; v < 4; v++) tot[nb][v] += s[v];
                     }
+                }
+            };
+            if constexpr (ALN) {
+                // R0 and R - R0 even and SB = 2 mod 4, so sh = 0 mod 4 for even R - R0 and 2 mod 4
+                // for odd: the same values with their low bits visible to the compiler, so
+                // ld_u32_even's alignment tests fold and a super-block is one straight-line block
+                static_assert(SPAN % 2 == 0 && W::SB % 4 == 2, "ALN: super-block pairs of 2 mod 4 bytes");
+#pragma unroll 1
+                for (int R = R0; R < R0 + SPAN; R += 2) {
+                    const int sh = ((R0 * W::SB) & 15) + (R - R0) * W::SB;
+                    sblock(R, sh & ~3);
+                    sblock(R + 1, ((sh + W::SB) & ~3) | 2);
+                }
+            } else {
+#pragma unroll 1
+                for (int R = R0; R < R0 + SPAN; R++) {
+                    sblock(R, ((R0 * W::SB) & 15) + (R - R0) * W::SB);
                 }
             }
         }
@@ -681,14 +711,14 @@ __global__ void __launch_bounds__(GlmDec<W, NW, DP, SPAN, REG>::NT)
 // One launch over the plan's first n_tiles tiles, as many blocks as fit the device at once (or
 // fewer when there are fewer items); false when the device refuses the shared memory or the
 // step has more than MAX_TOK tokens (or the rows are not a whole number of stages).
-template <class W, Kind K, int NW, int DP, int SPAN, bool REG = false>
+template <class W, Kind K, int NW, int DP, int SPAN, bool REG = false, bool PF = false, bool ALN = false>
 bool glm_dec_launch(const legion_moe_args * a, unsigned n_tiles, void * stream) {
     using S = GlmDec<W, NW, DP, SPAN, REG>;
+    constexpr auto kern = gemm_glm_dec_kernel<W, K, NW, DP, SPAN, REG, PF, ALN>;
     static std::atomic<int8_t> smem[GGML_CUDA_MAX_DEVICES];
     static std::atomic<int> occ[GGML_CUDA_MAX_DEVICES];
     if (a->n_tok > S::MAX_TOK || (K == GU ? 2 * a->n_ff : a->n_embd) % 16 != 0 ||
-        (K == GU ? a->n_embd : a->n_ff) / 256 % SPAN != 0 ||
-        !legion_device::smem_opt_in(smem, gemm_glm_dec_kernel<W, K, NW, DP, SPAN, REG>, S::SMEM)) {
+        (K == GU ? a->n_embd : a->n_ff) / 256 % SPAN != 0 || !legion_device::smem_opt_in(smem, kern, S::SMEM)) {
         return false;
     }
     const int dev = legion_device::current();
@@ -697,9 +727,7 @@ bool glm_dec_launch(const legion_moe_args * a, unsigned n_tiles, void * stream) 
     }
     int per_sm = occ[dev].load(std::memory_order_relaxed);
     if (per_sm == 0) {
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, gemm_glm_dec_kernel<W, K, NW, DP, SPAN, REG>, S::NT,
-                                                          S::SMEM) != cudaSuccess ||
-            per_sm < 1) {
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kern, S::NT, S::SMEM) != cudaSuccess || per_sm < 1) {
             (void) cudaGetLastError();
             per_sm = 1;
         }
@@ -710,10 +738,10 @@ bool glm_dec_launch(const legion_moe_args * a, unsigned n_tiles, void * stream) 
     const int64_t fit = (int64_t) std::max(legion_device::sm_count(), 1) * per_sm;
     const unsigned blocks = (unsigned) std::max<int64_t>(1, std::min(want, fit));
     if (a->pdl) {
-        launch_pdl(gemm_glm_dec_kernel<W, K, NW, DP, SPAN, REG>, dim3(blocks), S::NT, S::SMEM, (cudaStream_t) stream, *a,
-                   (int) n_tiles);
+        launch_pdl(kern, dim3(blocks), S::NT, S::SMEM, (cudaStream_t) stream, *a, (int) n_tiles);
         return true;
     }
-    gemm_glm_dec_kernel<W, K, NW, DP, SPAN, REG><<<blocks, S::NT, S::SMEM, (cudaStream_t) stream>>>(*a, (int) n_tiles);
+    gemm_glm_dec_kernel<W, K, NW, DP, SPAN, REG, PF, ALN>
+        <<<blocks, S::NT, S::SMEM, (cudaStream_t) stream>>>(*a, (int) n_tiles);
     return true;
 }

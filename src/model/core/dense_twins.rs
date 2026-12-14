@@ -96,6 +96,13 @@ impl DenseTwins {
         }
     }
 
+    /// Whether the graph being built reads the copies ([`Self::step`]): the steps whose head
+    /// reads the output head's copy (`--head-fp8`, [`super::Model::head_twin`]). Not
+    /// [`Self::from_gguf`]'s bare state, which concerns the projections only.
+    pub(crate) fn reads_copies(&self) -> bool {
+        self.active.get()
+    }
+
     /// The tensor to read for `name` now: its copy's ([`copy_name`]) in the graph of a step
     /// that reads them, or always where the originals were left out ([`Self::from_gguf`]), else
     /// `None` (the tensor itself). A name the file has no copy of (the MTP layer's) is then

@@ -78,6 +78,19 @@ pub struct LinBenchArgs {
     /// separated.
     #[arg(long, value_delimiter = ',', default_values_t = [0u8, 1, 2])]
     kda_modes: Vec<u8>,
+    /// Time GLM-5.3-Flash Maya-S's routed experts at decode instead (#1144): one MoE layer
+    /// (IQ2_XXS gate/up, IQ2_S and IQ3_XXS down) at `--moe-tokens` on GLM's IQ2 kernels and on
+    /// the shared kernels, weights cold from memory, in GB/s of expert weights; prints a hash
+    /// of the GLM kernels' output bits (to compare builds) and fails when a value's bits differ
+    /// from the shared kernels'.
+    #[arg(long)]
+    moe: bool,
+    /// Tokens per decode step for `--moe` (1-16), comma separated.
+    #[arg(long, value_delimiter = ',', default_values_t = [1usize, 3, 12])]
+    moe_tokens: Vec<usize>,
+    /// Experts per layer for `--moe` (~7 MB each, at least 8: each token picks 8).
+    #[arg(long, default_value_t = 288, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(8..))]
+    moe_experts: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -103,6 +116,9 @@ pub fn run(args: LinBenchArgs) -> anyhow::Result<()> {
     }
     if args.kda {
         return kda(&mut gpu, &args);
+    }
+    if args.moe {
+        return moe(&mut gpu, &args);
     }
     println!(
         "{:<11} {:>6} {:>6} {:>6} {:>3} {:>6} {:>8} {:>9} {:>7} {:>8} {:>18}",
@@ -429,6 +445,44 @@ fn kda(gpu: &mut legion::ggml::Backend, args: &LinBenchArgs) -> anyhow::Result<(
     }
     if differ > 0 {
         anyhow::bail!("{differ} values differ from the first mode's bits");
+    }
+    Ok(())
+}
+
+/// `--moe`: [`legion::model::glm5next::ops::lin_bench::moe_ms`] per down type and token count.
+#[cfg(feature = "cuda")]
+fn moe(gpu: &mut legion::ggml::Backend, args: &LinBenchArgs) -> anyhow::Result<()> {
+    use legion::ggml::types;
+    use legion::model::glm5next::ops::lin_bench;
+    println!(
+        "{:<8} {:>6} {:>9} {:>7} {:>10} {:>7} {:>8} {:>18} {:>7}",
+        "down", "tokens", "MB/layer", "glm ms", "glm GB/s", "sh ms", "glm/sh", "glm bits", "differ"
+    );
+    let mut differ = 0;
+    for (name, down) in [("iq2_s", types::IQ2_S), ("iq3_xxs", types::IQ3_XXS)] {
+        for &n in &args.moe_tokens {
+            anyhow::ensure!(
+                (1..=16).contains(&n),
+                "--moe-tokens {n}: GLM's decode kernel takes 1-16 tokens"
+            );
+            let r = lin_bench::moe_ms(gpu, down, n, args.moe_experts, args.reps, args.rounds);
+            println!(
+                "{:<8} {:>6} {:>9.1} {:>7.4} {:>10.1} {:>7.4} {:>8.3} {:>18} {:>7}",
+                name,
+                n,
+                r.bytes / 1e6,
+                r.glm_ms,
+                r.bytes / r.glm_ms / 1e6,
+                r.shared_ms,
+                r.glm_ms / r.shared_ms,
+                format!("{:016x}", r.hash),
+                r.differ
+            );
+            differ += r.differ;
+        }
+    }
+    if differ > 0 {
+        anyhow::bail!("{differ} values differ from the shared kernels' bits");
     }
     Ok(())
 }

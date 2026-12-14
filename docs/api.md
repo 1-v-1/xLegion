@@ -146,8 +146,28 @@ leading whitespace is trimmed, as llama.cpp's chat parser does, streamed or not.
 | `response_format` | object | `text`, `json_object`, or `json_schema`; see [JSON output](#json-output). |
 | `echo` | boolean | Default `false`. |
 | `logprobs` | integer | Optional. |
+| `prompt_logprobs` | integer | Optional, 0-256, non-streaming only (extension). Scores the prompt's own tokens: see [Prompt log probabilities](#prompt-log-probabilities). |
+| `prompt_logprobs_last` | integer | Optional, 1-1024, default 1024 (extension). How many of the prompt's last tokens are scored. |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first. |
 | `user` | string | Optional. The client under `--fair-share user`. |
+
+### Prompt log probabilities
+
+With `prompt_logprobs: k` the choice carries `prompt_logprobs`: for each of the prompt's last
+`prompt_logprobs_last` tokens (the first prompt token is never scored) its position, token id, log probability
+given the prompt before it, and the `k` most likely `[token id, log probability]` pairs at that position. Use it
+for perplexity and KL-divergence checks (teacher-forced: the prompt is the reference text). The rows come from
+the same prompt steps that serve the request (same chunks and kernels); each scored position is a full logits
+row on the GPU, hence the 1024 cap. Positions served from the prefix cache ran no step and have no entry.
+
+```json
+"prompt_logprobs": {
+  "positions": [1021, 1022],
+  "token_ids": [279, 3283],
+  "token_logprobs": [-0.41, -2.7],
+  "top_logprobs": [[[279, -0.41], [264, -1.6]], [[1879, -0.6], [3283, -2.7]]]
+}
+```
 
 ### Example
 

@@ -433,11 +433,17 @@ pub(super) struct PostNormRebuilt16<'a> {
 }
 
 /// Whether [`hc_post_norm_rebuilt16`] (and [`hc_post_norm_rebuilt_xnb`]) takes `n` tokens of `e` values in `hc` streams with
-/// `n_inj` inject outputs: the CUDA kernel's (`hc_post_norm_v70_kernel`) qwen4exp shape, 4 x
-/// 2560 values and 4 outputs, and the scales' place in the node within its 32-bit offset.
+/// `n_inj` inject outputs: the CUDA kernel's (`hc_post_norm_v70_kernel`) shapes, 4 streams
+/// of [`REG_WIDTHS`] values and 4 outputs, and the scales' place in the node within its 32-bit
+/// offset.
 pub(super) fn rebuild16_fits(e: i64, hc: i64, n_inj: i64, n: i64) -> bool {
-    e == 2560 && hc == 4 && n_inj == 4 && rebuild_fits(e * hc, hc, n)
+    REG_WIDTHS.contains(&e) && hc == 4 && n_inj == 4 && rebuild_fits(e * hc, hc, n)
 }
+
+/// The stream widths the register kernels (`hc_post_norm_v70_kernel`,
+/// `hc_post_norm_fold_kernel`, `hc_reg_ps` in `src/cuda/fused.cu`) are built for: qwen4exp's
+/// 2560 (Qwen3.8-Flash-Next) and 2048 (Qwen4-35B-A3B, #1236), 10 and 8 values a thread.
+pub(crate) const REG_WIDTHS: [i64; 2] = [2560, 2048];
 
 /// Whether [`hc_post_norm_rebuilt_xnb`] takes this step for a reader that rebuilds `xn` with
 /// the register kernel's arithmetic: [`rebuild16_fits`], and not [`set_generic_post_norm`]
@@ -1001,8 +1007,8 @@ fn fold_code(f: FoldSum) -> i32 {
 
 /// Whether `node` is an unfolded [`hc_post_norm_rebuilt_xnb`] node a MoE tail may be folded
 /// into ([`fold_moe`]): F32 streams (or BF16 ones into BF16, [`set_hc_bf16`]), a BF16 down
-/// weight, and on CUDA (`cuda`) qwen4exp's 4 x
-/// 2560 streams with 4 inject outputs (the fold kernel's shape).
+/// weight, and on CUDA (`cuda`) 4 streams of [`REG_WIDTHS`] values with 4 inject outputs (the
+/// fold kernel's shapes).
 ///
 /// # Safety
 /// `node` is a valid tensor.
@@ -1029,7 +1035,7 @@ pub(crate) unsafe fn fold_target(node: *const ffi::ggml_tensor, cuda: bool) -> b
         let (res, w, down) = (&*n.src[0], &*n.src[4], &*n.src[5]);
         (res.type_ == types::F32 || (p[PARAM_STREAMS16] != 0 && res.type_ == types::BF16))
             && down.type_ == types::BF16
-            && (!cuda || (res.ne[0] == 2560 && res.ne[1] == 4 && w.ne[1] == 4))
+            && (!cuda || (REG_WIDTHS.contains(&res.ne[0]) && res.ne[1] == 4 && w.ne[1] == 4))
     }
 }
 

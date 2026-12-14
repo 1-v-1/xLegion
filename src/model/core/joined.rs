@@ -60,6 +60,20 @@ pub(super) const PAIRS: [(&str, &str); 3] = [
     ("ffn_gate_shexp.weight", "ffn_up_shexp.weight"),
 ];
 
+/// Pairs a GGUF file may store as one merged weight (`qwen4exp`'s `attn_qkv_gate`,
+/// `ssm_beta_alpha` and `hc_{attn,ffn}_down_inject`, which the loader opens as their two parts
+/// at the same bytes, `gguf::unmerge`), the first part first (#1228). Unlike [`PAIRS`] these
+/// join in any GGUF block type: decode steps of at most [`QUANT_MAX_TOKENS`] tokens run them on
+/// ggml-cuda's vector kernel (`mmvq`), which sums each output row on its own in an order set
+/// by the row length and the step's token count only, so each part comes out with the bits of
+/// its own matmul ([`takes_quant`]).
+pub(super) const MERGED: [(&str, &str); 4] = [
+    ("attn_qkv.weight", "attn_gate.weight"),
+    ("ssm_beta.weight", "ssm_alpha.weight"),
+    ("hc_attn_down.weight", "hc_attn_inject.weight"),
+    ("hc_ffn_down.weight", "hc_ffn_inject.weight"),
+];
+
 /// Longer runs of weights read as one matrix, in storage order: a gated DeltaNet layer's `z`
 /// gate projection (`attn_gate`, `[n_embd, n_v * head_v]`) followed by alpha and beta, which
 /// the NVFP4 checkpoints keep in BF16 back to back (#836). Prompt steps only
@@ -80,6 +94,10 @@ pub(super) const RUN_QKV: usize = 1;
 /// Most tokens a joined matmul takes: ggml-cuda's F32 vector kernel takes up to 3 tokens on
 /// every NVIDIA GPU (Volta, Ampere and later: 3; Turing: 4).
 pub(super) const MAX_TOKENS: i64 = 3;
+
+/// Most tokens a joined [`MERGED`] pair of quantized weights takes: ggml-cuda's
+/// `MMVQ_MAX_BATCH_SIZE`, up to which it runs quantized matmuls on its vector kernel.
+pub(crate) const QUANT_MAX_TOKENS: i64 = 8;
 
 /// [`prompt_min_tokens`]'s default: prompt chunks, well above the step sizes where cuBLAS
 /// splits K over CTAs (decode and verify steps, short prompt tails).
@@ -165,28 +183,63 @@ fn shapes_fit(a: Tensor<'_>, b: Tensor<'_>) -> bool {
     fits(a) && fits(b) && a.ty() == b.ty() && a.ne()[0] == b.ne()[0] && a.ne()[0] % 2 == 0
 }
 
-/// Whether `a` and `b` can be joined: [`shapes_fit`], in GPU memory that is not split over
-/// devices (`host`: host memory too, for tests), back to back in one buffer.
-pub(super) fn joinable(a: Tensor<'_>, b: Tensor<'_>, host: bool) -> bool {
+/// Whether `a` and `b` (stored in that order) have the shapes of a [`MERGED`] pair read as one
+/// matrix: rows of one GGUF block type (a row of whole blocks is a contiguous run of bytes)
+/// and the same length, at most 2-D, contiguous.
+fn quant_shapes_fit(a: Tensor<'_>, b: Tensor<'_>) -> bool {
+    let fits =
+        |t: Tensor<'_>| quant_type(t.ty()) && t.ne()[2] == 1 && t.ne()[3] == 1 && t.is_contiguous();
+    fits(a) && fits(b) && a.ty() == b.ty() && a.ne()[0] == b.ne()[0]
+}
+
+/// The GGUF block types a [`MERGED`] pair joins in (ggml-cuda's `mmvq` takes each).
+pub(super) fn quant_type(ty: ffi::ggml_type) -> bool {
+    matches!(
+        ty,
+        types::Q4_0
+            | types::Q5_1
+            | types::Q8_0
+            | types::Q2_K
+            | types::Q3_K
+            | types::Q4_K
+            | types::Q5_K
+            | types::Q6_K
+    )
+}
+
+/// Whether `a` and `b` can be joined: [`shapes_fit`] (`quant`, [`MERGED`] pairs:
+/// [`quant_shapes_fit`] instead), in GPU memory that is not split over devices (`host`: host
+/// memory too, for tests), back to back in one buffer.
+pub(super) fn joinable(a: Tensor<'_>, b: Tensor<'_>, host: bool, quant: bool) -> bool {
     let placed = |t: Tensor<'_>| (host || !t.is_host()) && !t.is_meta();
-    shapes_fit(a, b) && placed(a) && placed(b) && addr(a) + a.nbytes() == addr(b)
+    (if quant {
+        quant_shapes_fit(a, b)
+    } else {
+        shapes_fit(a, b)
+    }) && placed(a)
+        && placed(b)
+        && addr(a) + a.nbytes() == addr(b)
 }
 
 /// Whether the run `ts` (two or more, stored in that order) can be read as one matrix: each
 /// member [`joinable`] with the next.
-fn run_joinable(ts: &[Tensor<'_>], host: bool) -> bool {
-    ts.len() >= 2 && ts.windows(2).all(|w| joinable(w[0], w[1], host))
+fn run_joinable(ts: &[Tensor<'_>], host: bool, quant: bool) -> bool {
+    ts.len() >= 2 && ts.windows(2).all(|w| joinable(w[0], w[1], host, quant))
 }
 
 /// The members after the first of the pair or run that starts with `name`'s weight, named as
-/// `name` is (its layer's prefix): from [`PAIRS`] and [`RUNS`].
-fn rest_of(name: &str) -> Option<Vec<String>> {
-    let groups = PAIRS.iter().map(|(f, s)| vec![*f, *s]);
-    let mut groups = groups.chain(RUNS.iter().map(|r| r.to_vec()));
-    groups.find_map(|g| {
+/// `name` is (its layer's prefix), and whether it is a [`MERGED`] pair: from [`PAIRS`],
+/// [`RUNS`] and [`MERGED`].
+fn rest_of(name: &str) -> Option<(Vec<String>, bool)> {
+    let groups = PAIRS.iter().map(|(f, s)| (vec![*f, *s], false));
+    let groups = groups.chain(RUNS.iter().map(|r| (r.to_vec(), false)));
+    let mut groups = groups.chain(MERGED.iter().map(|(f, s)| (vec![*f, *s], true)));
+    groups.find_map(|(g, quant)| {
         let prefix = name.strip_suffix(g[0])?;
-        (prefix.is_empty() || prefix.ends_with('.'))
-            .then(|| g[1..].iter().map(|s| format!("{prefix}{s}")).collect())
+        (prefix.is_empty() || prefix.ends_with('.')).then(|| {
+            let rest = g[1..].iter().map(|s| format!("{prefix}{s}")).collect();
+            (rest, quant)
+        })
     })
 }
 
@@ -200,12 +253,12 @@ impl Joined {
     ) -> Option<Self> {
         let runs: Vec<Vec<Tensor<'w>>> = tensors
             .filter_map(|a| {
-                let rest = rest_of(&a.name())?;
+                let (rest, quant) = rest_of(&a.name())?;
                 let mut run = vec![a];
                 for name in &rest {
                     run.push(get(name)?);
                 }
-                run_joinable(&run, host).then_some(run)
+                run_joinable(&run, host, quant).then_some(run)
             })
             .collect();
         if runs.is_empty() {
@@ -249,9 +302,10 @@ impl Joined {
         let j = self.ctx.tensor(&joined_name(&first.name()))?;
         let same = addr(j) == addr(first)
             && ts.len() >= 2
-            && ts
-                .windows(2)
-                .all(|w| addr(w[0]) + w[0].nbytes() == addr(w[1]) && shapes_fit(w[0], w[1]))
+            && ts.windows(2).all(|w| {
+                addr(w[0]) + w[0].nbytes() == addr(w[1])
+                    && (shapes_fit(w[0], w[1]) || quant_shapes_fit(w[0], w[1]))
+            })
             && j.nbytes() == ts.iter().map(|t| t.nbytes()).sum::<usize>();
         same.then_some(j)
     }
@@ -263,6 +317,12 @@ pub(super) fn takes(n: i64) -> bool {
     ON.load(Ordering::Relaxed) && cfg!(feature = "cuda") && (1..=MAX_TOKENS).contains(&n)
 }
 
+/// Whether a step of `n` tokens reads joined [`MERGED`] pairs of quantized weights: switched
+/// on ([`set_joined_matmuls`]), on CUDA, at most [`QUANT_MAX_TOKENS`] tokens.
+pub(super) fn takes_quant(n: i64) -> bool {
+    ON.load(Ordering::Relaxed) && cfg!(feature = "cuda") && (1..=QUANT_MAX_TOKENS).contains(&n)
+}
+
 /// Whether a prompt step of `n` tokens reads joined BF16 pairs: on CUDA, at least
 /// [`prompt_min_tokens`] tokens (not 0).
 pub(super) fn takes_prompt(n: i64) -> bool {
@@ -271,11 +331,13 @@ pub(super) fn takes_prompt(n: i64) -> bool {
 }
 
 /// Which steps a joined tensor of type `ty` serves: F32 pairs small steps ([`takes`]), BF16
-/// pairs prompt steps ([`takes_prompt`]).
+/// pairs prompt steps ([`takes_prompt`]), quantized [`MERGED`] pairs decode steps
+/// ([`takes_quant`]).
 pub(super) fn serves(ty: ffi::ggml_type, n: i64) -> bool {
     match ty {
         types::F32 => takes(n),
         types::BF16 => takes_prompt(n),
+        ty if quant_type(ty) => takes_quant(n),
         _ => false,
     }
 }

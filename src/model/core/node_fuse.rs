@@ -11,8 +11,10 @@
 //! - A MoE layer's weighted expert sum that ggml-cuda runs unfused (the `mul` by the router
 //!   weights and an add per expert: ten kernels for ten experts) runs as one op that rounds the
 //!   same way ([`MOE_SUM_GATE`]), with the shared expert's gate (`sigmoid`, `mul`, `add`) added
-//!   in the same kernel where the inputs' memory allows. The sums ggml-cuda fuses stay its own.
-//! - The shared expert's gate behind a sum ggml-cuda fuses: one op instead of three kernels.
+//!   in the same kernel where the inputs' memory allows.
+//! - A sum ggml-cuda fuses and its shared expert's gate: one op in the fused sum's rounding (the
+//!   first product, then one FMA per expert) where the experts' rows are still there at the
+//!   gate's add (#1371); otherwise the gate alone, one op instead of three kernels.
 //! - Where qwen4exp's next hyper-connection norm (the rebuilt BF16-xn form of prompt steps on an
 //!   sm_80+ GPU) is the only reader of a MoE tail's output (the weighted sum and the shared
 //!   expert's gate), the norm makes those values itself from the tail's inputs, rounded as the
@@ -125,6 +127,8 @@ pub(crate) struct Counts {
     pub sum: usize,
     /// Gates alone (behind a sum ggml-cuda fuses, or one done alone).
     pub gate: usize,
+    /// Sums ggml-cuda fuses with their gate as one op in the fused sum's rounding (#1371).
+    pub fused_gate: usize,
     /// Expert id remaps.
     pub remap: usize,
     /// BF16 hyper-connection mixes writing their cast to BF16 themselves.
@@ -239,6 +243,7 @@ unsafe fn fuse(graph: *mut ffi::ggml_cgraph) {
             weighted_gate = c.weighted_gate,
             sum = c.sum,
             gate = c.gate,
+            fused_gate = c.fused_gate,
             remap = c.remap,
             mix_cast = c.mix_cast,
             mix_f32_skipped = c.mix_f32_skipped,
@@ -902,6 +907,37 @@ impl Graph {
             let sum_internal = adds[..adds.len() - 1]
                 .iter()
                 .all(|&i| self.only_read_by(self.nodes[i], &adds));
+            // A sum ggml-cuda fuses and its gate (#1371): one op at the gate's add in the fused
+            // sum's rounding (the first product, then one FMA per expert, as ggml-cuda's
+            // moe_weighted_reduction_f32), where the experts' rows are still there; the sum is
+            // no longer written and read back, and a launch per layer goes.
+            if fused
+                && sum_internal
+                && self.only_read_by(m, &adds)
+                && let Some(gt) = &gate
+                && self.only_read_by(last, &[gt.add])
+            {
+                let out = self.nodes[gt.add];
+                let mut skip = adds.clone();
+                skip.push(s.at);
+                skip.extend(&gt.chain);
+                let all = [
+                    (s.experts, false),
+                    (s.weights, false),
+                    (gt.sh, true),
+                    (gt.g, false),
+                ];
+                if self.may_read_at(gt.add, out, &all, &skip) {
+                    let srcs = [s.experts, s.weights, gt.sh, gt.g];
+                    make_external(out, &MOE_SUM_GATE, &srcs, &[1, 1, s.k as i32, 1]);
+                    for &i in &skip {
+                        (*self.nodes[i]).op = ffi::ggml_op_GGML_OP_NONE;
+                        self.none[i] = true;
+                    }
+                    c.fused_gate += 1;
+                    return;
+                }
+            }
             if !fused && sum_internal && self.only_read_by(m, &adds) {
                 if let Some(gt) = &gate {
                     let out = self.nodes[gt.add];

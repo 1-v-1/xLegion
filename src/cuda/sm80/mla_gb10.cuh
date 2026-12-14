@@ -70,7 +70,7 @@ __global__ void __launch_bounds__(MG_T, 1) mla_gb_kernel(const A a) {
     float * sq = (float *) (mla_sm + 2 * MG_KB);      // [MT_H][MG_QW]
     float * ss = sq + MT_H * MG_QW;                   // [MC][MT_H] scores, then weights
     float * sa = ss + MC * MT_H;                      // [MT_H] this chunk's alpha, [MT_H] 1 / sum
-    const int64_t h = a.ne[1], t = blockIdx.y, h0 = (int64_t) blockIdx.x * MT_H;
+    const int64_t h = a.ne[1], t = a.y0 + blockIdx.y, h0 = (int64_t) blockIdx.x * MT_H;
     const int64_t n_tok = a.params[0], block = a.params[2];
     const float scale = pf(a, 1);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;

@@ -301,15 +301,23 @@ fn replies_round_trip() {
         Reply::Hello {
             n_blocks: 10,
             router_miss: None,
+            router_cell: 0,
+        },
+        Reply::Hello {
+            n_blocks: 10,
+            router_miss: None,
+            router_cell: 4096,
         },
         Reply::Hello {
             n_blocks: 7,
             router_miss: Some("layer 30: the router has no BF16 copy".into()),
+            router_cell: 0,
         },
         // An empty reason is still a miss.
         Reply::Hello {
             n_blocks: 7,
             router_miss: Some(String::new()),
+            router_cell: 4096,
         },
         Reply::Done,
         Reply::Step {

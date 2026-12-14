@@ -16,7 +16,7 @@
 //! A router gets a copy only if every one of its values is exact in BF16 (the copy is checked
 //! value by value when it is made): a GGUF's F32 router that is not keeps the F32 reads. The
 //! copies live next to their routers (same buffer type), made at load before the caches are
-//! sized (or else the first time a step graph asks for one). On by default where an op takes them (CUDA, compute capability 9.0+);
+//! sized (or else the first time a step graph asks for one). On by default where an op takes them (CUDA, compute capability 8.9 or 9.0+);
 //! `legion serve --no-router-bf16` keeps the F32 reads.
 
 use std::collections::HashMap;

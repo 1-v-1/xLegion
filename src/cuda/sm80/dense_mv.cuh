@@ -597,6 +597,9 @@ __global__ void __launch_bounds__(MAX_THREADS) mmf(const legion_dense_mv p) {
             for (int pw = 0; pw < nw; ++pw) {
                 s += ld_cluster(buf + j * kiw + (pw % nwl) * R + i, pw / nwl);
             }
+            if (p.act != 0) {
+                s = legion_hc_lo_act(s, p.act_scale, p.act_bias);
+            }
             dst[j * dst_ld + i] = s;
         }
         // No CTA leaves (its shared memory) while another may still read it.
@@ -610,6 +613,9 @@ __global__ void __launch_bounds__(MAX_THREADS) mmf(const legion_dense_mv p) {
         float s = 0.0f;
         for (int pw = 0; pw < nw; ++pw) {
             s += buf[j * kiw + pw * R + i];
+        }
+        if (p.act != 0) {
+            s = legion_hc_lo_act(s, p.act_scale, p.act_bias);
         }
         dst[j * dst_ld + i] = s;
     }

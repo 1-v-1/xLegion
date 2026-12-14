@@ -472,6 +472,13 @@ impl Arch for Gemma4Params {
         true
     }
 
+    /// Under `--tp` on a meta device the assistant's passes and the target's steps take turns
+    /// every token; on one meta backend each run rebuilt its per-device subgraphs (~1.5 ms of
+    /// host time per verify step on two V100s, #1131).
+    fn mtp_own_backend(&self) -> bool {
+        true
+    }
+
     /// The assistant's sliding-window layers read the target's last sliding-window cache, its
     /// global one the last global cache (`gemma4/assistant.rs`).
     fn mtp_kv_layers(&self, hp: &Hparams) -> Vec<usize> {
