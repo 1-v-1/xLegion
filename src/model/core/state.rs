@@ -348,7 +348,19 @@ impl KvPool {
         let host_blocks = tier.map_or(0, |t| n_blocks.saturating_sub(t.hbm_blocks));
         // An alias needs the split buffer even with every block in VRAM.
         let tier = tier.filter(|t| host_blocks > 0 || t.alias.is_some());
-        let ctx = Context::new(4 * layers.len().max(1), 0);
+        // The slot region's tensors, counted up front: the context's memory pool is fixed at
+        // creation (`Context::new`'s first argument is the tensor budget), and every planned
+        // layer adds a K, a V (unless the layer keeps K only) and its map. The count is an
+        // upper bound — layers without a cache here and rings drop out below — and
+        // over-counting costs overhead bytes, nothing else.
+        let slot_tensors = slot.as_ref().map_or(0, |p| {
+            p.layers
+                .iter()
+                .filter(|&&il| layers.contains(&il) && !(ring.is_some() && hp.sliding_layer(il)))
+                .count()
+                * 3
+        });
+        let ctx = Context::new(4 * layers.len().max(1) + slot_tensors, 0);
         let mut host_tensors: Vec<CacheTensor> = Vec::new();
         let cells = (n_blocks.max(1) * KV_BLOCK) as i64;
         let idx_dim = hp.arch.index_dim();
