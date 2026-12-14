@@ -19,12 +19,21 @@ CELLS=${1:?cells file} BIN=${2:?bin} MODEL=${3:?model}
 IDLE_GIB=${KV_IDLE_GIB:-2.0}
 fails=0
 expect=""
+base=""
 while IFS= read -r line; do
     case $line in
       '# expect '*) expect=${line#'# expect '}; continue ;;
+      '# base '*) base=${line#'# base '}; continue ;;
       ''|'#'*) continue ;;
     esac
+    # A cell line is the subcommand and its own flags; `$BIN` and the shared
+    # `# base` flags (the long serve/bench preamble) are prepended here. A line
+    # that still carries `$BIN` is honoured too, for copy-paste from a shell.
     cmd=${line//\$BIN/$BIN}
+    case $cmd in
+      "$BIN "*) cmd=${cmd#"$BIN "} ;;
+    esac
+    if [ -n "$base" ]; then cmd="$BIN $base $cmd"; else cmd="$BIN $cmd"; fi
     cmd=${cmd//\$MODEL/$MODEL}
     echo "== $line"
     out=$({ eval "$cmd" ; } 2>&1)

@@ -1,22 +1,28 @@
-# One command line per cell; $BIN and $MODEL expand inside the line (string
-# substitution by the script, so quote the line however bash would). A cell may
-# carry its floors/ceilings on the line above: `# expect decode>=2800 host>=1`
-# (decode is the run's phase-line tok/s, host is the census's host-tier tokens).
+# One command line per cell; the shared preamble lives on ONE `# base` line and
+# is prepended to every cell (a cell line that still carries `$BIN` is honoured
+# too, for copy-paste). `$MODEL` expands inside the line. A cell may carry its
+# floors/ceilings on the line above: `# expect decode>=2800 host>=1`.
 # The script judges G1 (kind=6 == 0) and G4 (slots_idle_gib under KV_IDLE_GIB,
 # default 2.0) on every cell and the declared rules on its own; everything else
 # is printed for reading. Exit status 1 if any cell fails.
 #
 # Run it as:  scripts/kv_evidence.sh cells target/release/legion <MODEL GGUF>
 #
+# The base line below is the real serve preamble this rig runs under, minus
+# --port and --model (the bench subcommand takes neither; if a flag turns out
+# to be subcommand-specific, bench says so and it comes off the base for that
+# family of cells).
+# base --model $MODEL --device cuda --gpus 6 --max-seqs 50 --ctx-size 1000000 --prefix-cache-states 32 --spec mtp --spec-draft <MTP gguf> --spec-k 2 --qsa-attn-chain --qsa-scores-tc --ple-ops --long-dataflow --weights-fp16 load --weights-fp16-gates --long-pipeline-micro 3072 --hc-fuse --long-dataflow-peer --kv-cache-tokens 350000 --speed-projection on --kv-admission on-demand --kv-host-tokens 4194304 --kv-slot-cache 150000 --cache-type-k q8_0 --cache-type-v q8_0 --mtp-window 32768 --spec-pad-longest true --layer-split 7,14,21,28,36 --kv-slot-cache-auto
+#
 # G1's home cell - the 700K conversation shape, long prompt, real decode:
-$BIN bench --workload bandwidth --model $MODEL --prompt-tokens 700000 --gen-tokens 8 --concurrency 1 --kv-cache-tokens 350000 --kv-slot-cache 150000 --kv-slot-cache-auto
+bench --workload bandwidth --prompt-tokens 700000 --gen-tokens 8 --concurrency 1
 # G3's read: a spill cell must have host-tier tokens; G2's floor is this rig's
 # pre-refactor window-off decode as a commented baseline, kept above:
 #   pre-refactor, C=4: decode 99.58 (window off) / 49.52-53.10 (window on);
 #   200K single-shot prefill best 34.86 s (5738 tok/s), link 0.
 # expect host>=1
-$BIN bench --workload bandwidth --model $MODEL --prompt-tokens 20000 --gen-tokens 256 --concurrency 4 --kv-cache-tokens 350000 --kv-slot-cache 150000 --kv-slot-cache-auto
+bench --workload bandwidth --prompt-tokens 20000 --gen-tokens 256 --concurrency 4
 # expect decode>=90 host>=1
-$BIN bench --workload bandwidth --model $MODEL --prompt-tokens 20000 --gen-tokens 256 --concurrency 1 --kv-cache-tokens 350000 --kv-slot-cache 150000
+bench --workload bandwidth --prompt-tokens 20000 --gen-tokens 256 --concurrency 1 --kv-slot-cache 0
 # expect host>=1
-$BIN bench --workload bandwidth --model $MODEL --prompt-tokens 200000 --gen-tokens 1 --concurrency 1 --kv-cache-tokens 350000 --kv-slot-cache 150000 --kv-slot-cache-auto --kv-host-canonical
+bench --workload bandwidth --prompt-tokens 200000 --gen-tokens 1 --concurrency 1 --kv-host-canonical
