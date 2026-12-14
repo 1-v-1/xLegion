@@ -7025,6 +7025,9 @@ impl LmEngine {
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
         let worker = std::thread::Builder::new()
             .name("legion-qwen35".into())
+            // The main thread's size (`crate::cli`): a step of 16 new prompts over a meta
+            // device (`--tp 2`, Gemma 4 31B with MTP) overflowed the default 2 MiB (#1131).
+            .stack_size(64 << 20)
             .spawn(move || {
                 if !engine_cpus.is_empty() {
                     let _ = crate::hw::numa::pin_current_thread(&engine_cpus);
