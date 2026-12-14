@@ -28,8 +28,9 @@
 //!
 //! Taken where [`down_fits`]: CUDA, 1 to [`MAX_TOKENS`] tokens, Q8_0 weights in the memory of
 //! one GPU that is a GB10 (compute capability 12.1, ggml's GB10 mmvq table) or an RTX 40 (8.9,
-//! its generic table: 4 warps for one column; #1371), where they were measured (the weight's own
-//! device, [`on_taking_gpu`]). On by default there; `legion serve --hc-mv1-ggml` keeps ggml's
+//! its generic table: 4 warps for one column; #1371) or a V100 (7.0, ggml's Turing table, the
+//! generic one for Q8_0; 1 to [`VOLTA_MAX_TOKENS`] tokens, where ggml runs Q8_0 on mmvq; #1369),
+//! where they were measured (the weight's own device, [`on_taking_gpu`]). On by default there; `legion serve --hc-mv1-ggml` keeps ggml's
 //! matvecs ([`set_hc_mv1`]), and so does `--hc-chain-ggml`, which asks for ggml's scale and SiLU
 //! of the gate. The CPU
 //! implementations are references (dequantized weights, plain F32 sums).
@@ -90,10 +91,43 @@ const GB10_CC: i32 = 121;
 /// An RTX 40's (Ada, sm_89; #1371): ggml's generic mmvq table, 4 warps for one column.
 const ADA_CC: i32 = 89;
 
-/// Whether the ops run on compute capability `cc` by default: a GB10 and an RTX 40, where they
-/// were measured against ggml's bits.
+/// A V100's (Volta, sm_70; #1369): ggml's Turing mmvq table, whose Q8_0 warps and rows per CTA
+/// are the generic table's, and Q8_0 on mmvq up to [`VOLTA_MAX_TOKENS`] columns only.
+const VOLTA_CC: i32 = 70;
+
+/// Most columns ggml-cuda runs a Q8_0 matmul on mmvq on a V100 (`ggml_cuda_should_use_mmvq`:
+/// more go to MMQ, whose sums the ops do not have).
+pub const VOLTA_MAX_TOKENS: i64 = 3;
+
+/// Whether the ops run on compute capability `cc` by default: a GB10, an RTX 40 and a V100,
+/// where they were measured against ggml's bits.
 pub fn cc_takes(cc: i32) -> bool {
-    cc == GB10_CC || cc == ADA_CC
+    cc == GB10_CC || cc == ADA_CC || cc == VOLTA_CC
+}
+
+/// Most tokens a step the ops take on compute capability `cc`: as many as ggml-cuda runs a Q8_0
+/// matmul on mmvq there ([`VOLTA_MAX_TOKENS`] on a V100, else [`MAX_TOKENS`]).
+pub fn cc_max_tokens(cc: i32) -> i64 {
+    if cc == VOLTA_CC {
+        VOLTA_MAX_TOKENS
+    } else {
+        MAX_TOKENS
+    }
+}
+
+/// Whether the weight `w`'s GPU runs `n` columns on ggml's mmvq ([`cc_max_tokens`]).
+fn takes_cols(w: Tensor<'_>, n: i64) -> bool {
+    cols_by(
+        w.cuda_device(),
+        crate::hw::per_device::compute_capability,
+        n,
+    )
+}
+
+/// [`takes_cols`] of the device `dev` with the compute capabilities `cc_of` gives.
+fn cols_by(dev: Option<usize>, cc_of: impl FnOnce(usize) -> Option<i32>, n: i64) -> bool {
+    dev.and_then(cc_of)
+        .is_some_and(|cc| (1..=cc_max_tokens(cc)).contains(&n))
 }
 
 /// Whether graphs built from now on may take the ops (on by default).
@@ -227,7 +261,7 @@ pub fn down_fits(w: Tensor<'_>, rank: i64, xn: Tensor<'_>) -> bool {
 /// read them): `n` columns of `k` values. One column: the kernel holds a thread's K steps
 /// ([`MAX_STEPS`]); more: an even row count (ggml's two rows a CTA).
 pub fn down_fits_shape(w: Tensor<'_>, rank: i64, k: i64, n: i64) -> bool {
-    on_taking_gpu(w) && down_shape(w, rank, k, n, on_gb10(w))
+    on_taking_gpu(w) && takes_cols(w, n) && down_shape(w, rank, k, n, on_gb10(w))
 }
 
 /// [`down_fits_shape`] whatever GPU `w` is on: the warps of ggml's GB10 mmvq table (`gb10`)
@@ -268,6 +302,7 @@ pub fn up_mix_fits(up: Tensor<'_>, lo: Tensor<'_>, xn: Tensor<'_>, hc: i64) -> b
         && columns(lo, rank, false)
         && columns(xn, k, true)
         && q8_rows(up, rank)
+        && takes_cols(up, n)
         && up.ne()[1] == k
 }
 
