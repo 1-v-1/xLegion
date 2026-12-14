@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# The KV slot cache's acceptance runs (docs/kv-slot-cache.md §5), for the Linux box.
+#
+#   scripts/kv_slot_check.sh test     cargo test --lib qsa_slot + slot_cache
+#   scripts/kv_slot_check.sh build    scripts/build.sh ac922 (nvcc's first run over the kernels)
+#   scripts/kv_slot_check.sh log      serve with the cache on; print the startup log's
+#                                     slot-cache / host-tier lines (the VRAM accounting)
+#   scripts/kv_slot_check.sh greedy   determinism.py runs, cache off vs on, byte-compared
+#   scripts/kv_slot_check.sh ab       one 200K-prompt bandwidth run per arm: decode tok/s and
+#                                     the server's kv_slot counters, off vs on
+#
+# Environment: KV_SLOT_MODEL / KV_SLOT_DRAFT (the GGUFs; defaulted to the unsloth snapshot
+# layout), KV_SLOT_PORT (8090), KV_SLOT_TOKENS (98304), KV_SLOT_GREEDY (the determinism.py
+# steps, default "chat long:20000:64").
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+BIN=target/release/legion
+snap="$HOME/.cache/huggingface/hub/models--unsloth--Qwen3.8-Flash-Next-GGUF/snapshots"
+MODEL=${KV_SLOT_MODEL:-$(ls -d "$snap"/*/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf 2>/dev/null | head -1)}
+DRAFT=${KV_SLOT_DRAFT:-$(ls -d "$snap"/*/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf 2>/dev/null | head -1)}
+PORT=${KV_SLOT_PORT:-8090}
+SLOTS=${KV_SLOT_TOKENS:-98304}
+GREEDY=${KV_SLOT_GREEDY:-"chat long:20000:64"}
+
+need_model() {
+    [ -n "$MODEL" ] && [ -n "$DRAFT" ] || {
+        echo "set KV_SLOT_MODEL and KV_SLOT_DRAFT (the GGUFs)" >&2
+        exit 2
+    }
+}
+
+# The run that motivated the feature (6 V100s, layer split, MTP, long dataflow), minus the
+# knob under test and --deterministic (a greedy-run-only flag).
+flags=(--model "$MODEL" --port "$PORT" --device cuda --gpus 6
+    --max-seqs 16 --ctx-size 1000000
+    --prefix-cache-states 16 --spec mtp --spec-draft "$DRAFT" --spec-k 2
+    --qsa-attn-chain --qsa-scores-tc --ple-ops
+    --long-dataflow --weights-fp16 load --weights-fp16-gates
+    --long-pipeline-micro 3072 --hc-fuse --long-dataflow-peer
+    --kv-cache-tokens 131072 --speed-projection on --kv-admission on-demand
+    --kv-host-tokens 4194304
+    --cache-type-k q8_0 --cache-type-v q8_0 --mtp-window 32768)
+
+wait_port() {
+    for _ in $(seq 1 900); do
+        (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return 0
+        sleep 2
+    done
+    echo "the server did not come up on :$PORT" >&2
+    return 1
+}
+
+# serve_bg <log> <arm flags...>: the server in the background, its pid on stdout.
+serve_bg() {
+    local log=$1
+    shift
+    "$BIN" serve "${flags[@]}" "$@" >"$log" 2>&1 &
+    echo $!
+}
+
+stop() {
+    kill "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
+}
+
+case "${1:-help}" in
+test)
+    cargo test --lib qsa_slot
+    cargo test --lib slot_cache
+    ;;
+build)
+    scripts/build.sh ac922
+    ;;
+log)
+    need_model
+    "$BIN" serve "${flags[@]}" --kv-slot-cache "$SLOTS" >/tmp/kv_slot_log.txt 2>&1 &
+    pid=$!
+    for _ in $(seq 1 900); do
+        grep -qE "KV slot cache|cache fitted|host tier" /tmp/kv_slot_log.txt && break
+        sleep 2
+    done
+    sleep 5
+    stop "$pid"
+    grep -E "KV slot cache|host tier|cache fitted|slot_cache" /tmp/kv_slot_log.txt ||
+        tail -30 /tmp/kv_slot_log.txt
+    ;;
+greedy)
+    need_model
+    for arm in off on; do
+        if [ "$arm" = on ]; then armflag="--kv-slot-cache=$SLOTS"; else armflag="--kv-slot-cache=0"; fi
+        log=/tmp/kv_slot_greedy_$arm.log
+        pid=$(serve_bg "$log" --deterministic "$armflag")
+        wait_port
+        # shellcheck disable=SC2086  # the steps are words on purpose
+        python3 scripts/determinism.py run "http://127.0.0.1:$PORT" \
+            /tmp/kv_slot_greedy_$arm.json $GREEDY
+        stop "$pid"
+    done
+    python3 scripts/determinism.py compare \
+        /tmp/kv_slot_greedy_off.json /tmp/kv_slot_greedy_on.json
+    ;;
+ab)
+    need_model
+    for arm in off on; do
+        if [ "$arm" = on ]; then armflag="--kv-slot-cache=$SLOTS"; else armflag="--kv-slot-cache=0"; fi
+        log=/tmp/kv_slot_ab_$arm.log
+        pid=$(serve_bg "$log" "$armflag")
+        wait_port
+        echo "== $arm =="
+        "$BIN" bench --workload bandwidth --prompt-tokens 200000 --concurrency 4 \
+            --gen-tokens 256 --url "http://127.0.0.1:$PORT"
+        # The server stats line carries the counters (docs §4.9).
+        grep -o "kv_slot_[a-z]*=[0-9]*" "$log" | tail -8 || true
+        stop "$pid"
+    done
+    ;;
+*)
+    sed -n '2,14p' "$0"
+    ;;
+esac

@@ -334,6 +334,11 @@ statusline 一行未接（P5 候选）。判读口径：`misses / lookups` 是 m
 | P4 ✅ 代码已落（分支 `kv-slot-cache`；statusline 与 serving.md 条目留 P5） | resolve 核 stale/evicted 计数 + `SlotCounters` 读回 + `EngineStats`/replicas/`EngineSnap`/Prometheus 四 gauge 全链路 | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、计数断言进单测；**待 Linux 机**：`cargo test --lib qsa_slot`、`--kv-host-tokens` 单独 vs +slot cache 的 decode tok/s、miss 率、显存占用三件套 A/B |
 | P5（可选） | 懒写穿（读时校验代际、免 write-through）、钉尾块、auto 定容调优 | 以 P4 的 A/B 为基线逐项量 |
 
+Linux 机的一键验收：`scripts/kv_slot_check.sh <test|build|log|greedy|ab>`——
+test/build 对应上两行，log 打启动日志的显存账，greedy 用 `determinism.py`
+开/关逐字节对拍，ab 每臂一次 200K-prompt bandwidth 跑并抓服务端
+`kv_slot_*` 计数（模型与端口可用 `KV_SLOT_MODEL` / `KV_SLOT_PORT` 等覆盖）。
+
 ## 6. 正确性论证要点（review 清单）
 
 1. **权威单一**：任何时刻块的权威内容只在 `KvPool`（VRAM 段或 host 段）；slot 恒为
