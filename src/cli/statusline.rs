@@ -175,6 +175,7 @@ async fn run_periodic(engine: Arc<dyn Engine>, interval: Duration) {
             kv_slot_lookups = s.kv_slot_lookups,
             kv_slot_misses = s.kv_slot_misses,
             kv_slot_stale = s.kv_slot_stale,
+            kv_slot_hit_rate = kv_slot_hit_rate(s),
             expert_cache_hit_rate = expert_hit_rate(s),
             mtp_accepted_length = s.spec.mean_accepted_length(),
             "server stats"
@@ -278,6 +279,13 @@ fn mem_text(old: (u64, f64), now: (u64, f64), memory_gb_s: f64) -> Option<String
 fn expert_hit_rate(s: EngineStats) -> Option<f64> {
     let total = s.expert_cache_hits + s.expert_cache_misses;
     (total > 0).then(|| s.expert_cache_hits as f64 / total as f64)
+}
+
+/// The KV slot cache's share of the decode and verify steps' block lookups that the slots
+/// served without a load (docs/kv-slot-cache.md §4.9): `1 - misses / lookups`, `None` before
+/// the first lookup. A stale reload counts as a miss — it crossed the link like one.
+fn kv_slot_hit_rate(s: EngineStats) -> Option<f64> {
+    (s.kv_slot_lookups > 0).then(|| 1.0 - s.kv_slot_misses as f64 / s.kv_slot_lookups as f64)
 }
 
 fn rate(now: Instant, value: u64, before: Option<(Instant, u64)>) -> f64 {

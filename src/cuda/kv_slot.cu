@@ -18,7 +18,8 @@
 // Layouts (ggml order, dim 0 fastest):
 // - sel:   I32 [1 + cap, tokens]: each token's count, then its positions ascending, -1 ends
 // - table: I32 [table_width, n_seqs]: each sequence's block ids in order
-// - map:   I32 [1, n_blocks + 7 × n_slots + 16] (MapLayout's offsets; +1-biased pair)
+// - map:   I32 [1, 2 × n_blocks + 7 × n_slots + 16] (MapLayout's offsets; the block<->slot
+//          pair is +1-biased, and the per-block `blk_dirty` array follows `slot_of_block`)
 // - K, V:  the pools' and the slots' tensors, [row, cells], bytes per cell from nb[1];
 //          a block is 64 cells, so a block's bytes are 64 × nb[1] — always a multiple of 16
 
@@ -34,7 +35,7 @@ constexpr int RT = 1024;  // the resolve block (Strata's)
 struct legion_qsa_slot_resolve {
     // The residency map's arrays (all in `slot_map-{il}`, fixed addresses).
     int32_t *ctl;           // [0] epoch [1] hand [2] misses [3] overflow; u64 misses/lookups/
-                            // calls at [4]/[6]/[8]
+                            // calls/stale/evicted at [4]/[6]/[8]/[10]/[12]
     int32_t *slot_of_block; // [n_blocks]  block -> slot + 1, 0 not resident, CLAIMED mid-resolve
     int32_t *blk_dirty;     // [n_blocks]  the write-through dirty bit (docs §4.7-3)
     int32_t *slot_block;    // [n_slots]   slot -> block + 1, 0 free
