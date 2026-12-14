@@ -649,6 +649,22 @@ G3 的家从此也可硬判。
   的 `slots_idle_gib`。Ledger 现在存两个输入（slots / block_gib），`refresh_idle` 由
   三个喂入点里会动它的两个（poll_local、poll_lend 两侧）共 call——转换行从此永远带新数。
 
+### 4.10.41 host-canonical 与各控制器的组合规则（2026-12-14）
+
+`--kv-host-canonical` 把 `hbm_blocks` 置 0 之后，各运行期机制的门是这样落的（读代码
+确认过，不是推测）：
+
+- **local-only**：`poll_local` 在 `cap == 0` 早退——没有设备段就没有"装得下"可言，缓存
+  照常分页（首触 claim 是唯一入口），不空转。
+- **迁回**：`fast = 0` ⇒ `free_fast = 0` ⇒ `migration_candidates` 取空——没有设备段可
+  搬回去，正确。
+- **R2a 的 reclaim**：`free_fast(0) < need` 恒真 ⇒ 进 reclaim 循环；fast 段没有块可逐，
+  radix/warm 逐到耗尽为止退出——有界，不空转。
+- **让渡/账本**：不读 cap，照常工作；`slots_idle_gib` 在 host-canonical 下就是"活着的
+  槽池 GiB"，语义不变。
+- 旗标帮助文本与这套规则对齐：`--kv-slot-cache` 写明 CEILING（§4.10.31），
+  `--kv-host-canonical` 写明需要 `--kv-slot-cache`、关掉时会说话。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，
