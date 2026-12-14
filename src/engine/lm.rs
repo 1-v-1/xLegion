@@ -87,6 +87,7 @@ use super::{
 use crate::chat_template::ChatTemplate;
 use crate::gguf::GgufFile;
 use crate::kv::{BlockPool, BlockTable, radix::RadixCache};
+use crate::model::core::slot_cache;
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
     PromptNext, SeqInput, SpecPool, StatePool,
@@ -1362,6 +1363,9 @@ pub struct LmConfig {
     /// attention, so the host part crosses the link once per layer rather than once per tile
     /// of query rows (#1153; the same bits). 0: attention reads the slot in place.
     pub kv_slot_stage_rows: usize,
+    /// The KV slot cache's resident tokens per sparse-attention layer (`--kv-slot-cache`,
+    /// [`crate::model::core::slot_cache`], docs/kv-slot-cache.md); 0: off.
+    pub kv_slot_cache: usize,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// With prefix caching on a model with recurrent state: also save the state every this
@@ -1918,6 +1922,7 @@ impl LmConfig {
             kv_stage_tokens: 16384,
             kv_slots: KvSlots::Auto,
             kv_slot_stage_rows: KV_SLOT_STAGE_ROWS,
+            kv_slot_cache: 0,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
@@ -6078,6 +6083,37 @@ impl LmEngine {
         let mut tier_nodes: Vec<Option<u32>> = Vec::new();
         // An automatic tier's place in the process's plan (#1163), for as long as the tier.
         let mut tier_plan: Option<host_tier::Reservation> = None;
+        // The VRAM hot-slot region (`--kv-slot-cache`, docs/kv-slot-cache.md): the device
+        // segment gives up blocks' worth of VRAM to the slots and those blocks fall to the
+        // host tier, so the pool still holds every cell. P1 sizes, allocates and reports;
+        // the resolve step (P2) reads and writes the slots.
+        let mut slot_plan =
+            slot_cache::plan(cfg.kv_slot_cache, hp.n_layer, |il| hp.arch.indexed(il));
+        if let Some(p) = &slot_plan {
+            let why = if cfg.tp > 1 {
+                Some("--tp keeps its own KV pools")
+            } else if exec.kv_slot_blocks() > 0 {
+                Some("--kv-slots gives every sequence its own slot range")
+            } else if types.has_tq() {
+                Some("TurboQuant caches read their host blocks in place")
+            } else if host_tokens == 0 {
+                Some("no host tier for the device segment to give its blocks to")
+            } else {
+                None
+            };
+            match why {
+                Some(why) => {
+                    tracing::warn!("--kv-slot-cache {}: ignored ({why})", cfg.kv_slot_cache);
+                    slot_plan = None;
+                }
+                None if p.tokens > cfg.kv_slot_cache => tracing::info!(
+                    requested = cfg.kv_slot_cache,
+                    tokens = p.tokens,
+                    "KV slot cache: raised to the resolve kernel's clock-sweep floor"
+                ),
+                None => {}
+            }
+        }
         // Sequence slots take the tier's buffers (and their alias) even all in VRAM.
         if host_tokens > 0 || exec.kv_slot_blocks() > 0 {
             let mut host_blocks = host_tokens.div_ceil(KV_BLOCK);
@@ -6099,6 +6135,31 @@ impl LmEngine {
                 if !tp_fit && sized > 0 {
                     host_blocks = host_blocks.min((tier_most_tokens / KV_BLOCK).max(sized));
                 }
+            }
+            // The slot region's bytes come out of the device segment (docs §4.2): the blocks
+            // they would have held fall to the host tier, so the pool still holds every cell.
+            // Per GPU the binding one is the stage whose slot bytes weigh most against its own
+            // block bytes.
+            let mut slot_give = 0;
+            if let Some(p) = &slot_plan {
+                slot_give = layout
+                    .stages
+                    .iter()
+                    .enumerate()
+                    .map(|(si, (_, layers))| {
+                        let stage = pool_layers(layers);
+                        let bytes: usize = p
+                            .layers
+                            .iter()
+                            .filter(|&&il| stage.contains(&il))
+                            .map(|&il| pool_hp.kv_cell_bytes(il, types) * KV_BLOCK)
+                            .sum();
+                        slot_cache::slot_blocks(tier_stage_bytes[si], bytes)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                hbm_blocks = hbm_blocks.saturating_sub(slot_give).max(1);
+                host_blocks += slot_give;
             }
             // Sequence slots: each slot's first blocks in VRAM.
             let slot_blocks = exec.kv_slot_blocks();
@@ -6139,6 +6200,7 @@ impl LmEngine {
                 tier_plan = Some(host_tier::reserve(tier_owner, &per_node, lazy));
             }
             n_blocks = hbm_blocks + host_blocks;
+            exec.set_kv_slot_cache(slot_plan.clone());
             exec.resize_kv(n_blocks).map_err(|e| {
                 LoadError::Device(format!(
                     "cannot allocate a KV host tier of {} tokens: {e}",
@@ -6147,6 +6209,17 @@ impl LmEngine {
             })?;
             // A sequence may now span the device blocks and the host tier.
             exec.set_max_seq_tokens(cfg.ctx_size + spec_k);
+            if let Some(p) = &slot_plan {
+                let bytes = slot_cache::slot_bytes(pool_hp, types, p);
+                tracing::info!(
+                    slot_cache_tokens = p.tokens,
+                    slots_per_layer = p.n_slots,
+                    slot_layers = p.layers.len(),
+                    slot_gib = bytes as f64 / (1u64 << 30) as f64,
+                    device_tokens_yielded = slot_give * KV_BLOCK,
+                    "KV slot cache: a VRAM hot-slot region over the host tier"
+                );
+            }
             let gib = (host_blocks * exec.kv_block_bytes()) as f64 / (1u64 << 30) as f64;
             if host_blocks > 0 {
                 tracing::info!(

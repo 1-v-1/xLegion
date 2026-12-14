@@ -142,6 +142,8 @@ pub use spec::{
     tp_commit_in_verify_min_seqs,
 };
 pub use state::{KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a};
+pub mod slot_cache;
+pub use slot_cache::{KV_SLOT_CACHE_MIN_TOKENS, MapLayout, SlotCachePlan};
 
 use crate::ggml::{
     Backend, BufferType, ComputeAllocator, Context, GgmlError, Graph, Tensor, types,

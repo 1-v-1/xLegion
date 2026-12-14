@@ -1660,6 +1660,21 @@ struct EngineArgs {
     /// part in place.
     #[arg(long, value_name = "N", default_value_t = legion::engine::lm::KV_SLOT_STAGE_ROWS)]
     kv_slot_stage_rows: usize,
+    /// Model engine: the KV slot cache (`--kv-slot-cache N`, docs/kv-slot-cache.md) — tokens
+    /// per sparse-attention layer kept in a VRAM slot region over the KV host tier: the device
+    /// segment gives up this much VRAM (the blocks fall to the host tier, the pool still holds
+    /// every cell), and a decode step's selected hot blocks stay resident in the slots instead
+    /// of crossing the link. 0 (default): off. On: at least 65536 (raised to it, logged); a
+    /// host tier required; a layer split or one GPU, not with --kv-slots, --tp or TurboQuant
+    /// caches (each ignored with a warning). P1 allocates the region; the resolve step that
+    /// reads and writes it lands with P2.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 0,
+        env = "LEGION_KV_SLOT_CACHE"
+    )]
+    kv_slot_cache: usize,
     /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
     /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
     #[arg(long, value_name = "N")]
@@ -2468,6 +2483,7 @@ pub async fn run(
                 kv_stage_tokens: e.kv_stage_tokens,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
+                kv_slot_cache: e.kv_slot_cache,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,

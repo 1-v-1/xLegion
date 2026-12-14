@@ -20,6 +20,7 @@ use crate::ggml::{
 };
 
 use super::kv_type::{KvType, KvTypes};
+use super::slot_cache::{MapLayout, SlotCachePlan};
 use super::{ATTN_KV_PAD, Hparams};
 
 /// Positions per KV block. Attention spans are padded to [`ATTN_KV_PAD`], a multiple of it.
@@ -146,6 +147,11 @@ pub struct KvPool {
     /// Blocks per sequence slot when each sequence's blocks are one contiguous range (see
     /// [`Self::slot_span`]); 0 otherwise.
     slot_blocks: usize,
+    /// The VRAM hot-slot region's plan (`--kv-slot-cache`,
+    /// [`crate::model::core::slot_cache`]): the `slot_k-{il}` / `slot_v-{il}` and
+    /// `slot_map-{il}` tensors in `ctx` for its layers. P1 allocates them; the resolve step
+    /// (P2) reads and writes them.
+    slot_plan: Option<SlotCachePlan>,
     /// Per layer index: the rotated key dimensions of a compact cache (#551), 0 for a plain one.
     /// A compact layer's `cache_k` holds per cell and kv head one granule of `head_dim + r`
     /// values, `[K rotated (r) | V not rotated | V rotated (r)]`, in the V type, and one pad
@@ -317,7 +323,7 @@ impl KvPool {
         ring: Option<KvRing>,
         types: KvTypes,
     ) -> Result<Self, GgmlError> {
-        Self::new_tiered(hp, buft, n_blocks, layers, ring, types, None)
+        Self::new_tiered(hp, buft, n_blocks, layers, ring, types, None, None)
     }
 
     /// [`Self::new_ring`] with a host tier: blocks `tier.hbm_blocks..n_blocks` of every
@@ -325,6 +331,10 @@ impl KvPool {
     /// after the VRAM blocks in one virtual range, so every kernel and ggml op reads a block
     /// through the same pointer wherever it lives ([`crate::residency::cuda::tiered_rows`]).
     /// Rings and the indexer keys stay in VRAM. CUDA only.
+    ///
+    /// `slot`: the VRAM hot-slot region's plan (`--kv-slot-cache`,
+    /// [`crate::model::core::slot_cache`]) — `n_slots` blocks of K and V per planned layer plus
+    /// a residency map, in this pool's device memory. `None`: none.
     pub fn new_tiered(
         hp: &Hparams,
         buft: BufferType,
@@ -333,6 +343,7 @@ impl KvPool {
         ring: Option<KvRing>,
         types: KvTypes,
         tier: Option<KvTier>,
+        slot: Option<SlotCachePlan>,
     ) -> Result<Self, GgmlError> {
         let host_blocks = tier.map_or(0, |t| n_blocks.saturating_sub(t.hbm_blocks));
         // An alias needs the split buffer even with every block in VRAM.
@@ -413,6 +424,43 @@ impl KvPool {
                     ctx.new_tensor(types::F16, &[width, cells + scratch + pkey as i64])
                         .named(&format!("cache_pkey-{il}"));
                 }
+            }
+        }
+        // The VRAM hot slots (`--kv-slot-cache`, docs/kv-slot-cache.md): per slot block of the
+        // plan's sparse-attention layers this pool holds, K and V rows in the caches' types,
+        // plus the layer's residency map. Allocated and zeroed with the caches; the resolve
+        // step (P2) is their only reader and writer. A ring or compact layer takes no slots.
+        let has_dims = |il: usize| dims.get(il).is_some_and(|d| d.is_some());
+        let slot_ok = |il: usize| has_dims(il) && !ring_layers[il] && compact[il] == 0;
+        let slot = slot.filter(|p| p.layers.iter().copied().any(&slot_ok));
+        let slot_layers: Vec<usize> = slot
+            .as_ref()
+            .map(|p| p.layers.iter().copied().filter(|&il| slot_ok(il)).collect())
+            .unwrap_or_default();
+        let slot = slot.map(|mut p| {
+            p.layers = slot_layers.clone();
+            p
+        });
+        if let Some(p) = &slot {
+            let slot_cells = (p.n_slots * KV_BLOCK) as i64;
+            let map_len = MapLayout::len_with(n_blocks.max(1), p.n_slots) as i64;
+            for &il in &p.layers {
+                let (d, row) = dims[il].expect("checked by slot_ok");
+                let (du, ru) = (d as usize, row as usize);
+                ctx.new_tensor(
+                    types.k.ggml(),
+                    &[types.k.row_ne0(du, ru) as i64, slot_cells],
+                )
+                .named(&format!("slot_k-{il}"));
+                if !k_only[il] {
+                    ctx.new_tensor(
+                        types.v.ggml(),
+                        &[types.v.row_ne0(du, ru) as i64, slot_cells],
+                    )
+                    .named(&format!("slot_v-{il}"));
+                }
+                ctx.new_tensor(types::I32, &[1, map_len])
+                    .named(&format!("slot_map-{il}"));
             }
         }
         // The staging slots, shared by the tiered layers (they run one after another).
@@ -511,6 +559,7 @@ impl KvPool {
             idx_dim,
             pkey,
             slot_blocks: 0,
+            slot_plan: slot,
             compact,
             k_only,
             views,
@@ -591,6 +640,29 @@ impl KvPool {
     /// place ([`Self::slot_span`]).
     pub fn set_slot_blocks(&mut self, n: usize) {
         self.slot_blocks = n;
+    }
+
+    /// The VRAM hot-slot region's plan (`--kv-slot-cache`), if this pool has one.
+    pub fn slot_cache(&self) -> Option<&SlotCachePlan> {
+        self.slot_plan.as_ref()
+    }
+
+    /// Layer `il`'s slot tensors — its K and V (`[row, n_slots × KV_BLOCK]`, the V `None` for a
+    /// K-only layer) and its residency map (`slot_map-{il}`,
+    /// [`crate::model::core::MapLayout`]) — for the resolve step (P2). `None` without a slot
+    /// region or for a layer outside it.
+    pub fn slot_tensors(&self, il: usize) -> Option<(Tensor<'_>, Option<Tensor<'_>>, Tensor<'_>)> {
+        self.slot_plan.as_ref().filter(|p| p.layers.contains(&il))?;
+        let k = self
+            .ctx
+            .tensor(&format!("slot_k-{il}"))
+            .expect("a planned layer's slot K");
+        let v = self.ctx.tensor(&format!("slot_v-{il}"));
+        let map = self
+            .ctx
+            .tensor(&format!("slot_map-{il}"))
+            .expect("a planned layer's slot map");
+        Some((k, v, map))
     }
 
     /// The first `n_kv` positions of sequence slot `slot` ([`Self::set_slot_blocks`]) in the

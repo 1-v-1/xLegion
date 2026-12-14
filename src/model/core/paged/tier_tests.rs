@@ -101,6 +101,7 @@ fn tiered_pool_reads_like_device_memory() {
         None,
         Default::default(),
         Some(tier),
+        None,
     )
     .unwrap();
     assert_eq!(tiered.hbm_blocks(), 4);
@@ -187,6 +188,7 @@ fn staged_prefill_reads_like_device_memory() {
             None,
             Default::default(),
             Some(tier),
+            None,
         )
         .unwrap()
     };

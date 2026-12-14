@@ -21,6 +21,7 @@ use crate::ggml::{
 
 use super::kv_type::KvTypes;
 use super::mtp::MtpOutput;
+use super::slot_cache::SlotCachePlan;
 use super::spec::SpecPool;
 use super::state::{KvPool, KvRing, KvTier, StatePool};
 use super::{
@@ -849,6 +850,8 @@ pub struct Executor {
     kv_slot_lend: usize,
     /// See [`Self::set_kv_slot_lend`]: VRAM per GPU the steps still need past the load.
     kv_slot_lend_keep: usize,
+    /// The VRAM hot-slot region's plan (`--kv-slot-cache`, [`Self::set_kv_slot_cache`]).
+    kv_slot_cache: Option<SlotCachePlan>,
     /// See [`Self::enable_ring_saves`]: per stage, its rings' copies (empty: none).
     ring_saves: Vec<Option<crate::ggml::Context>>,
     /// Copies each stage's `ring_saves` hold.
@@ -1155,6 +1158,7 @@ impl Executor {
             kv_slot_host_budget: None,
             kv_slot_lend: 0,
             kv_slot_lend_keep: 0,
+            kv_slot_cache: None,
             ring_saves: Vec::new(),
             ring_save_slots: 0,
             deferred_target: None,
@@ -1454,6 +1458,9 @@ impl Executor {
         } else {
             Vec::new()
         };
+        // The slot region's plan is the same for every stage: each pool takes the plan's layers
+        // it holds (KvPool::new_tiered filters them against its own).
+        let slot_plan = self.kv_slot_cache.clone();
         for (si, s) in self.stages.iter_mut().enumerate() {
             s.forget_graphs();
             s.commits.clear();
@@ -1471,7 +1478,16 @@ impl Executor {
             };
             // The old pool's memory goes first (an empty pool in its place), then the new one.
             s.kv = KvPool::new_ring(hp, buft, 1, &[], None, types)?;
-            s.kv = KvPool::new_tiered(hp, buft, n_blocks, &attn, ring, types, tier)?;
+            s.kv = KvPool::new_tiered(
+                hp,
+                buft,
+                n_blocks,
+                &attn,
+                ring,
+                types,
+                tier,
+                slot_plan.clone(),
+            )?;
             s.kv.set_slot_blocks(self.kv_slot_blocks);
         }
         self.mtp_decode.clear();
@@ -1487,6 +1503,8 @@ impl Executor {
                 None => bufts[bufts.len() - 1],
             };
             self.mtp_kv = None;
+            // The MTP head's own cache takes no slot region (P1): a head that shares the
+            // target's cache reads the target's pools, slots included, when P2 wires them.
             self.mtp_kv = Some(KvPool::new_tiered(
                 hp,
                 buft,
@@ -1495,6 +1513,7 @@ impl Executor {
                 None,
                 types,
                 tier,
+                None,
             )?);
         }
         self.max_seq_blocks = self.max_seq_blocks.clamp(1, n_blocks.max(1));
@@ -2363,6 +2382,20 @@ impl Executor {
     /// measurements (whose sequences all read the first slot).
     pub fn set_kv_slot_blocks(&mut self, n: usize) {
         self.kv_slot_blocks = n;
+    }
+
+    /// Gives the stages' KV pools a VRAM hot-slot region (`--kv-slot-cache`,
+    /// docs/kv-slot-cache.md), from the next [`Self::resize_kv`] on: `n_slots` blocks of every
+    /// planned layer's K and V plus a residency map, in the pools' device memory. `None`: none.
+    /// P1 allocates them; the resolve step (P2) reads and writes them. The block pool stays the
+    /// authority for every cell either way.
+    pub fn set_kv_slot_cache(&mut self, plan: Option<SlotCachePlan>) {
+        self.kv_slot_cache = plan;
+    }
+
+    /// The slot region's plan, if set (the load path's sizing log and the fit's accounting).
+    pub fn kv_slot_cache(&self) -> Option<&SlotCachePlan> {
+        self.kv_slot_cache.as_ref()
     }
 
     /// Prompt steps of at least `rows` query rows per sequence copy each sequence slot's span

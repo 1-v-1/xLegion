@@ -1,0 +1,124 @@
+//! The VRAM hot-slot region of `--kv-slot-cache` (docs/kv-slot-cache.md): per
+//! sparse-attention layer, a plan for a slot pool (`slot_k-{il}` / `slot_v-{il}`, `n_slots`
+//! blocks of the layer's K and V) and a residency map (`slot_map-{il}`), allocated beside the
+//! KV pools in the pools' device memory.
+//!
+//! The block pool stays the authority for every cell (Strata's host copy, here in two segments,
+//! device and host tier); the slots are the VRAM copy the resolve step keeps hot (Strata's
+//! `kv_stream`, `src/kernels/cuda/kv_stream.cu`). P1 sizes, allocates and reports; the resolve
+//! kernel that reads and writes them lands in P2.
+
+use super::{Hparams, KV_BLOCK, KvTypes};
+
+/// Resident tokens per layer the cache is never sized below. Two floors, the larger wins:
+/// Strata's `qsa_kv_resident_min` (20,480 cells) and its resolve kernel's clock-sweep guard (one
+/// sweep step looks at 1,024 consecutive slots and two threads must not see the same one). A
+/// Legion slot is a whole `KV_BLOCK`-position block where Strata's page is 4 cells, so the
+/// kernel's floor scales up with it: 1,024 × 64 tokens.
+pub const KV_SLOT_CACHE_MIN_TOKENS: usize = 1024 * KV_BLOCK;
+
+/// The residency map's control ints (Strata's `kKvCtlInts`: epoch, hand, misses of the last
+/// call, overflow, then the u64 misses/lookups/calls counters at [4]/[6]/[8]).
+pub const MAP_CTL_INTS: usize = 16;
+
+/// Where a layer's `slot_map-{il}` arrays start and how long the tensor is (i32 elements):
+/// the block → slot map over the pool's blocks, then five arrays per slot, the control ints,
+/// and the two miss lists — Strata's `KvStreamMap` plus the `slot_gen` array of the design's
+/// block-reuse check (docs §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapLayout {
+    /// `n_blocks`: block → slot, -1 not resident, -2 claimed by the running resolve.
+    pub slot_of_block: usize,
+    /// `n_slots`: slot → block, -1 free.
+    pub slot_block: usize,
+    /// `n_slots`: the resolve epoch that last used the slot.
+    pub slot_stamp: usize,
+    /// `n_slots`: the clock's reference bit.
+    pub slot_ref: usize,
+    /// `n_slots`: the load generation, for the block-reuse check (docs §4.7-3).
+    pub slot_gen: usize,
+    /// [`MAP_CTL_INTS`].
+    pub ctl: usize,
+    /// `n_slots`: the running resolve's missed blocks.
+    pub miss_block: usize,
+    /// `n_slots`: the running resolve's victim slots.
+    pub miss_slot: usize,
+}
+
+impl MapLayout {
+    pub fn new(n_blocks: usize, n_slots: usize) -> Self {
+        MapLayout {
+            slot_of_block: 0,
+            slot_block: n_blocks,
+            slot_stamp: n_blocks + n_slots,
+            slot_ref: n_blocks + 2 * n_slots,
+            slot_gen: n_blocks + 3 * n_slots,
+            ctl: n_blocks + 4 * n_slots,
+            miss_block: n_blocks + 4 * n_slots + MAP_CTL_INTS,
+            miss_slot: n_blocks + 5 * n_slots + MAP_CTL_INTS,
+        }
+    }
+
+    /// The `slot_map-{il}` tensor's length in i32 elements for `n_blocks` blocks and
+    /// `n_slots` slots.
+    pub fn len_with(n_blocks: usize, n_slots: usize) -> usize {
+        n_blocks + 5 * n_slots + MAP_CTL_INTS + 2 * n_slots
+    }
+}
+
+/// What a pool's slot region holds: `n_slots` blocks per layer of `layers` (docs §4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotCachePlan {
+    /// Blocks (of `KV_BLOCK` positions) per layer — the slots.
+    pub n_slots: usize,
+    /// The layers with a slot region: the model's sparse-attention (indexer) layers this pool
+    /// holds, none of them a ring or a compact cache.
+    pub layers: Vec<usize>,
+    /// Resident tokens per layer as sized (`n_slots × KV_BLOCK`, at least
+    /// [`KV_SLOT_CACHE_MIN_TOKENS`]).
+    pub tokens: usize,
+}
+
+/// The plan `--kv-slot-cache tokens` asks for over `n_layer` layers, `indexed(il)` saying which
+/// are the sparse-attention ones that get slots. `None` for 0 (off) or a model with no indexed
+/// layer; below [`KV_SLOT_CACHE_MIN_TOKENS`] the plan is raised to the minimum (the load path
+/// logs the raise).
+pub fn plan(
+    tokens: usize,
+    n_layer: usize,
+    indexed: impl Fn(usize) -> bool,
+) -> Option<SlotCachePlan> {
+    if tokens == 0 {
+        return None;
+    }
+    let layers: Vec<usize> = (0..n_layer).filter(|&il| indexed(il)).collect();
+    if layers.is_empty() {
+        return None;
+    }
+    let n_slots = tokens.max(KV_SLOT_CACHE_MIN_TOKENS) / KV_BLOCK;
+    Some(SlotCachePlan {
+        n_slots,
+        layers,
+        tokens: n_slots * KV_BLOCK,
+    })
+}
+
+/// Bytes the plan's slot region takes over `hp`'s layers: one block of K and V per slot (no
+/// indexer keys — those stay in VRAM with the pool, as Strata's indexer rows do), per layer.
+pub fn slot_bytes(hp: &Hparams, types: KvTypes, plan: &SlotCachePlan) -> usize {
+    plan.layers
+        .iter()
+        .map(|&il| hp.kv_cell_bytes(il, types) * KV_BLOCK)
+        .sum()
+}
+
+/// How many of the fit's blocks ( [`block_bytes` `exec.kv_block_bytes()`-sized, over all the
+/// layers a pool holds) the slot region's bytes are worth: the device segment gives up this many
+/// blocks, and with them the host tier takes the same number (docs §4.2), so the pool still
+/// holds every cell.
+pub fn slot_blocks(block_bytes: usize, slot_bytes: usize) -> usize {
+    slot_bytes.div_ceil(block_bytes.max(1))
+}
+
+#[cfg(test)]
+mod tests;
