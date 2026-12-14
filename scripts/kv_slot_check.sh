@@ -51,12 +51,28 @@ flags=(--model "$MODEL" --port "$PORT" --device cuda --gpus 6
     --kv-host-tokens 4194304
     --cache-type-k q8_0 --cache-type-v q8_0 --mtp-window 32768)
 
-wait_port() {
+wait_port() { # wait_port <pid> <log>: the port comes up, the server dies, or thirty minutes pass
+    local pid=$1 log=$2 waited=0 state
     for _ in $(seq 1 900); do
         (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && return 0
+        # A reaped-but-unwaited child stays a zombie, and `kill -0` still succeeds on one:
+        # read the process state where /proc exists.
+        state=alive
+        if [ -r "/proc/$pid/stat" ]; then
+            state=$(cut -d' ' -f3 "/proc/$pid/stat" 2>/dev/null || echo alive)
+        fi
+        if ! kill -0 "$pid" 2>/dev/null || [ "$state" = Z ]; then
+            echo "the server exited before coming up; its log:" >&2
+            tail -40 "$log" >&2
+            return 1
+        fi
+        waited=$((waited + 2))
+        [ $waited -eq 20 ] &&
+            echo "waiting for the server on :$PORT (log: $log — tail -f it)" >&2
         sleep 2
     done
-    echo "the server did not come up on :$PORT" >&2
+    echo "the server did not come up on :$PORT in 30 minutes; its log:" >&2
+    tail -40 "$log" >&2
     return 1
 }
 
@@ -103,7 +119,7 @@ greedy)
         if [ "$arm" = on ]; then armflag="--kv-slot-cache=$SLOTS"; else armflag="--kv-slot-cache=0"; fi
         log=/tmp/kv_slot_greedy_$arm.log
         pid=$(serve_bg "$log" --deterministic "$armflag")
-        wait_port
+        wait_port "$pid" "$log"
         # shellcheck disable=SC2086  # the steps are words on purpose
         python3 scripts/determinism.py run "http://127.0.0.1:$PORT" \
             /tmp/kv_slot_greedy_$arm.json $GREEDY
@@ -118,7 +134,7 @@ ab)
         if [ "$arm" = on ]; then armflag="--kv-slot-cache=$SLOTS"; else armflag="--kv-slot-cache=0"; fi
         log=/tmp/kv_slot_ab_$arm.log
         pid=$(serve_bg "$log" "$armflag")
-        wait_port
+        wait_port "$pid" "$log"
         echo "== $arm =="
         "$BIN" bench --workload bandwidth --prompt-tokens 200000 --concurrency 4 \
             --gen-tokens 256 --url "http://127.0.0.1:$PORT"
