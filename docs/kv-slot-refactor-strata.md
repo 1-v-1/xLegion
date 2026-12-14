@@ -85,6 +85,7 @@ Strata：`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_q8.cu`、
 - **R1 = T1**：写时镜像 + 退役 epoch/pin/lazy + verify 改职。风险最高（写 kernel 逐字节），
   先做先验：模型镜像用例 + 700K 复跑。
 - **R2 = T3**：放置顺序（先驱逐冷 kept 再 spill）+ 活块迁回。验：碎片格 blocks% 上升。
+  状态：第一半（顺序）已落，§4.10.27；活块迁回归 R4 的账本（chunk 粒度 VMM 重映射）。
 - **R3 = T4**：prefill 让渡。验：200K 单发 prefill ≥ 现最佳。
 - **R4 = T2**：四套开关/控制器合并成账本。验：regime 矩阵日志。
 - **R5 = T5**：普查定容。验：加载期 refuse/通过两例。

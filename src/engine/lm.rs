@@ -8297,6 +8297,36 @@ impl Worker {
 
     /// Drops the least recently finished warm sequence: its blocks, ring and slot are free
     /// again. False when there is none.
+    /// Evict cold kept/warm blocks, least-recently-used first, until the device range's
+    /// free blocks reach `free_fast_blocks() + want`, or nothing cold is left. The count
+    /// freed is logged at debug level: a steady reclaim rate is the fragmentation the
+    /// placement order exists for (docs/kv-slot-refactor-strata.md G2).
+    fn reclaim_device_blocks(&mut self, want: usize) -> usize {
+        let target = self.pool.free_fast_blocks() as usize + want;
+        let mut freed = 0usize;
+        while (self.pool.free_fast_blocks() as usize) < target {
+            let mut got = 0usize;
+            if let Some(radix) = &mut self.radix {
+                got = radix.evict(&mut self.pool, 1) as usize;
+            }
+            if got == 0 && self.evict_warm() {
+                got = 1;
+            }
+            if got == 0 {
+                break;
+            }
+            freed += got;
+        }
+        if freed > 0 {
+            tracing::debug!(
+                freed,
+                want,
+                "kv pool: cold kept/warm blocks gave the device range back"
+            );
+        }
+        freed
+    }
+
     fn evict_warm(&mut self) -> bool {
         let Some(i) = (0..self.warm.len()).min_by_key(|&i| self.warm[i].stamp) else {
             return false;
@@ -8584,6 +8614,14 @@ impl Worker {
     /// more. Whether anything was mapped.
     fn kv_make_room(&mut self, need: usize, resume: bool) -> Result<bool, String> {
         let short = |w: &Self| need > w.pool.allocatable() as usize;
+        // §R2 (docs/kv-slot-refactor-strata.md T3): a live session takes the device range
+        // before cold kept/warm blocks do - evict least-recently-used first, bounded by
+        // what this request needs, so new blocks stop landing in host memory while the
+        // device range sits held by finished sessions' prefixes.
+        let fast_free = self.pool.free_fast_blocks() as usize;
+        if fast_free < need {
+            self.reclaim_device_blocks(need - fast_free);
+        }
         if !resume {
             if need == 0 || !short(self) {
                 return Ok(false);

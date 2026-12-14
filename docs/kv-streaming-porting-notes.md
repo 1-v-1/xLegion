@@ -470,6 +470,21 @@ Strata 模式 1 的布局：正本全在 pinned + 映射的 host，显存只放�
 代价：每个写到的驻留块多一次 canonical→slot 拷贝（设备正本时是显存内拷、host 正本时过
 链路）。买到的：槽永不脏、无失效协议、无 pin。
 
+### 4.10.27 放置顺序：活会话先拿设备段（R2 第一半，2026-12-14）
+
+重构 R2（[kv-slot-refactor-strata.md](kv-slot-refactor-strata.md) T3 的第一半）：分配顺序
+原来是"空闲表里有 host 段就发 host 段"，于是设备段可以被 finished 会话的 kept/warm 前缀
+占着、活会话的新块却落在 host——碎片化错配的那一格。现在 `kv_make_room` 在早退之前先看
+设备段空闲够不够 `need`：不够就 LRU 先逐（radix 先、warm 后，逐块计），把设备段让出来，
+再走原来的 spill 路径。
+
+- 界限：只逐到"够这次请求"为止（LRU 序），不一次清库；kept 前缀的被逐代价 = 下次重算，
+  这是 G2 选的那一边（活会话的本地读 > 冷前缀的免重算）。
+- 日志：debug 级一行 `kv pool: cold kept/warm blocks gave the device range back` 带
+  freed/want——reclaim 频率是碎片化的读数，R4 的账本会把它接进面板。
+- **未做（记在案）**：活块 host→device 迁回（设备段空出来时把在用的 host 块搬回来）——
+  它要 chunk 粒度的 VMM 重映射加拷贝，归 R4 的账本统一做；这一半只改顺序。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，
