@@ -42,8 +42,9 @@ The README row is the MTP command.
 - `--max-seqs 16 --ctx-size 262144` gives each of the 16 sequences its own context of up to 262,144 tokens.
   That is 4,194,304 tokens of KV cache in all.
 - The cache lives in a KV host tier in pinned memory on the GPUs' NUMA node, backed as the sequences grow.
-  Part of the sliding-window rings is in host memory too.
-  The ring the MTP assistant reads in every draft pass is always one of those kept in VRAM.
+  Part of the sliding-window rings is in host memory too. The layers the MTP assistant reads in every draft pass
+  keep all their rings in VRAM; the other layers keep their first rings there, and a new sequence takes the lowest
+  free ring, so the first users read their sliding-window keys from VRAM.
 - With `--max-seqs 4` the four slots don't fit in VRAM either, but the VRAM left past the rings does hold
   about 49K tokens (`shared_device_tokens` in the startup log). The slots share it in 4096-token chunks,
   the running sequence first: one user at 32K reads its whole context from VRAM, at 64K three quarters of it.

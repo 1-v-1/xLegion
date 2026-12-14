@@ -132,6 +132,14 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
+        <a class="card" href="blog/2026-12-14-ring-vram-by-ring.html">
+          <p class="post-meta">2026-12-14</p>
+          <h3>Gemma 4 31B at 16 sequences: the first rings stay in VRAM</h3>
+          <p>On two V100s, a spilled decode state now gives its VRAM to the rings the first users hold: 1 and 4 users
+          decode 5% faster, same output.</p>
+        </a>
+      </li>
+      <li>
         <a class="card" href="blog/2026-12-14-basalt-packs.html">
           <p class="post-meta">2026-12-14</p>
           <h3>Legion reads Basalt's packs</h3>

@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::ggml::Device;
+use crate::residency::ring_plan;
 
 /// VRAM a spill buffer leaves free: what the backend allocates while graphs compute (cuBLAS
 /// workspaces, ggml-cuda's pool), as the lent expert cache's steps keep free (`LENT_SCRATCH`).
@@ -23,6 +24,9 @@ struct SpillType {
     keep: usize,
     /// A lent step's buffers instead ([`lent_type`]): the lent slots' VRAM, then new VRAM.
     lent: bool,
+    /// GPUs a tensor-parallel decode state is split over ([`spill_devices`]; 1 otherwise): a
+    /// [`ring_plan`]'s caches split by heads over them ([`ring_plan::on_device`]).
+    share: usize,
     name: CString,
     buft: ffi::ggml_backend_buffer_type,
     /// The CUDA device with this buffer type in its place ([`spill_devices`]).
@@ -44,6 +48,9 @@ struct SpillBuffer {
     /// as far as `lent_mapped`.
     lent: Vec<(CUmemGenericAllocationHandle, usize)>,
     lent_mapped: usize,
+    /// A decode state mapped by its [`ring_plan`]: `(allocation, offset, bytes)`, VRAM and
+    /// host runs in turn (`vram` and `host` stay unset).
+    parts: Vec<(CUmemGenericAllocationHandle, usize, usize)>,
 }
 
 impl SpillBuffer {
@@ -57,6 +64,10 @@ impl SpillBuffer {
             }
             if !self.lent.is_empty() {
                 super::lent_pool::give_back(self.device, self.lent.clone());
+            }
+            for &(h, off, n) in &self.parts {
+                cuMemUnmap(self.va + off as u64, n);
+                cuMemRelease(h);
             }
             if self.mapped.0 {
                 cuMemUnmap(self.va, self.vram_bytes);
@@ -197,6 +208,7 @@ fn lent_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
         mapped: (false, false),
         lent: super::lent_pool::take_upto(t.device, total),
         lent_mapped: 0,
+        parts: Vec::new(),
     });
     let t0 = std::time::Instant::now();
     let pooled: usize = b.lent.iter().map(|p| p.1).sum();
@@ -257,6 +269,18 @@ fn spill_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
     let free = free_vram(t.device)?;
     let total = round_up(size.max(1), t.gran);
     let vram_bytes = vram_part(total, free, t.keep, t.gran);
+    // A decode state that spills, allocated under a ring plan: its VRAM by ring.
+    if t.keep != SPILL_KEEPS_FREE && vram_bytes < total {
+        // SAFETY: ggml's static buffer type of a device index.
+        let align = unsafe { ffi::ggml_backend_buft_get_alignment(cuda_buft(t.device)) };
+        let planned = ring_plan::current()
+            .and_then(|p| ring_plan::on_device(&p, t.share))
+            .and_then(|d| ring_plan::ranges(&d, align, size))
+            .map(|r| ring_plan::runs(&ring_plan::granules(&r, total, t.gran, vram_bytes)));
+        if let Some(runs) = planned {
+            return striped_map(t, total, &runs);
+        }
+    }
     let mut b = Box::new(SpillBuffer {
         device: t.device,
         va: 0,
@@ -268,6 +292,7 @@ fn spill_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
         mapped: (false, false),
         lent: Vec::new(),
         lent_mapped: 0,
+        parts: Vec::new(),
     });
     // Where a step buffer's allocation time goes (debug level): VRAM part made, host part
     // made, access set.
@@ -349,6 +374,88 @@ fn spill_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
             "decode state spills into host memory"
         );
     }
+    Ok(b)
+}
+
+/// A decode state's spill buffer of `total` bytes mapped by a [`ring_plan`]: `runs` of granules
+/// (`(first, granules, vram)`), each its own allocation (`cuMemMap` maps a whole allocation),
+/// VRAM or pinned memory on the GPU's host node, back to back in one range.
+fn striped_map(
+    t: &SpillType,
+    total: usize,
+    runs: &[(usize, usize, bool)],
+) -> Result<Box<SpillBuffer>, String> {
+    let vram_bytes: usize = runs.iter().filter(|r| r.2).map(|r| r.1 * t.gran).sum();
+    let mut b = Box::new(SpillBuffer {
+        device: t.device,
+        va: 0,
+        size: total,
+        vram: 0,
+        vram_bytes,
+        host: 0,
+        host_bytes: total - vram_bytes,
+        mapped: (false, false),
+        lent: Vec::new(),
+        lent_mapped: 0,
+        parts: Vec::with_capacity(runs.len()),
+    });
+    let t0 = std::time::Instant::now();
+    // SAFETY: reserves, creates and maps within the new range; on failure releases it.
+    let r = unsafe {
+        (|| -> Result<(), String> {
+            cu(
+                cuMemAddressReserve(&mut b.va, total, t.gran, 0, 0),
+                "cuMemAddressReserve",
+            )?;
+            let dev = alloc_prop(CU_MEM_LOCATION_TYPE_DEVICE, t.device as i32);
+            let host = host_prop(t.node);
+            for &(g0, n, vram) in runs {
+                let (off, len) = (g0 * t.gran, n * t.gran);
+                let mut h = 0;
+                if vram {
+                    // Free VRAM counts the lent slots' waiting in the pool: theirs first.
+                    cu(
+                        super::lent_pool::create(t.device, &mut h, len, &dev),
+                        "cuMemCreate(spill VRAM)",
+                    )?;
+                } else {
+                    cu(
+                        cuMemCreate(&mut h, len, &host, 0),
+                        "cuMemCreate(spill host NUMA)",
+                    )?;
+                }
+                if let Err(e) = cu(
+                    cuMemMap(b.va + off as u64, len, 0, h, 0),
+                    "cuMemMap(spill part)",
+                ) {
+                    cuMemRelease(h);
+                    return Err(e);
+                }
+                b.parts.push((h, off, len));
+            }
+            let a: Vec<CUmemAccessDesc> = lent_access_ids(t.device, lent_peers(t.device))
+                .map(|d| access(CU_MEM_LOCATION_TYPE_DEVICE, d as i32))
+                .collect();
+            cu(
+                cuMemSetAccess(b.va, total, a.as_ptr(), a.len()),
+                "cuMemSetAccess(spill)",
+            )
+        })()
+    };
+    if let Err(e) = r {
+        b.release();
+        return Err(e);
+    }
+    // Reallocated with every cache size the load tries: the load's warning says it once.
+    tracing::debug!(
+        device = t.device,
+        node = t.node,
+        vram_mib = b.vram_bytes >> 20,
+        host_mib = b.host_bytes >> 20,
+        parts = b.parts.len(),
+        us = t0.elapsed().as_micros() as u64,
+        "decode state spills into host memory, its VRAM by ring"
+    );
     Ok(b)
 }
 
@@ -535,7 +642,8 @@ pub fn spill_devices(devices: &[usize], keep: usize) -> Result<Vec<Device>, Stri
     devices
         .iter()
         .map(|&device| {
-            let t = registered(device, keep.max(SPILL_KEEPS_FREE)).ok_or_else(|| {
+            let t = registered_as(device, keep.max(SPILL_KEEPS_FREE), false, devices.len());
+            let t = t.ok_or_else(|| {
                 format!("CUDA{device}'s driver cannot map host NUMA memory (cuMemCreate)")
             })?;
             // SAFETY: a registered device, never freed.
@@ -556,7 +664,7 @@ unsafe extern "C" fn spill_dev_buffer_type(
 
 /// The registered spill type of `device` keeping `keep` free, made on first use.
 fn registered(device: usize, keep: usize) -> Option<&'static mut SpillType> {
-    registered_as(device, keep, false)
+    registered_as(device, keep, false, 1)
 }
 
 /// A buffer type for `device`'s step compute buffers while the expert cache is lent (#37):
@@ -568,7 +676,7 @@ pub fn lent_type(device: usize) -> Option<BufferType> {
     if !super::lent_pool::is_open(device) {
         return None;
     }
-    registered_as(device, SPILL_KEEPS_FREE, true).map(|t| BufferType(NonNull::from(&mut t.buft)))
+    registered_as(device, SPILL_KEEPS_FREE, true, 1).map(|t| BufferType(NonNull::from(&mut t.buft)))
 }
 
 /// Whether `buft` is a [`lent_type`].
@@ -586,12 +694,18 @@ pub fn is_spill_type(buft: BufferType) -> bool {
         .any(|t| !t.lent && std::ptr::eq(&t.buft, buft.0.as_ptr()))
 }
 
-/// [`registered`], or the lent step buffers' type of the device (`lent`).
-fn registered_as(device: usize, keep: usize, lent: bool) -> Option<&'static mut SpillType> {
+/// [`registered`], or the lent step buffers' type of the device (`lent`); `share`: see
+/// [`SpillType::share`].
+fn registered_as(
+    device: usize,
+    keep: usize,
+    lent: bool,
+    share: usize,
+) -> Option<&'static mut SpillType> {
     let mut list = SPILLS.0.lock().unwrap();
     if let Some(t) = list
         .iter_mut()
-        .find(|t| t.device == device && t.keep == keep && t.lent == lent)
+        .find(|t| t.device == device && t.keep == keep && t.lent == lent && t.share == share)
     {
         // SAFETY: registered for the process, never freed; ggml reaches it through raw
         // pointers as before.
@@ -616,6 +730,7 @@ fn registered_as(device: usize, keep: usize, lent: bool) -> Option<&'static mut 
         gran: dg.max(hg),
         keep,
         lent,
+        share,
         // A lent step's graphs are CUDA graphs as in ggml-cuda's own buffers
         // (`post_alloc`'s passes go by the name).
         name: CString::new(if lent {

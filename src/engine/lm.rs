@@ -8393,9 +8393,12 @@ impl Worker {
         {}
         (
             if rings {
-                self.free_rings
-                    .pop()
-                    .expect("a free ring per admitted sequence")
+                // The lowest free ring: a decode state that spills keeps its VRAM for the
+                // first rings (`residency::ring_plan`), so a few users read theirs from VRAM.
+                let i = (0..self.free_rings.len())
+                    .min_by_key(|&i| self.free_rings[i])
+                    .expect("a free ring per admitted sequence");
+                self.free_rings.swap_remove(i)
             } else {
                 0
             },
