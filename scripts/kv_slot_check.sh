@@ -2,6 +2,8 @@
 # The KV slot cache's acceptance runs (docs/kv-slot-cache.md §5), for the Linux box.
 #
 #   scripts/kv_slot_check.sh test     cargo test --lib qsa_slot + slot_cache
+#   scripts/kv_slot_check.sh test-all cargo test --lib (the whole suite: the feature changed
+#                                     KvPool::new_tiered's signature and the engine's stats)
 #   scripts/kv_slot_check.sh build    scripts/build.sh ac922 (nvcc's first run over the kernels)
 #   scripts/kv_slot_check.sh log      serve with the cache on; print the startup log's
 #                                     slot-cache / host-tier lines (the VRAM accounting)
@@ -69,6 +71,9 @@ test)
     cargo test --lib qsa_slot
     cargo test --lib slot_cache
     ;;
+test-all)
+    cargo test --lib
+    ;;
 build)
     scripts/build.sh ac922
     ;;
@@ -116,6 +121,6 @@ ab)
     done
     ;;
 *)
-    sed -n '2,14p' "$0"
+    sed -n '2,15p' "$0"
     ;;
 esac
