@@ -9,7 +9,9 @@
 #   $BIN bench mixed --chat-streams 4 <concurrent decode flags>
 #   $BIN bench bandwidth --model $MODEL <700K conversation flags>   # G1's home cell
 #
-# A cell may declare its G2 floor on the line above the command:
-#   # expect decode>=2800
+# A cell may declare its floors on the line above the command:
+#   # expect decode>=2800 host>=1
+# decode is the run's phase-line tok/s (G2's weak cell); host is the load-time census's
+# host-tier tokens (G3's home: a spill cell must have some).
 # The script then fails the cell (G2) when the run's decode tok/s lands under the floor.
 #   $BIN bench bandwidth --model $MODEL <fits-in-vram flags>        # local-only cell

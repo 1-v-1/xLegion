@@ -47,6 +47,8 @@ while IFS= read -r line; do
         num=${rule#*"$op"}
         case $name in
           decode) got=$(echo "$out" | sed -n 's/.*then \([0-9.]*\) tok\/s.*/\1/p' | head -1) ;;
+          # G3's home, read from the load-time census: the host tier's tokens.
+          host)   got=$(echo "$out" | sed -n 's/.*host=\([0-9]*\).*/\1/p' | head -1) ;;
           *) got="" ;;
         esac
         if [ -n "$got" ] && awk -v g="$got" -v w="$num" -v o="$op" 'BEGIN{
