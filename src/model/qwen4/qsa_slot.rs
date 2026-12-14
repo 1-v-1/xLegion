@@ -293,6 +293,8 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let epoch = *ctl + 1;
         let claimed = ns as i32 + 1;
         let mut lookups = 0usize;
+        let mut stale = 0usize;
+        let mut evicted = 0usize;
         let mut misses: Vec<i32> = Vec::new();
         // 1. hits take this epoch and their reference bit; a missing block is claimed once.
         for tt in 0..tokens {
@@ -323,6 +325,7 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                         // this block number (the write-through dirtied it), or another block's
                         // number is in it. Give the slot back and take the block as a miss —
                         // the copy refills every cell.
+                        stale += 1;
                         *sob.add(b as usize) = 0;
                         *sblock.add(sl) = 0;
                         *sob.add(b as usize) = claimed;
@@ -371,6 +374,7 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             let old = *sblock.add(sl);
             if old > 0 {
                 *sob.add((old - 1) as usize) = 0;
+                evicted += 1;
             }
             *sblock.add(sl) = b + 1;
             *stamp.add(sl) = epoch;
@@ -386,9 +390,11 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             *ctl.add(3) = 1;
         }
         let c = ctl.add(4) as *mut u64;
-        *c = *c + placed as u64;
+        *c = *c + placed as u64; // misses (loads)
         *c.add(1) = *c.add(1) + lookups as u64;
-        *c.add(2) = *c.add(2) + 1;
+        *c.add(2) = *c.add(2) + 1; // calls
+        *c.add(3) = *c.add(3) + stale as u64; // the read-side heal's reloads
+        *c.add(4) = *c.add(4) + evicted as u64; // the slots the loads took over
         let (k_nb1, v_nb1) = (k.nb[1] as usize, v.nb[1] as usize);
         let (ks_nb1, vs_nb1) = (sk.nb[1] as usize, sv.nb[1] as usize);
         for idx in 0..placed {
@@ -446,6 +452,40 @@ unsafe fn cpu_slot_cells(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 *dst.add(i) = pad;
             }
         }
+    }
+}
+
+/// The resolve's counters (the map's `ctl`: Strata's misses/lookups/calls plus the two the
+/// read-side heal keeps — the stale reloads and the slots the loads took over; docs §4.9).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlotCounters {
+    /// Blocks loaded into slots (misses that were placed).
+    pub misses: u64,
+    /// Distinct block lookups the selections made.
+    pub lookups: u64,
+    /// Resolve calls.
+    pub calls: u64,
+    /// Resident blocks the read-side heal reloaded (docs §4.7-3).
+    pub stale: u64,
+    /// Slots the loads took over from an occupied entry.
+    pub evicted: u64,
+    /// A call's distinct blocks exceeded the slots' count (the readers fell through).
+    pub overflow: bool,
+}
+
+/// Reads one layer's map counters back — a synchronous device read, as Strata's end-of-request
+/// summary; the engine's stats poll does it per planned layer.
+pub fn counters(map: &Tensor<'_>, m: &MapLayout) -> SlotCounters {
+    let w = map.to_i32();
+    let at = |i: usize| w.get(i).copied().unwrap_or(0);
+    let u64_at = |i: usize| -> u64 { (at(i) as u32 as u64) | ((at(i + 1) as u32 as u64) << 32) };
+    SlotCounters {
+        misses: u64_at(m.ctl + 4),
+        lookups: u64_at(m.ctl + 6),
+        calls: u64_at(m.ctl + 8),
+        stale: u64_at(m.ctl + 10),
+        evicted: u64_at(m.ctl + 12),
+        overflow: at(m.ctl + 3) != 0,
     }
 }
 

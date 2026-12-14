@@ -349,6 +349,14 @@ pub struct EngineStats {
     pub generated_tokens: u64,
     pub kv_blocks_used: u32,
     pub kv_blocks_total: u32,
+    /// The KV slot cache's resolve counters since start (docs/kv-slot-cache.md §4.9): the
+    /// decode and verify steps' selections' block lookups, the loads they caused, the stale
+    /// reloads the read-side heal made and the slots the loads took over. 0 without
+    /// `--kv-slot-cache`.
+    pub kv_slot_lookups: u64,
+    pub kv_slot_misses: u64,
+    pub kv_slot_stale: u64,
+    pub kv_slot_evicted: u64,
     /// Routed expert selections served by resident slots or the host tier.
     pub expert_cache_hits: u64,
     pub expert_cache_misses: u64,

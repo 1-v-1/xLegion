@@ -73,6 +73,10 @@ pub struct Metrics {
     waiting_keys: Gauge,
     kv_blocks_used: Gauge,
     kv_blocks_total: Gauge,
+    kv_slot_lookups: Gauge,
+    kv_slot_misses: Gauge,
+    kv_slot_stale: Gauge,
+    kv_slot_evicted: Gauge,
     prefix_cache_hit_tokens: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
@@ -179,6 +183,26 @@ impl Metrics {
             &mut registry,
             "legion_engine_kv_blocks_total",
             "KV cache blocks available",
+        );
+        let kv_slot_lookups = gauge(
+            &mut registry,
+            "legion_engine_kv_slot_lookups",
+            "KV slot cache: block lookups of the decode and verify steps' selections since start",
+        );
+        let kv_slot_misses = gauge(
+            &mut registry,
+            "legion_engine_kv_slot_misses",
+            "KV slot cache: blocks loaded into the VRAM slots since start",
+        );
+        let kv_slot_stale = gauge(
+            &mut registry,
+            "legion_engine_kv_slot_stale",
+            "KV slot cache: stale reloads the read-side heal made since start",
+        );
+        let kv_slot_evicted = gauge(
+            &mut registry,
+            "legion_engine_kv_slot_evicted",
+            "KV slot cache: slots the loads took over since start",
         );
         let prefix_cache_hit_tokens = gauge(
             &mut registry,
@@ -326,6 +350,10 @@ impl Metrics {
             waiting_keys,
             kv_blocks_used,
             kv_blocks_total,
+            kv_slot_lookups,
+            kv_slot_misses,
+            kv_slot_stale,
+            kv_slot_evicted,
             prefix_cache_hit_tokens,
             kv_preemptions,
             spec_draft_tokens,
@@ -403,6 +431,10 @@ impl Metrics {
         self.waiting_keys.set(stats.waiting_keys.into());
         self.kv_blocks_used.set(stats.kv_blocks_used.into());
         self.kv_blocks_total.set(stats.kv_blocks_total.into());
+        self.kv_slot_lookups.set(stats.kv_slot_lookups as i64);
+        self.kv_slot_misses.set(stats.kv_slot_misses as i64);
+        self.kv_slot_stale.set(stats.kv_slot_stale as i64);
+        self.kv_slot_evicted.set(stats.kv_slot_evicted as i64);
         self.prefix_cache_hit_tokens
             .set(stats.prefix_cache_hit_tokens as i64);
         self.kv_preemptions.set(stats.preemptions as i64);

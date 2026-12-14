@@ -2398,6 +2398,36 @@ impl Executor {
         self.kv_slot_cache.as_ref()
     }
 
+    /// The slot caches' resolve counters summed over every stage's planned layers (docs §4.9):
+    /// a synchronous read of the maps, for the engine's stats poll. `None` without a slot
+    /// region.
+    pub fn kv_slot_counters(&self) -> Option<crate::model::qwen4::qsa_slot::SlotCounters> {
+        use crate::model::core::slot_cache::MapLayout;
+        use crate::model::qwen4::qsa_slot;
+        let mut sum = qsa_slot::SlotCounters::default();
+        let mut any = false;
+        for s in &self.stages {
+            let Some(plan) = s.kv.slot_cache() else {
+                continue;
+            };
+            let m = MapLayout::new(s.kv.n_blocks(), plan.n_slots);
+            for &il in &plan.layers {
+                let Some((_, _, map)) = s.kv.slot_tensors(il) else {
+                    continue;
+                };
+                let c = qsa_slot::counters(&map, &m);
+                sum.misses += c.misses;
+                sum.lookups += c.lookups;
+                sum.calls += c.calls;
+                sum.stale += c.stale;
+                sum.evicted += c.evicted;
+                sum.overflow |= c.overflow;
+                any = true;
+            }
+        }
+        any.then_some(sum)
+    }
+
     /// Prompt steps of at least `rows` query rows per sequence copy each sequence slot's span
     /// into the compute buffers before attention when it reaches past the slot's first `from`
     /// tokens and is at most `upto` long (#1153, [`Model::set_slot_stage`]); `rows` 0: never.

@@ -91,17 +91,16 @@ fn resolve_places_misses_and_copies() {
     assert_eq!(got[ctl], 1);
     assert_eq!(got[ctl + 2], 3);
     assert_eq!(got[ctl + 3], 0);
-    assert_eq!((ctl + 4) % 2, 0, "the counters start 8-byte aligned");
-    let counters: Vec<u64> = map
-        .bytes()
-        .chunks_exact(8)
-        .skip((ctl + 4) / 2)
-        .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
-        .collect();
+    let c = counters(&map, &m);
     assert_eq!(
-        (counters[0], counters[1], counters[2]),
-        (3u64, 3u64, 1u64),
+        (c.misses, c.lookups, c.calls),
+        (3, 3, 1),
         "misses, lookups, calls"
+    );
+    assert_eq!(
+        (c.stale, c.evicted, c.overflow),
+        (0, 0, false),
+        "a first resolve on empty slots evicts nothing"
     );
 
     // The copies are byte-exact: each placed slot holds its block's K and V rows.
@@ -248,6 +247,12 @@ fn resolve_reloads_a_dirtied_block() {
     };
     assert_eq!(second[m.blk_dirty + 1], 0, "the reload cleared the bit");
     assert_eq!(second[m.ctl], 2, "the epoch advanced");
+    let c = counters(&map, &m);
+    assert_eq!(
+        (c.stale, c.calls, c.misses, c.evicted),
+        (1, 2, 2, 0),
+        "the heal's reload counted; the freed slot was free, so nothing was evicted"
+    );
     let sl2 = second[m.slot_of_block + 1];
     assert!(
         (1..=ns as i32).contains(&sl2),

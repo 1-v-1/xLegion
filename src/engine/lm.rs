@@ -8121,6 +8121,12 @@ impl Worker {
                 s.waiting_classes = waiting.classes();
                 s.waiting_keys = waiting.waiting_keys();
                 s.kv_blocks_used = s.kv_blocks_total - self.pool.free_blocks();
+                if let Some(c) = self.exec.kv_slot_counters() {
+                    s.kv_slot_lookups = c.lookups;
+                    s.kv_slot_misses = c.misses;
+                    s.kv_slot_stale = c.stale;
+                    s.kv_slot_evicted = c.evicted;
+                }
                 if let Some(experts) = expert_stats {
                     s.expert_cache_hits = experts.hits;
                     s.expert_cache_misses = experts.misses;

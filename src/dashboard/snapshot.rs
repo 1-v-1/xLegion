@@ -83,6 +83,15 @@ pub struct EngineSnap {
     pub generated_tokens: u64,
     pub kv_blocks_used: u32,
     pub kv_blocks_total: u32,
+    /// The KV slot cache's resolve counters since start (docs/kv-slot-cache.md §4.9).
+    #[serde(default)]
+    pub kv_slot_lookups: u64,
+    #[serde(default)]
+    pub kv_slot_misses: u64,
+    #[serde(default)]
+    pub kv_slot_stale: u64,
+    #[serde(default)]
+    pub kv_slot_evicted: u64,
     pub prefix_cache_hit_tokens: u64,
     pub expert_cache_hits: u64,
     pub expert_cache_misses: u64,

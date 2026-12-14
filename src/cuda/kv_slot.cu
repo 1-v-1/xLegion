@@ -94,13 +94,15 @@ __device__ int slot_block_scan(int v, int *warp_sums, int &total) {
 }
 
 __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) {
-    __shared__ int s_nmiss, s_lookups, s_cut;
+    __shared__ int s_nmiss, s_lookups, s_cut, s_stale, s_evicted;
     __shared__ int warp_sums[32];
     const int epoch = p.ctl[0] + 1;
     const int claimed = p.n_slots + 1;
     if (threadIdx.x == 0) {
         s_nmiss = 0;
         s_lookups = 0;
+        s_stale = 0;
+        s_evicted = 0;
     }
     __syncthreads();
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once
@@ -131,6 +133,7 @@ __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) 
                     // every cell, so a reuse under the same number reads only this life's data.
                     // The CAS on the read value keeps two threads of one call (a verify step's
                     // rows sharing a block) from claiming it twice.
+                    atomicAdd(&s_stale, 1);
                     p.slot_block[sl] = 0;
                     if (atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
                         p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
@@ -183,8 +186,10 @@ __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) 
         }
         const int sl = p.miss_slot[k];
         const int old = p.slot_block[sl];
-        if (old > 0)
+        if (old > 0) {
             p.slot_of_block[old - 1] = 0;
+            atomicAdd(&s_evicted, 1);
+        }
         p.slot_block[sl] = b + 1;
         p.slot_stamp[sl] = epoch;
         p.slot_ref[sl] = 1;
@@ -199,9 +204,11 @@ __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) 
         if (placed < need)
             p.ctl[3] = 1;
         unsigned long long *c = reinterpret_cast<unsigned long long *>(p.ctl + 4);
-        c[0] += (unsigned long long) placed;
+        c[0] += (unsigned long long) placed;   // misses (loads)
         c[1] += (unsigned long long) s_lookups;
-        c[2] += 1ull;
+        c[2] += 1ull;                          // calls
+        c[3] += (unsigned long long) s_stale;  // the read-side heal's reloads
+        c[4] += (unsigned long long) s_evicted; // the slots the loads took over
     }
 }
 

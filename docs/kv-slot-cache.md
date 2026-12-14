@@ -305,12 +305,16 @@ MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft 
 
 ### 4.9 计数与观测
 
-每层 `ctl` u64：`lookups`（选中块去重后的查表数）、`misses`（resolve 载入数）、
-`evictions`（clock 清退数，Legion 增记）、`stale`（代际不吻合兜底次数）、`calls`、
-`overflow`。汇总进 `EngineStats`（`src/engine/mod.rs`，与 `kv_blocks_used/total` 同列）
-→ statusline（`--kv` 占用行旁）→ Prometheus `legion_engine_kv_slot_*`。判读口径：
-`misses / lookups` 是 miss 率；decode 稳态下它应随上下文增长而**不**线性涨（热点有界），
-涨了说明 `n_slots` 小于工作集。
+每层 `ctl` u64（已实现，`qsa_slot::SlotCounters` 读回）：`misses`（resolve 载入数）、
+`lookups`（选中块去重后的查表数）、`calls`、`stale`（读侧自愈的重灌次数，§4.7-3）、
+`evicted`（载入接管的已占 slot 数）、`overflow`。链路（已实现）：`Executor::
+kv_slot_counters()`（每 stage 每计划层同步读回，按层求和）→ worker 的 stats 轮询填
+`EngineStats.kv_slot_{lookups,misses,stale,evicted}` → replicas 合并 → `EngineSnap`
+（API JSON，`#[serde(default)]`）→ Prometheus `legion_engine_kv_slot_*` 四个 gauge。
+statusline 一行未接（P5 候选）。判读口径：`misses / lookups` 是 miss 率；decode 稳态
+下它应随上下文增长而**不**线性涨（热点有界），涨了说明 `n_slots` 小于工作集；
+`stale` 持续大于 0 说明块号复用频繁（长会话 churn），`evicted` 接近 `misses` 说明
+容量在硬顶。
 
 ## 5. 实施分期
 
@@ -319,7 +323,7 @@ MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft 
 | P1 ✅ 代码已落（分支 `kv-slot-cache`） | 参数 + fit 接线 + slot 区/驻留图分配（不读不写，计数全零）：`--kv-slot-cache`（serve.rs）、`slot_cache::plan/slot_bytes/slot_blocks/MapLayout`（新模块 + 单测）、`KvPool::new_tiered` 的 slot 张量、`Executor::set_kv_slot_cache`、加载路径的设备段让位 + 启动日志 | Mac `cargo check --lib` 与基线逐条相同（25 个 Linux-only 错误恒定）、test cfg 下新文件零错误；**待 Linux 机**：`cargo test --lib slot_cache`、整机构建、`--kv-slot-cache 0` 同图、开起来看日志与显存账 |
 | P2 ✅ 代码已落（分支 `kv-slot-cache`） | resolve/copy 核（`src/cuda/kv_slot.cu`，Strata 移植 + +1 偏置）+ write-through（`qsa_slot::mirror`：`qsa_slot_cells` 核 + 同一 `set_rows`）+ `qsa_attn` 的 `attention_resolved`（slot 三输入、节点参数 0 标记、decode 两核按 stamp==epoch 选 base、CPU 参考同步）+ decode/verify 接线（`sparse_paged`）与写钩子（`KvPool::write` 旁） | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、`qsa_slot` 三个 CPU 单测（落位/拷贝逐字节/代际 stamp/pad 映射）；**待 Linux 机**：`cargo test --lib qsa_slot`、整机构建、greedy 开/关对拍、C=1 长上下文 decode 提速 |
 | P3 ✅ 代码已落（分支 `kv-slot-cache`） | 块易主失效，实现为读侧自愈（§4.7-3）：身份检查 + 每块 `blk_dirty` 位（write-through 置位、resolve 载入清位）+ stale 分支双 CAS；prompt 旁路 P2 已接 | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、4 个 CPU 单测（含同号复用自愈与脏位置/清）；**待 Linux 机**：`cargo test --lib qsa_slot`、多序列混跑 + 抢占压测无错读、radix 命中路径输出不变 |
-| P4 | 计数/metrics/statusline + `docs/serving.md` 条目 + A/B bench | `--kv-host-tokens` 单独 vs +slot cache 的 decode tok/s、miss 率、显存占用三件套 |
+| P4 ✅ 代码已落（分支 `kv-slot-cache`；statusline 与 serving.md 条目留 P5） | resolve 核 stale/evicted 计数 + `SlotCounters` 读回 + `EngineStats`/replicas/`EngineSnap`/Prometheus 四 gauge 全链路 | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、计数断言进单测；**待 Linux 机**：`cargo test --lib qsa_slot`、`--kv-host-tokens` 单独 vs +slot cache 的 decode tok/s、miss 率、显存占用三件套 A/B |
 | P5（可选） | 懒写穿（读时校验代际、免 write-through）、钉尾块、auto 定容调优 | 以 P4 的 A/B 为基线逐项量 |
 
 ## 6. 正确性论证要点（review 清单）
