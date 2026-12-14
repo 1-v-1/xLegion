@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Legion reads Basalt's packs · Legion</title>
+  <meta name="description" content="Legion now loads Basalt's single-file .basalt pack of Qwen4-35B-A3B as stored: 56 tok/s for one user on a DGX Spark, 47% above the NVFP4 safetensors.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Legion reads Basalt's packs · Legion">
+  <meta property="og:description" content="Legion now loads Basalt's single-file .basalt pack of Qwen4-35B-A3B as stored: 56 tok/s for one user on a DGX Spark, 47% above the NVFP4 safetensors.">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta">2026-12-14 · <a href="./">all posts</a></p>
+      <h1>Legion reads Basalt's packs</h1>
+      <p class="lede"><a href="https://github.com/jesdga95/basalt">Basalt</a> is Jesús Gulfo's MIT-licensed engine for
+      Qwen4-35B-A3B on the GB10, and it ships the model as one file, a <code>.basalt</code> pack with its own
+      quantization. Legion can now take that file as <code>--model</code> and read it as it is stored: no conversion
+      step, no dequantized copy. On one DGX Spark it decodes one user at 56 tok/s, 47% above the RadixArk NVFP4
+      safetensors.</p>
+      <div class="stats">
+        <div class="stat"><b>56.2</b><span>tok/s, 1 user, Basalt pack (safetensors: 38.2)</span></div>
+        <div class="stat"><b>140.5</b><span>tok/s total, 4 users (safetensors: 113.1)</span></div>
+        <div class="stat"><b>18 s</b><span>load, 20.1 GiB of weights</span></div>
+      </div>
+      <h2>What's in a pack</h2>
+      <p>A pack is a 64 KiB header and a list of named sections, each at a 2 MiB boundary. Basalt quantizes Qwen's BF16
+      checkpoint itself: the experts are NVFP4 in ggml's block layout with a per-expert scale, the attention, DeltaNet and
+      shared-expert projections and the output head are int8 rows with one FP32 scale each, the hyper-connection mixers
+      are FP8 rows, the n-gram table is IQ4_NL, and a JSON section carries the GGUF metadata and tokenizer. Legion maps
+      each part onto a kernel it already has: the experts and the small tensors are read in place, the int8 rows become
+      <code>Q8_0</code> blocks (the same codes, the row scale rounded to F16, at most 0.06% off), the FP8 mixers BF16.
+      The reader sits beside the GGUF and safetensors loaders, behind one format check, so other packed formats can
+      slot in the same way.</p>
+      <figure class="chart">
+        <h3>Qwen4-35B-A3B, one DGX Spark</h3>
+        <p class="note">tok/s; the same Legion build and command, <code>--model</code> RadixArk's NVFP4 safetensors vs
+        Basalt's pack.</p>
+        <div class="legend"><span><i></i>safetensors</span><span><i class="after"></i>Basalt pack</span></div>
+        <div class="bars">
+          <div class="bar-row">
+            <div class="lab">1 user<small>mean of 3 chats</small></div>
+            <div class="track">
+              <div class="b"><i style="width:67.8%"></i><span>38.2</span></div>
+              <div class="b after"><i style="width:100%"></i><span>56.2 (+47%)</span></div>
+            </div>
+          </div>
+          <div class="bar-row">
+            <div class="lab">4 users<small>total</small></div>
+            <div class="track">
+              <div class="b"><i style="width:80.5%"></i><span>113.1</span></div>
+              <div class="b after"><i style="width:100%"></i><span>140.5 (+24%)</span></div>
+            </div>
+          </div>
+        </div>
+      </figure>
+      <p>Decode is faster because the dense weights and head are 8-bit instead of BF16. Prefill is a little slower:
+      4,209 vs 4,413 tok/s at 8K, 4,019 vs 4,642 at 32K.</p>
+      <h2>Same model, different quantization</h2>
+      <p>The pack and RadixArk's checkpoint are two quantizations of the same model, so they don't give the same text.
+      Over 23 prompts the first token's top choice agrees 83% of the time (mean KL 0.17 nats over the top 20), and 96.6%
+      of the decode positions agree (mean KL 0.03). The tokenizers give the same prompts, the answers are clean, and with
+      thinking on the reasoning comes back split from the answer. The pack has no Jinja chat template, so
+      <code>--chat-template-file</code> passes RadixArk's. The pack's own MTP layer, DFlash drafter and vision tower
+      aren't read yet. Thanks to Basalt for the format and for publishing the pack
+      (<a href="https://github.com/eelgaev/Legion/pull/413">#413</a>).</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+</body>
+</html>

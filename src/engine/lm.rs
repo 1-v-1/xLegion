@@ -1296,6 +1296,9 @@ pub struct LmConfig {
     /// where a GPU tower (its weights and largest image's scratch) left the context no room on
     /// a small GPU (#1214).
     pub vision_cpu: bool,
+    /// `--chat-template-file`: a Jinja chat template used instead of the model's
+    /// (`tokenizer.chat_template`), e.g. for a Basalt pack, which ships none for Qwen4.
+    pub chat_template_file: Option<std::path::PathBuf>,
     /// Model id reported by /v1/models; `None` takes `general.name` or the file name.
     pub model_name: Option<String>,
     pub device: DeviceChoice,
@@ -1875,6 +1878,7 @@ impl LmConfig {
             mmproj: None,
             no_mmproj: false,
             vision_cpu: false,
+            chat_template_file: None,
             model_name: None,
             device,
             ctx_size: 8192,
@@ -4475,12 +4479,17 @@ impl LmEngine {
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
         let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
-        let effort_switch = gguf
-            .get_str("tokenizer.chat_template")
-            .map_or(think_budget::Switch::None, |src| {
-                think_budget::Switch::of(&src)
-            });
-        let template = match gguf.get_str("tokenizer.chat_template") {
+        // `--chat-template-file` before the model's own.
+        let template_src = match &cfg.chat_template_file {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
+            })?),
+            None => gguf.get_str("tokenizer.chat_template"),
+        };
+        let effort_switch = template_src
+            .as_deref()
+            .map_or(think_budget::Switch::None, think_budget::Switch::of);
+        let template = match template_src {
             Some(src) => {
                 let text = |id: Option<u32>| {
                     id.and_then(|i| tokenizer.token_text(i))

@@ -2,6 +2,7 @@
 //! IBM AC922. See `docs/architecture.md` for the module map.
 
 pub mod api;
+pub mod basalt;
 pub mod bench;
 pub mod chat_template;
 pub mod cpu;
@@ -15,6 +16,7 @@ pub mod hw;
 pub mod kv;
 pub mod load_io;
 pub mod model;
+pub mod model_file;
 pub mod node;
 pub mod ptx;
 pub mod residency;

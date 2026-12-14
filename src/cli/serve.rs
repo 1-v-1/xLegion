@@ -146,6 +146,11 @@ pub(super) struct ModelArgs {
     /// Text only: do not load the vision tower an HF checkpoint ships.
     #[arg(long)]
     pub no_mmproj: bool,
+    /// A Jinja chat template file used instead of the model's own: for a model that ships none
+    /// (a Basalt `.basalt` pack of Qwen4-35B-A3B, which Basalt renders with its own encoder:
+    /// pass the checkpoint's `tokenizer-compat/chat_template.jinja`), or to try another one.
+    #[arg(long, value_name = "FILE")]
+    pub chat_template_file: Option<PathBuf>,
     /// Where the model runs. Default: `cuda` when this binary was built with CUDA and the
     /// driver shows a CUDA device, else `cpu`.
     #[arg(long = "device", value_enum, value_name = "DEVICE")]
@@ -2376,6 +2381,7 @@ pub async fn run(
                 mmproj: e.model.mmproj.clone(),
                 no_mmproj: e.model.no_mmproj,
                 vision_cpu: false,
+                chat_template_file: e.model.chat_template_file.clone(),
                 model_name: e
                     .model_name
                     .or_else(|| e.model.hfmodel.as_deref().and_then(hfmodel::repo_id)),

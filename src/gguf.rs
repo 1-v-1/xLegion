@@ -255,7 +255,8 @@ impl GgufFile {
     /// Opens a GGUF file (any shard of a split model) with the companion files its metadata
     /// names next to it (DeepSeek-V4.1-Flash's Engram tables, [`companion_path`]), or a Hugging
     /// Face safetensors checkpoint directory, which is synthesized as the GGUF llama.cpp's
-    /// converter would write ([`crate::hf`]).
+    /// converter would write ([`crate::hf`]), or a Basalt `.basalt` pack ([`crate::basalt`]);
+    /// [`crate::model_file::detect`] tells them apart.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
         Self::open_with(path, &crate::hf::OpenOptions::default())
     }
@@ -266,10 +267,13 @@ impl GgufFile {
         hf: &crate::hf::OpenOptions,
     ) -> Result<Self, GgufError> {
         let path = path.as_ref();
-        if path.is_dir() {
-            return crate::hf::open(path, hf);
+        match crate::model_file::detect(path) {
+            crate::model_file::Format::Safetensors => crate::hf::open(path, hf),
+            crate::model_file::Format::Basalt => crate::basalt::open(path),
+            crate::model_file::Format::Gguf => {
+                unmerge::apply(companion::attach(split::open(path)?)?)
+            }
         }
-        unmerge::apply(companion::attach(split::open(path)?)?)
     }
 
     fn open_single(path: &Path) -> Result<Self, GgufError> {

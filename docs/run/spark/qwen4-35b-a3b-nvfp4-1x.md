@@ -86,6 +86,48 @@ The first token comes from a prompt step, the decode positions from decode steps
 W4A4 prompt experts (`--nvfp4-a4 experts`, the two `-stationary` flags need it) are most of the prefill gain and most
 of the first token's KL: without them (the second row) prefill is 6,043 / 6,175 / 5,402.
 
+## Legion, Basalt's pack
+
+`--model` can also be Basalt's single-file pack of this model, `Qwen4-35B-A3B-NVFP4.basalt` from
+`jesdga/Qwen4-35B-A3B-Basalt` (Basalt, github.com/jesdga95/basalt, MIT), read as stored. It is Basalt's own
+quantization of Qwen's BF16 checkpoint, not RadixArk's: calibrated NVFP4 experts, the dense projections and head as
+int8 rows, the hyper-connection mixers as FP8 rows, the n-gram table IQ4_NL. The pack ships no Jinja chat template
+(Basalt renders Qwen4 chats with its own encoder), so pass the RadixArk checkpoint's compatibility template, the one
+the safetensors command reads:
+
+```sh
+legion serve \
+  --model Qwen4-35B-A3B-NVFP4.basalt \
+  --chat-template-file RadixArk/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 131072 \
+  --prefix-cache-states 0
+```
+
+How each part is read: the NVFP4 experts in place (with their per-expert scales); the int8 dense projections and
+head as `Q8_0` (the codes as stored, each row's FP32 scale rounded to F16, at most 0.06% on this pack), which decode
+reads at half the bytes of the BF16 checkpoint; the FP8 mixer matrices as BF16; the rest in place. The load takes
+18 s and 20.1 GiB (the safetensors checkpoint: 18 s, 22.2 GiB). The pack's MTP layer, DFlash 2 drafter and vision
+tower are not read yet; `--spec dflash --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2` drafts beside it.
+
+One Spark, 2026-12-14, one server each, the same binary and client as the measurements below:
+
+| `--model` | 3 chats | 4 users | 8K | 32K |
+|--|--|--:|--:|--:|
+| RadixArk safetensors | 37.8 / 38.3 / 38.6 | 113.1 | 4,413 | 4,642 |
+| Basalt pack | 56.2 / 56.1 / 56.2 | 140.5 | 4,209 | 4,019 |
+| Basalt pack, `--spec dflash` | 70.1 / 120.5 / 77.3 | 148.4 | 4,190 | 4,054 |
+
+1 user is 47% faster and 4 users 24% (decode reads the 8-bit dense weights and head instead of BF16); prefill is 5%
+slower at 8K and 13% at 32K (the `Q8_0` prompt-step matmuls; not profiled yet).
+
+Against the safetensors checkpoint (23 prompts, the first token's top 20 log-probabilities, then 64 greedy tokens):
+first-token top-1 agreement 83% (mean KL 0.17 nats), decode positions 96.6% (mean KL 0.03); both tokenizers give the
+same prompt token counts. The two are different quantizations of the same model, so the text differs (both answer
+cleanly); a chat with thinking on returns the reasoning and the answer split.
+
 ## Long context
 
 The first command with `--ctx-size 1048576` (the model's native context). One 1M context and the 16 sequences share
