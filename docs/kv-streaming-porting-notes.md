@@ -578,6 +578,14 @@ blocks/served；现在加 `slots_idle_gib`：槽池在"活着但没活干"（loc
 （register 时求和的每块字节）供 worker 换算。判据从此在日志里：`slots_idle_gib` 持续高于
 阈值 = G4 没满足；为 0 或低于阈值 = 满足。
 
+### 4.10.34 取证脚本的硬检查（2026-12-14）
+
+`scripts/kv_evidence.sh` 从"打印读数"升级成"下判决"：每格跑完，`kind=6` 计数 > 0 =
+FAIL(G1)；任一账本行的 `slots_idle_gib` 超过 `KV_IDLE_GIB`（默认 2.0）= FAIL(G4)；缺
+census 行 = WARN。任一格 FAIL 则退出码 1——矩阵跑完的退出码就是四条不变量的判决，
+不用人眼扫。`scripts/kv_cells.example` 是 cells 文件的模板（四种 regime 各一格：
+单发长 prefill、并发 decode、700K 对话、装得下的 local-only 格）。
+
 ## 5. 分期与决策点
 
 - **Phase 0 — 测量，先于一切实现**：插桩已实现（`LEGION_DEBUG_KV_STATS=1`，

@@ -1,0 +1,11 @@
+# One command line per cell; $BIN and $MODEL expand inside. The lines below are the
+# shapes the refactor was judged on - replace the invocations with the real ones (the
+# flags live on `legion bench bandwidth` / `bench mixed` / `serve`), keep one cell per
+# regime: single-shot long prefill, concurrent decode, fits, spills. The script judges
+# G1 (kind=6 == 0) and G4 (slots_idle_gib under KV_IDLE_GIB, default 2.0) and prints
+# the census / ledger / phase lines under each header.
+#
+#   $BIN bench bandwidth --model $MODEL <single-shot 200K flags>
+#   $BIN bench mixed --chat-streams 4 <concurrent decode flags>
+#   $BIN bench bandwidth --model $MODEL <700K conversation flags>   # G1's home cell
+#   $BIN bench bandwidth --model $MODEL <fits-in-vram flags>        # local-only cell
