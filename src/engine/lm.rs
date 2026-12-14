@@ -8344,6 +8344,16 @@ impl Worker {
     /// blocks. Bounded per poll and to single-owner blocks (`ref_count == 1`): shared
     /// blocks wait for a radix rewrite, a later cut's problem. The copies run on the
     /// default stream, so the next step's launches order behind them.
+    /// Re-point every table entry that still names `old` at `new` (§4.10.30).
+    fn retable(seq: &mut Seq, old: u32, new: crate::kv::BlockId) {
+        let n = seq.table.blocks().len();
+        for i in 0..n {
+            if seq.table.blocks()[i].0 == old {
+                seq.table.replace(i, new);
+            }
+        }
+    }
+
     fn migrate_live_blocks(
         pool: &mut BlockPool,
         n_stages: usize,
@@ -8392,13 +8402,13 @@ impl Worker {
         for &(old, new) in &pairs {
             let old_id = crate::kv::BlockId(old);
             let new_id = crate::kv::BlockId(new);
-            for seq in decoding.iter_mut().chain(prefilling.iter_mut()) {
-                let n = seq.table.blocks().len();
-                for i in 0..n {
-                    if seq.table.blocks()[i].0 == old {
-                        seq.table.replace(i, new_id);
-                    }
-                }
+            // Two loops, not a chained iter_mut: the two slices carry different
+            // lifetimes and `.chain` would have to unify them.
+            for seq in decoding.iter_mut() {
+                Self::retable(seq, old, new_id);
+            }
+            for seq in prefilling.iter_mut() {
+                Self::retable(seq, old, new_id);
             }
             // The copy is queued; the old block's last owner is gone.
             pool.decref(old_id);
