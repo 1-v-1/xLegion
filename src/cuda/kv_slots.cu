@@ -292,9 +292,10 @@ __global__ void resolve_kernel(int32_t* __restrict__ sel, long long sel_nb1, int
     // the copy would use (`prefill_link_gb_s` is near the whole of it), it selects blocks
     // once and consumes them inside this prompt, and a 3072-token stride would rewrite the
     // window with rows the decode steps never ask for again. Strata does the same thing for
-    // the same reason (§1.6). The write-through in step 1 still runs - a resident slot must
-    // still be refreshed or the next step reads old bytes - and skipping the walk also keeps
-    // the reported shares describing decode, which is the traffic this feature can act on.
+    // the same reason (§1.6). Freshness is not what the walk decides any more - the
+    // write-time mirror runs after each layer's write whether or not a walk runs
+    // (§4.10.26) - so skipping the walk on a prompt step costs no freshness; what it keeps
+    // is the reported shares describing decode, which is the traffic this feature can act on.
     // `n_tok` is what a step writes per sequence: 1 decoding, k+1 verifying (far under this),
     // hundreds or thousands in a prompt. Getting the side wrong only means one step is not
     // optimised; nothing here depends on it for correctness.
