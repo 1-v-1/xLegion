@@ -222,13 +222,13 @@ unsafe fn cuda_resolve(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             tokens: tokens as i32,
             k_only: k_only as i32,
             k: k.data as *const u8,
-            k_nb1: k.nb[1],
+            k_nb1: k.nb[1] as i64,
             v: v.data as *const u8,
-            v_nb1: v.nb[1],
+            v_nb1: v.nb[1] as i64,
             ks: sk.data as *mut u8,
             vs: sv.data as *mut u8,
-            ks_nb1: sk.nb[1],
-            vs_nb1: sv.nb[1],
+            ks_nb1: sk.nb[1] as i64,
+            vs_nb1: sv.nb[1] as i64,
         };
         launched(
             "qsa_slot_resolve",
