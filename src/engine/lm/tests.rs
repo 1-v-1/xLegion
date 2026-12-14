@@ -1466,3 +1466,20 @@ fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
     let e = tp_fit_error(fit::FitError::Measure(LoadError::Device("x".into())));
     assert!(matches!(e, LoadError::Device(m) if m == "x"));
 }
+
+/// §4.10.30: the migration's selection rule, tested where it used to hide: host-side
+/// blocks only, single-owner only, live tables only, bounded by the device range's free
+/// count and the per-poll cap.
+#[test]
+fn migration_takes_only_what_the_device_range_can_hold() {
+    let fast = 100usize;
+    let slow = vec![90u32, 100, 101, 102, 103, 104];
+    let two_owners = |b: u32| if b == 102 { 2 } else { 1 };
+    let live = vec![100u32, 102, 104];
+    let got = Worker::migration_candidates(3, fast, &slow, two_owners, &live, 256);
+    assert_eq!(got, vec![100, 104], "host-side, single-owner, live, bound 3");
+    let got = Worker::migration_candidates(1, fast, &slow, |b| 1, &live, 256);
+    assert_eq!(got, vec![100], "the free count caps the take");
+    let got = Worker::migration_candidates(10, fast, &slow, |b| 1, &[], 256);
+    assert!(got.is_empty(), "nothing live names a host block");
+}

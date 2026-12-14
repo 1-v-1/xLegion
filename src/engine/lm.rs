@@ -8380,6 +8380,29 @@ impl Worker {
     /// blocks. Bounded per poll and to single-owner blocks (`ref_count == 1`): shared
     /// blocks wait for a radix rewrite, a later cut's problem. The copies run on the
     /// default stream, so the next step's launches order behind them.
+    /// The migration's selection rule as a pure function (§4.10.30): host-side blocks
+    /// with a single owner that a live sequence's table names, least-id first, at most
+    /// `bound` and at most what the device range can hold free. Testable without a
+    /// Worker, which is where the rule used to hide.
+    #[allow(clippy::type_complexity)]
+    fn migration_candidates(
+        free_fast: usize,
+        fast: usize,
+        slow_used: &[u32],
+        ref_of: impl Fn(u32) -> u32,
+        live: &[u32],
+        bound: usize,
+    ) -> Vec<u32> {
+        slow_used
+            .iter()
+            .copied()
+            .filter(|b| (*b as usize) >= fast)
+            .filter(|b| ref_of(*b) == 1)
+            .filter(|b| live.binary_search(b).is_ok())
+            .take(bound.min(free_fast))
+            .collect()
+    }
+
     /// Re-point every table entry that still names `old` at `new` (§4.10.30).
     fn retable(seq: &mut Seq, old: u32, new: crate::kv::BlockId) {
         let n = seq.table.blocks().len();
@@ -8408,14 +8431,14 @@ impl Worker {
         }
         live.sort_unstable();
         live.dedup();
-        let candidates: Vec<u32> = pool
-            .slow_used()
-            .into_iter()
-            .filter(|b| *b >= fast as u32)
-            .filter(|b| pool.ref_count(crate::kv::BlockId(*b)) == 1)
-            .filter(|b| live.binary_search(b).is_ok())
-            .take(BOUND.min(free_fast))
-            .collect();
+        let candidates = Self::migration_candidates(
+            free_fast,
+            fast,
+            &pool.slow_used(),
+            |b| pool.ref_count(crate::kv::BlockId(b)),
+            &live,
+            BOUND,
+        );
         if candidates.is_empty() {
             return 0;
         }
