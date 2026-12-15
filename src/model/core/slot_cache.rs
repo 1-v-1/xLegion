@@ -84,6 +84,59 @@ impl MapLayout {
     }
 }
 
+/// The runtime bypass (docs §4.6, Strata's "a context of N cells or fewer is not
+/// streamed"): while the pool's blocks in use fit the slot count, the cache machinery
+/// (resolve, mirror) stands down and the attention reads the pools directly — a context
+/// the region covers whole pays no mechanism tax at all. Hysteresis keeps a workload
+/// sitting on the boundary from flapping: in at or under 90% of the slots for three
+/// consecutive polls, out at or over 95% for three more.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct BypassState {
+    in_streak: u32,
+    out_streak: u32,
+    on: bool,
+}
+
+impl BypassState {
+    /// One stats poll's observation (`blocks_in_use` against `slots`): `true` while the
+    /// bypass stands. A transition to `false` (back to streaming) is the caller's cue to
+    /// invalidate the slots — they hold pre-bypass copies nobody refreshed.
+    pub fn step(&mut self, blocks_in_use: usize, slots: usize) -> bool {
+        if slots == 0 {
+            return self.on;
+        }
+        if self.on {
+            self.in_streak = 0;
+            if blocks_in_use.saturating_mul(100) >= slots.saturating_mul(95) {
+                self.out_streak += 1;
+            } else {
+                self.out_streak = 0;
+            }
+            if self.out_streak >= 3 {
+                self.on = false;
+                self.out_streak = 0;
+            }
+        } else {
+            self.out_streak = 0;
+            if blocks_in_use.saturating_mul(10) <= slots.saturating_mul(9) {
+                self.in_streak += 1;
+            } else {
+                self.in_streak = 0;
+            }
+            if self.in_streak >= 3 {
+                self.on = true;
+                self.in_streak = 0;
+            }
+        }
+        self.on
+    }
+
+    /// Whether the bypass stands now.
+    pub fn on(&self) -> bool {
+        self.on
+    }
+}
+
 /// What a pool's slot region holds: `n_slots` blocks per layer of `layers` (docs §4.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotCachePlan {

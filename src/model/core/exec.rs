@@ -2398,6 +2398,20 @@ impl Executor {
         self.kv_slot_cache.as_ref()
     }
 
+    /// Drives every stage pool's runtime bypass (docs §4.6) from the worker's stats poll.
+    pub fn set_slot_bypass(&self, on: bool) {
+        for s in &self.stages {
+            s.kv.set_slot_bypass(on);
+        }
+    }
+
+    /// Signals every stage pool's one-shot map clear (a bypass transition).
+    pub fn set_slot_clear(&self) {
+        for s in &self.stages {
+            s.kv.set_slot_clear();
+        }
+    }
+
     /// The slot region's size — `(resident tokens per layer, layers, bytes over all of
     /// them)` — for the dashboard's KV panel while the cache runs (docs §4.9). Every planned
     /// layer belongs to exactly one stage's pool, so the global sum is the region's size.

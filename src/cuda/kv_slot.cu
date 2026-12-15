@@ -54,6 +54,7 @@ struct legion_qsa_slot_resolve {
     int32_t n_tok;  // tokens per sequence (row tt belongs to sequence tt / n_tok)
     int32_t tokens; // n_tok × n_seqs
     int32_t k_only; // the layer keeps K only: copy no V run
+    int32_t clear;  // the bypass just stood down: unclaim every block first
     // The authoritative pools and the slots (bytes per cell from the tensors' nb[1]).
     const char *k;
     int64_t k_nb1;
@@ -97,6 +98,13 @@ __device__ int slot_block_scan(int v, int *warp_sums, int &total) {
 __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) {
     __shared__ int s_nmiss, s_lookups, s_cut, s_stale, s_evicted;
     __shared__ int warp_sums[32];
+    if (p.clear) {
+        // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies nobody
+        // refreshed — unclaim every block and free every slot before this step resolves.
+        for (int i = threadIdx.x; i < p.n_blocks; i += blockDim.x) p.slot_of_block[i] = 0;
+        for (int i = threadIdx.x; i < p.n_slots; i += blockDim.x) p.slot_block[i] = 0;
+        __syncthreads();
+    }
     const int epoch = p.ctl[0] + 1;
     const int claimed = p.n_slots + 1;
     if (threadIdx.x == 0) {

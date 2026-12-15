@@ -73,6 +73,7 @@ pub fn resolve<'a>(
     k: Tensor<'a>,
     v: Tensor<'a>,
     k_only: bool,
+    clear: bool,
 ) -> Option<Tensor<'a>> {
     let (sk, sv, map) = kv.slot_tensors(il)?;
     let sv = sv.unwrap_or(sk);
@@ -82,7 +83,7 @@ pub fn resolve<'a>(
         types::I32,
         [1, 1, 1, 1],
         &[map, sk, sv, k, v, sel, table],
-        &[nb as i32, ns as i32, k_only as i32],
+        &[nb as i32, ns as i32, k_only as i32, clear as i32],
     ))
 }
 
@@ -154,6 +155,7 @@ mod cuda {
         pub n_tok: i32,
         pub tokens: i32,
         pub k_only: i32,
+        pub clear: i32,
         pub k: *const u8,
         pub k_nb1: i64,
         pub v: *const u8,
@@ -196,6 +198,16 @@ unsafe fn cuda_resolve(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         }
         let m = MapLayout::new(nb, ns);
         let base = map.data as *mut i32;
+        if params[3] != 0 {
+            // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies
+            // nobody refreshed — unclaim every block and free every slot first.
+            for i in 0..nb {
+                *base.add(m.slot_of_block).add(i) = 0;
+            }
+            for i in 0..ns {
+                *base.add(m.slot_block).add(i) = 0;
+            }
+        }
         let tokens = sel.ne[1] as usize;
         let n_seqs = table.ne[1] as usize;
         let p = cuda::SlotResolve {
@@ -221,6 +233,7 @@ unsafe fn cuda_resolve(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
             },
             tokens: tokens as i32,
             k_only: k_only as i32,
+            clear: clear as i32,
             k: k.data as *const u8,
             k_nb1: k.nb[1] as i64,
             v: v.data as *const u8,

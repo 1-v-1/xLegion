@@ -3251,8 +3251,25 @@ impl Arch for Qwen4Params {
         // before the attention reads, and the attention reads what the resolve placed; the
         // prompt steps bypass (§4.6) and read the pools alone.
         let tokens = q.ne()[2] * q.ne()[3];
-        let resolve = if tokens <= qsa_attn::DECODE_TOKENS {
-            qsa_slot::resolve(pass.ctx, pass.kv, il, sel, table, k, v, !m.hp.kv_has_v(il))
+        // With the pool's authoritative copy entirely in the host tier (device span zero,
+        // docs §4.2) the streaming path serves every step, prompt included — there is no
+        // device-resident pool to read directly. And while the runtime bypass stands
+        // (§4.6), the machinery is down and the attention reads the pools.
+        let streamed = pass.kv.hbm_blocks() == 0;
+        let resolve = if !pass.kv.slot_bypass()
+            && (streamed || tokens <= qsa_attn::DECODE_TOKENS)
+        {
+            qsa_slot::resolve(
+                pass.ctx,
+                pass.kv,
+                il,
+                sel,
+                table,
+                k,
+                v,
+                !m.hp.kv_has_v(il),
+                pass.kv.take_slot_clear(),
+            )
         } else {
             None
         };

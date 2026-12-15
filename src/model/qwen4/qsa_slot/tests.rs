@@ -315,3 +315,56 @@ fn slot_cells_map_residents_and_pad() {
     let m = MapLayout::new(nb, ns);
     assert_eq!(map.to_i32()[m.blk_dirty + 1], 1);
 }
+
+#[test]
+fn resolve_clears_the_map_after_a_bypass() {
+    let (nb, ns) = (8, 4);
+    let ctx = Context::new(32, 32);
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+    let m = MapLayout::new(nb, ns);
+    let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
+    let sk = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let sv = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
+    let k = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
+    let v = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
+    let sel = input(types::I32, &[5, 1]);
+    let table = input(types::I32, &[nb as i64, 1]);
+
+    // The clear flag stands for the step after a bypass transition.
+    let resolve = ctx.external_with(
+        &RESOLVE,
+        types::I32,
+        [1, 1, 1, 1],
+        &[map, sk, sv, k, v, sel, table],
+        &[nb as i32, ns as i32, 0, 1],
+    );
+    let mut graph = ctx.new_graph(8);
+    graph.expand(resolve.as_output());
+    let mut backend = cpu();
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+
+    // A map as the bypass left it: block 2 claimed in slot 1, an old epoch on it, and the
+    // slot's pre-bypass bytes never refreshed.
+    let mut pre = vec![0i32; MapLayout::len_with(nb, ns)];
+    pre[m.slot_of_block + 2] = 2;
+    pre[m.slot_block + 1] = 3;
+    pre[m.slot_stamp + 1] = 7;
+    map.set_i32(&pre);
+    sel.set_i32(&[1, 2 * 64 + 2, -1, -1, -1]);
+
+    backend.compute(&graph).unwrap();
+    let got = map.to_i32();
+
+    // The stale claim is gone: block 2 is claimed anew (this step selects it) and lands
+    // under the new epoch; no slot keeps the pre-bypass stamp.
+    let sl = got[m.slot_of_block + 2];
+    assert!((1..=ns as i32).contains(&sl), "block 2 re-claimed: {sl}");
+    assert_eq!(got[m.slot_block + (sl - 1) as usize], 3);
+    assert_eq!(got[m.slot_stamp + (sl - 1) as usize], 1, "the fresh epoch");
+    for j in 0..ns {
+        assert_ne!(got[m.slot_stamp + j], 7, "slot {j} keeps the pre-bypass stamp");
+    }
+    let c = crate::model::qwen4::qsa_slot::counters(&map, &m);
+    assert_eq!((c.misses, c.lookups), (1, 1));
+}

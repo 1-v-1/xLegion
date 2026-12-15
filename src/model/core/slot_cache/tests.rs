@@ -1,3 +1,4 @@
+use super::BypassState;
 use super::*;
 
 fn indexed_all(il: usize) -> bool {
@@ -87,4 +88,27 @@ fn yielded_blocks_cover_the_slot_bytes() {
         10,
         "a zero block size never divides by zero"
     );
+}
+
+#[test]
+fn the_bypass_hysteresis_flaps_only_at_the_edges() {
+    let mut st = BypassState::default();
+    // Three consecutive polls at or under 90% of the slots stand the bypass up…
+    assert!(!st.step(50, 100));
+    assert!(!st.step(50, 100));
+    assert!(st.step(50, 100));
+    // …and it holds through everything under 95%.
+    assert!(st.step(94, 100));
+    assert!(st.step(95, 100));
+    // Three consecutive polls at or over 95% stand it back down.
+    assert!(st.step(96, 100));
+    assert!(st.step(96, 100));
+    assert!(!st.step(96, 100));
+    // A single good poll does not bring it back: the streak restarts.
+    assert!(!st.step(50, 100));
+    assert!(!st.step(50, 100));
+    assert!(st.step(50, 100));
+    // No slots, no bypass.
+    let mut empty = BypassState::default();
+    assert!(!empty.step(0, 0));
 }

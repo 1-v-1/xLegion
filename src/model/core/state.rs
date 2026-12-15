@@ -152,6 +152,12 @@ pub struct KvPool {
     /// `slot_map-{il}` tensors in `ctx` for its layers. P1 allocates them; the resolve step
     /// (P2) reads and writes them.
     slot_plan: Option<SlotCachePlan>,
+    /// The runtime bypass (docs §4.6): while it stands, resolve and mirror step aside and
+    /// the attention reads the pools; the worker's stats poll drives it with hysteresis.
+    slot_bypass: std::sync::atomic::AtomicBool,
+    /// One-shot: the next resolve clears the residency map first — the slots hold
+    /// pre-bypass copies nobody refreshed while the bypass stood.
+    slot_clear: std::sync::atomic::AtomicBool,
     /// Per layer index: the rotated key dimensions of a compact cache (#551), 0 for a plain one.
     /// A compact layer's `cache_k` holds per cell and kv head one granule of `head_dim + r`
     /// values, `[K rotated (r) | V not rotated | V rotated (r)]`, in the V type, and one pad
@@ -574,6 +580,8 @@ impl KvPool {
             pkey,
             slot_blocks: 0,
             slot_plan: slot,
+            slot_bypass: std::sync::atomic::AtomicBool::new(false),
+            slot_clear: std::sync::atomic::AtomicBool::new(false),
             compact,
             k_only,
             views,
@@ -659,6 +667,27 @@ impl KvPool {
     /// The VRAM hot-slot region's plan (`--kv-slot-cache`), if this pool has one.
     pub fn slot_cache(&self) -> Option<&SlotCachePlan> {
         self.slot_plan.as_ref()
+    }
+
+    /// Whether the runtime bypass stands (docs §4.6): the cache machinery is down, the
+    /// attention reads the pools.
+    pub fn slot_bypass(&self) -> bool {
+        self.slot_bypass.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The controller's drive: whether the bypass stands now.
+    pub fn set_slot_bypass(&self, on: bool) {
+        self.slot_bypass.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The controller's transition signal: the next resolve invalidates the map first.
+    pub fn set_slot_clear(&self) {
+        self.slot_clear.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Takes the one-shot clear: `true` exactly once per transition.
+    pub fn take_slot_clear(&self) -> bool {
+        self.slot_clear.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Layer `il`'s cache row width (`(head_dim + compact) × n_head_kv`): what a step's K/V

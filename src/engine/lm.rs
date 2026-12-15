@@ -2376,7 +2376,10 @@ fn fit_tp_cache(
             TpTier::Off => 0,
         };
         if host > 0 {
-            if device == 0 || device + host < ctx_blocks {
+            // With `--kv-slot-cache` on, a zero device span is the shape, not the error:
+            // the region holds the VRAM and the pool's authoritative copy sits in the host
+            // tier end to end (docs §4.2, Strata's mode 1).
+            if (device == 0 && cfg.kv_slot_cache == 0) || device + host < ctx_blocks {
                 return Err(LoadError::NoRoom(format!(
                     "--kv-host-tokens {}: with the {} tokens the GPUs hold next to {} MiB of \
                      compute buffers per GPU, that is short of the {asked}-token context",
@@ -6140,6 +6143,13 @@ impl LmEngine {
             // they would have held fall to the host tier, so the pool still holds every cell.
             // Per GPU the binding one is the stage whose slot bytes weigh most against its own
             // block bytes.
+            // The region takes its own VRAM (docs §4.2, Strata mode 1): the pool's
+            // authoritative copy sits in the host tier end to end, so cache and pool stop
+            // competing for the same free memory — the span this fit measured stays with
+            // the region, and the resolve/copy path serves every read (§4.6).
+            if slot_plan.is_some() {
+                hbm_blocks = 0;
+            }
             let mut slot_give = 0;
             if let Some(p) = &slot_plan {
                 slot_give = layout
@@ -6173,7 +6183,10 @@ impl LmEngine {
                         "KV slot cache: the give-up is capped at half the device segment's blocks — the slot region overcommits the rest; lower --kv-slot-cache to fit it"
                     );
                 }
-                hbm_blocks = hbm_blocks.saturating_sub(slot_give).max(1);
+                hbm_blocks = hbm_blocks.saturating_sub(slot_give);
+                if slot_plan.is_none() {
+                    hbm_blocks = hbm_blocks.max(1);
+                }
                 host_blocks += slot_give;
             }
             // Sequence slots: each slot's first blocks in VRAM.
@@ -7105,6 +7118,8 @@ impl LmEngine {
             ring_ckpts_log: cfg.ring_checkpoint_log,
             call_undeclared: cfg.undeclared_tool_calls,
             saved: SavedStates::new(saved_slots),
+            slot_bypass: Default::default(),
+            slot_bypass_on: false,
             prefix_interval: cfg.prefix_cache_interval,
             gather: cfg.deterministic_gather,
             admit_gather: cfg.admit_gather,
@@ -7561,6 +7576,9 @@ struct Worker {
     pool: BlockPool,
     /// Prompt prefixes whose KV blocks are kept for reuse (`None`: prefix caching off).
     radix: Option<RadixCache>,
+    /// The runtime bypass's hysteresis (docs §4.6) and its state after the last poll.
+    slot_bypass: crate::model::core::slot_cache::BypassState,
+    slot_bypass_on: bool,
     saved: SavedStates,
     /// [`LmConfig::prefix_cache_interval`].
     prefix_interval: usize,
@@ -8147,6 +8165,18 @@ impl Worker {
                     s.kv_slot_tokens = tokens as u64;
                     s.kv_slot_layers = layers as u32;
                     s.kv_slot_bytes = bytes;
+                }
+                // The runtime bypass (docs §4.6): while the pool's blocks in use fit the
+                // slots, the cache machinery stands down and the attention reads the pools;
+                // a transition invalidates the slots, whose copies no one refreshed while
+                // the bypass stood.
+                if let Some(p) = self.exec.kv_slot_cache() {
+                    let on = self.slot_bypass.step(s.kv_blocks_used as usize, p.n_slots);
+                    if on != self.slot_bypass_on {
+                        self.slot_bypass_on = on;
+                        self.exec.set_slot_bypass(on);
+                        self.exec.set_slot_clear();
+                    }
                 }
                 if let Some(experts) = expert_stats {
                     s.expert_cache_hits = experts.hits;

@@ -5128,16 +5128,19 @@ impl Model {
         // in the resident blocks' slots, right beside the pool's write — a no-op without
         // `--kv-slot-cache`. The fused `kv_append` path above needs no hook: a slot region
         // implies a host tier, and `direct_caches` is `None` with one.
-        crate::model::qwen4::qsa_slot::mirror(
-            ctx,
-            &mut pass.graph.borrow_mut(),
-            pass.kv,
-            il,
-            k,
-            v,
-            cells,
-            pass.kv.cache_row(il),
-        );
+        let mirroring = !pass.kv.slot_bypass();
+        if mirroring {
+            crate::model::qwen4::qsa_slot::mirror(
+                ctx,
+                &mut pass.graph.borrow_mut(),
+                pass.kv,
+                il,
+                k,
+                v,
+                cells,
+                pass.kv.cache_row(il),
+            );
+        }
         pass.kv
             .write(ctx, &mut pass.graph.borrow_mut(), il, k, v, cells);
         Ok(Some((k, v)))
