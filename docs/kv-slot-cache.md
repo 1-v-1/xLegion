@@ -347,13 +347,16 @@ host 段机器上本就不存在（全 VRAM 池装不下 4.2M token 加权重）
 ② 钉尾块 / 懒写穿——append 块不再每步 dirty→重灌（−10 拷贝/步、−20 launch/步）；
 ③ `need=0` 时连 copy 的 launch 都省（① 的变体，需设备侧预判）。
 
-**prefill 侧的税（后到，实测签名更硬）**：prompt 步旁路 resolve 但 mirror 照跑
-（§4.6），每 chunk 每层 3 节点 + ~3 MB 散写全叠在 prefill 的 critical path 上——
-小上下文全 VRAM 的 prefill 实测 3K tok/s，关窗同工况 7K（旧分支同形状：开窗
-1263 vs 关窗 3089，归因「写穿刷新本身是 prefill 的税」）。开 cache 后设备段
-封顶到一半、prefill 的 KV 更早落 host 是第二税，小一个量级。修法旧分支已验：
-懒写穿——写时只盖脏章（一次小 op），重读时才拷（resolve 的 stale 分支接住），
-prompt 步刷新归零；移植即 P5 的下一刀（mark op + resolve 挂 barrier 接线）。
+**prefill 侧的税（归因待验证）**：小上下文全 VRAM 的 prefill 实测 3K tok/s，
+关窗同工况 7K。本分支代码里 prefill 期间与关窗不同的项有三：① 设备段被封顶到
+一半（让位封顶，与 `--kv-slot-cache` 大小无关）→ 池的设备段更小 → prefill 的
+KV 写更早落 host（链路写进 prefill 的 critical path）；② prompt 步旁路 resolve
+但 mirror 照跑（§4.6），每 chunk 每层 3 节点 + 散写；③ 多出的图节点。哪笔主导
+**未验**——旧废弃分支（窗口 carve-out 一代）的 1263/3089 与懒写穿/自动旁路是
+另一代机制的产物，只作假设不作假据。判别器在本机：`legion bench --workload
+bandwidth` 打 link 字节列——同一个小上下文 prefill 开/关各跑一次比 link GB：
+开 ≫ 关 → ① 主导（修法是定容/让位，不是写穿）；相当 → ②/③ 主导（修法是懒写穿：
+写时盖脏章、重读才拷、prompt 刷新归零；resolve 的 stale 分支现成接住）。
 
 A/B 判读口径：26K 档 on ≈ off ± 几个点（税与省的链路读对冲）；120K + 并发档
 on > off（省的链路读主导）；两档都带 `kv_slot_*` 计数与显存账。
