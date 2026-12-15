@@ -185,6 +185,14 @@ slot_bytes = n_slots × KV_BLOCK × Σ_qsa层 layer_block_bytes(il)   （每 GPU
   `--kv-host-tokens` auto 的日志先例）；
 - `--kv-vmm` lend（#814）与 slot cache 同抢余量：两者同开时 lend 让位（warn 一次）。
 
+
+**region 开时的形状（已落）**：池子的设备段归零——`hbm_blocks = 0`，权威副本整本
+在 host tier，region 自己 cudaMalloc 一份显存。于是缓存和池子不再抢同一份自由显存
+（20K prefill 的 3K vs 7K 那笔账的主因），让位/半帽在 region 开时自然失效
+（`hbm/2 = 0`），fit 的 `device == 0` NoRoom 闸对 region 开着。代价：prefill 的读
+必须走 resolve/copy（没有设备段可读），写整本落 host（20K ≈ 1 GB 链路写，摊在秒级
+prefill 里是零头）。
+
 ### 4.3 驻留图（每层、全 device 定址、图内烘焙）
 
 每层一张 `slot_map-{il}`（i32，`MapLayout` 定偏移，P1 已实现为单张量而非 Strata 的
@@ -271,6 +279,14 @@ MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft 
 的收益形态（小随机读、热点重复）只在 decode/verify 出现。旁路判据用现有
 `prompts_only` / step 形状即可，不新造概念。（作废分支在这里走过"自动旁路判据"的
 弯路，见 §7——本期先静态旁路，测出需求再谈自动。）
+
+**两条后到的旁路（已落）**。其一，**设备段为零时全步流式**：region 开着时池子的
+权威副本整本在 host（§4.2），没有「设备段原地读」可退，resolve/copy 服务每一步，
+prompt 步照跑（Strata 的 mode 1 同形）。其二，**运行期旁路（§4.6 的自动形态）**：
+worker 的 stats 轮询看 `kv_blocks_used` 对 `n_slots`——连续三次 ≤90% 开旁路
+（resolve/mirror 全停，attention 直读池子），连续三次 ≥95% 关；过渡的那一步
+resolve 带 `clear` 参数先清驻留图（旁路期间没人刷新过 slot 副本，清掉重 claim），
+滞回在 `slot_cache::BypassState`，单测覆盖。上下文完全盖得住的负载从此零机制税。
 
 ### 4.7 什么时候清退
 
