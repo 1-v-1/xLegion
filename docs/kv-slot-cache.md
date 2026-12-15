@@ -324,6 +324,32 @@ statusline 一行未接（P5 候选）。判读口径：`misses / lookups` 是 m
 `stale` 持续大于 0 说明块号复用频繁（长会话 churn），`evicted` 接近 `misses` 说明
 容量在硬顶。
 
+### 4.10 全命中为什么不等于模式 0 的速度：机制税
+
+命中率免掉的是**带宽税**（热块不再每 token 过链路读）；免不掉的是**机制税**——
+每步每层照付、与命中率无关的节点：
+
+| 项（每步 × 每计划层） | 代价 | 实测签名 |
+|---|---|---|
+| resolve 核（扫选择、打 stamp） | 1 次 launch | 100% 命中也要扫一遍才知道命中 |
+| copy 核 launch（无 miss 时核内早退，launch 照付） | 1 次 launch | — |
+| mirror：`slot_cells` + 2×`set_rows` | 3 次 launch | 写穿每步跑 |
+| append 块整块重灌（每步被 dirty） | 1 次 host→VRAM 拷贝 | `loads ≈ 层数 × 步/s`（实测 400.2/s = 10 层 × 40 步/s） |
+| attention 的 `cbase` 间接寻址 | 每位置几条指令 | 可忽略 |
+
+合计 ~50 次额外 launch/步 ≈ 0.2–0.5 ms，对 ~10 ms 的步长即 **2–5%**——「全命中
+却不到模式 0」的缺口量级。模式 0 一个这些节点都没有；Strata 的 mode 1 也付同样的
+税（resolve+copy 同在它的图里），故这是设计固有税，不是实现的缺陷。模式 0 在
+host 段机器上本就不存在（全 VRAM 池装不下 4.2M token 加权重），全命中时 on-arm
+≈ 模式 0 减机制税。
+
+砍税顺序（P5，均有实测签名）：① resolve+copy 并成一次 launch（−10 launch/步）；
+② 钉尾块 / 懒写穿——append 块不再每步 dirty→重灌（−10 拷贝/步、−20 launch/步）；
+③ `need=0` 时连 copy 的 launch 都省（① 的变体，需设备侧预判）。
+
+A/B 判读口径：26K 档 on ≈ off ± 几个点（税与省的链路读对冲）；120K + 并发档
+on > off（省的链路读主导）；两档都带 `kv_slot_*` 计数与显存账。
+
 ## 5. 实施分期
 
 | 期 | 内容 | 验收 |
