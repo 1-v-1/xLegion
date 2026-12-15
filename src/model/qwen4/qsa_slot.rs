@@ -192,7 +192,12 @@ unsafe fn cuda_resolve(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         let (map, sk, sv, k, v, sel, table) =
             (src(0), src(1), src(2), src(3), src(4), src(5), src(6));
         let params = crate::ggml::external_params(dst);
-        let (nb, ns, k_only) = (params[0] as usize, params[1] as usize, params[2] != 0);
+        let (nb, ns, k_only, clear) = (
+            params[0] as usize,
+            params[1] as usize,
+            params[2] != 0,
+            params[3] != 0,
+        );
         if sk.nb[1] != k.nb[1] || (!k_only && sv.nb[1] != v.nb[1]) {
             return Err("qsa_slot_resolve: the slot tensors' rows differ from the pools'".into());
         }
@@ -291,6 +296,16 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             (src(0), src(1), src(2), src(3), src(4), src(5), src(6));
         let m = MapLayout::new(nb, ns);
         let base = map.data as *mut i32;
+        if params[3] != 0 {
+            // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies
+            // nobody refreshed — unclaim every block and free every slot first.
+            for i in 0..nb {
+                *base.add(m.slot_of_block).add(i) = 0;
+            }
+            for i in 0..ns {
+                *base.add(m.slot_block).add(i) = 0;
+            }
+        }
         let (ctl, sob, dirty, sblock, stamp, refb, sgen) = (
             base.add(m.ctl),
             base.add(m.slot_of_block),
