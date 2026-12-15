@@ -8126,6 +8126,12 @@ impl Worker {
                     s.kv_slot_misses = c.misses;
                     s.kv_slot_stale = c.stale;
                     s.kv_slot_evicted = c.evicted;
+                    s.kv_slot_overflow = c.overflow;
+                }
+                if let Some((tokens, layers, bytes)) = self.exec.kv_slot_extent() {
+                    s.kv_slot_tokens = tokens as u64;
+                    s.kv_slot_layers = layers as u32;
+                    s.kv_slot_bytes = bytes;
                 }
                 if let Some(experts) = expert_stats {
                     s.expert_cache_hits = experts.hits;

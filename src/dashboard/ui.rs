@@ -1421,7 +1421,7 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         let all = e.prompt_tokens + e.prefix_cache_hit_tokens;
         (all > 0).then(|| e.prefix_cache_hit_tokens as f64 * 100.0 / all as f64)
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::raw(format!(
             "VRAM {} tok  host {} tok",
             tokens(h.kv_device_tokens),
@@ -1443,6 +1443,34 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
             h.kv_types.as_deref().unwrap_or("n/a")
         )),
     ];
+    // The slot cache's own metrics (docs/kv-slot-cache.md §4.9), the way the expert panel
+    // shows the expert cache's: the region's size, the hit rate and the load rate over the
+    // interval, and what the read-side heal and the clock did with it. Off: one dim line.
+    let r = app.rates.as_ref();
+    if e.kv_slot_layers > 0 {
+        lines.push(Line::raw(format!(
+            "slots {} tok/layer × {} layers  {} ({} GiB)",
+            tokens(e.kv_slot_tokens),
+            e.kv_slot_layers,
+            gib(e.kv_slot_bytes),
+            tokens(e.kv_slot_tokens * u64::from(e.kv_slot_layers)),
+        )));
+        lines.push(Line::raw(format!(
+            "slot hit rate {}  loads {:.1}/s  (misses {} / lookups {})",
+            pct(r.and_then(|r| r.kv_slot_hit_rate).map(|v| v * 100.0)),
+            r.map_or(0.0, |r| r.kv_slot_miss_per_s),
+            tokens(e.kv_slot_misses),
+            tokens(e.kv_slot_lookups),
+        )));
+        lines.push(Line::raw(format!(
+            "stale {}  evicted {}  overflow {}",
+            e.kv_slot_stale,
+            e.kv_slot_evicted,
+            if e.kv_slot_overflow { "ON" } else { "off" },
+        )));
+    } else {
+        lines.push(Line::styled("slot cache: off", dim()));
+    }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 

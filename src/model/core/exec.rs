@@ -2398,6 +2398,18 @@ impl Executor {
         self.kv_slot_cache.as_ref()
     }
 
+    /// The slot region's size — `(resident tokens per layer, layers, bytes over all of
+    /// them)` — for the dashboard's KV panel while the cache runs (docs §4.9). Every planned
+    /// layer belongs to exactly one stage's pool, so the global sum is the region's size.
+    pub fn kv_slot_extent(&self) -> Option<(usize, usize, u64)> {
+        let p = self.kv_slot_cache.as_ref()?;
+        Some((
+            p.tokens,
+            p.layers.len(),
+            crate::model::core::slot_cache::slot_bytes(&self.model.hp, self.kv_types(), p) as u64,
+        ))
+    }
+
     /// The slot caches' resolve counters summed over every stage's planned layers (docs §4.9):
     /// a synchronous read of the maps, for the engine's stats poll. `None` without a slot
     /// region.

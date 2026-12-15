@@ -1225,6 +1225,22 @@ fn rates_between_two_snapshots() {
 }
 
 #[test]
+fn rates_carry_the_kv_slot_cache() {
+    let mut a = ac922(10.0);
+    let mut b = ac922(12.0);
+    a.engine.kv_slot_layers = 40;
+    a.engine.kv_slot_tokens = 65_536;
+    a.engine.kv_slot_lookups = 100;
+    a.engine.kv_slot_misses = 10;
+    b.engine.kv_slot_lookups = 300;
+    b.engine.kv_slot_misses = 34;
+    let r = Rates::between(&a, &b);
+    // The interval's 200 lookups took 24 loads: 88% served from the slots, 12 loads a second.
+    assert_eq!(r.kv_slot_hit_rate, Some(1.0 - 24.0 / 200.0));
+    assert!(close(r.kv_slot_miss_per_s, 12.0));
+}
+
+#[test]
 fn gpm_memory_rate_is_utilization_times_peak() {
     let r = Rates::between(&gb10(1.0), &gb10(2.0));
     assert!(close(r.memory[0].measured_gb_s.unwrap(), 0.6 * 273.0));

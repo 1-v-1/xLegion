@@ -357,6 +357,13 @@ pub struct EngineStats {
     pub kv_slot_misses: u64,
     pub kv_slot_stale: u64,
     pub kv_slot_evicted: u64,
+    /// The KV slot cache's region as it runs (docs/kv-slot-cache.md §4.9): resident tokens
+    /// per sparse-attention layer, the layers with slots, the region's bytes over all of them,
+    /// and the last resolve's overflow. Zero / `false` without `--kv-slot-cache`.
+    pub kv_slot_tokens: u64,
+    pub kv_slot_layers: u32,
+    pub kv_slot_bytes: u64,
+    pub kv_slot_overflow: bool,
     /// Routed expert selections served by resident slots or the host tier.
     pub expert_cache_hits: u64,
     pub expert_cache_misses: u64,

@@ -92,6 +92,16 @@ pub struct EngineSnap {
     pub kv_slot_stale: u64,
     #[serde(default)]
     pub kv_slot_evicted: u64,
+    /// The KV slot cache's region as it runs (docs/kv-slot-cache.md §4.9): resident tokens
+    /// per layer, the layers with slots, the region's bytes, the last resolve's overflow.
+    #[serde(default)]
+    pub kv_slot_tokens: u64,
+    #[serde(default)]
+    pub kv_slot_layers: u32,
+    #[serde(default)]
+    pub kv_slot_bytes: u64,
+    #[serde(default)]
+    pub kv_slot_overflow: bool,
     pub prefix_cache_hit_tokens: u64,
     pub expert_cache_hits: u64,
     pub expert_cache_misses: u64,
@@ -318,6 +328,10 @@ pub struct Rates {
     /// Draft tokens accepted per verify step, and tokens appended per verify step.
     pub accepted_per_step: Option<f64>,
     pub expert_hit_rate: Option<f64>,
+    /// The KV slot cache's share of the interval's block lookups served without a load, and
+    /// the loads per second (docs/kv-slot-cache.md §4.9).
+    pub kv_slot_hit_rate: Option<f64>,
+    pub kv_slot_miss_per_s: f64,
     /// Routed experts streamed or staged from the host, GB/s.
     pub expert_stream_gb_s: f64,
     pub prefix_hit_tok_s: f64,
@@ -401,6 +415,10 @@ impl Rates {
         let hits = e.expert_cache_hits.saturating_sub(p.expert_cache_hits);
         let misses = e.expert_cache_misses.saturating_sub(p.expert_cache_misses);
         let expert_hit_rate = (hits + misses > 0).then(|| hits as f64 / (hits + misses) as f64);
+        let lookups = e.kv_slot_lookups.saturating_sub(p.kv_slot_lookups);
+        let slot_misses = e.kv_slot_misses.saturating_sub(p.kv_slot_misses);
+        let kv_slot_hit_rate = (lookups > 0).then(|| 1.0 - slot_misses as f64 / lookups as f64);
+        let kv_slot_miss_per_s = rate(e.kv_slot_misses as f64, p.kv_slot_misses as f64, seconds);
         let streamed = |s: &EngineSnap| {
             (s.prefill.experts_streamed + s.decode.experts_streamed + s.draft.experts_streamed)
                 as f64
@@ -480,6 +498,8 @@ impl Rates {
             decode_tok_s,
             accepted_per_step,
             expert_hit_rate,
+            kv_slot_hit_rate,
+            kv_slot_miss_per_s,
             expert_stream_gb_s,
             prefix_hit_tok_s,
             links,

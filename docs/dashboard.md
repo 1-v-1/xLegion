@@ -65,8 +65,9 @@ lines can hold request headers and bodies).
 The snapshot (`version: 1`) holds cumulative counters, so a client turns two snapshots into
 rates and a missed one loses nothing: `header` (model, quant from the file name, layout, GPUs,
 context, sequences, drafter, version), `engine` (requests by state, tokens, KV blocks, prefix
-and expert cache hits, speculative counts, model bytes by kind of step and by stage, step
-phases), `requests` (one row per request in flight), `latency` (TTFT and ITL p50/p95 over five
+and expert cache hits, the KV slot cache's counters and region size, speculative counts, model
+bytes by kind of step and by stage, step phases), `requests` (one row per request in flight),
+`latency` (TTFT and ITL p50/p95 over five
 minutes), `hw` (whether the hardware sampler runs, and why not), `gpus` (NVML per GPU with its
 link and memory gauges; another rank's GPU has its `rank`), `network` (the tensor-parallel
 exchange between machines) and `ranks` (with tensor parallelism over machines: each rank's host

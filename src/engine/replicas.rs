@@ -330,6 +330,8 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.kv_slot_misses += s.kv_slot_misses;
         out.kv_slot_stale += s.kv_slot_stale;
         out.kv_slot_evicted += s.kv_slot_evicted;
+        // The region's size is the same configuration on every replica; the first one's stands.
+        out.kv_slot_overflow |= s.kv_slot_overflow;
         out.expert_cache_hits += s.expert_cache_hits;
         out.expert_cache_misses += s.expert_cache_misses;
         out.expert_cache_slots += s.expert_cache_slots;
