@@ -1445,26 +1445,30 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
     ];
     // The slot cache's own metrics (docs/kv-slot-cache.md §4.9), the way the expert panel
     // shows the expert cache's: the region's size, the hit rate and the load rate over the
-    // interval, and what the read-side heal and the clock did with it. Off: one dim line.
+    // interval, and what the read-side heal and the clock did with it. The lines stay short
+    // (the panel is a quarter of the screen; nothing may run past one and a half of them).
+    // Off: one dim line.
     let r = app.rates.as_ref();
     if e.kv_slot_layers > 0 {
         lines.push(Line::raw(format!(
-            "slots {} tok/layer × {} layers  {} ({} GiB)",
+            "slots {} tok/layer × {} layers",
             tokens(e.kv_slot_tokens),
             e.kv_slot_layers,
-            gib(e.kv_slot_bytes),
-            tokens(e.kv_slot_tokens * u64::from(e.kv_slot_layers)),
         )));
         lines.push(Line::raw(format!(
-            "slot hit rate {}  loads {:.1}/s  (misses {} / lookups {})",
+            "region {} GiB   hit {}  loads {:.1}/s",
+            gib(e.kv_slot_bytes),
             pct(r.and_then(|r| r.kv_slot_hit_rate).map(|v| v * 100.0)),
             r.map_or(0.0, |r| r.kv_slot_miss_per_s),
-            tokens(e.kv_slot_misses),
-            tokens(e.kv_slot_lookups),
         )));
         lines.push(Line::raw(format!(
-            "stale {}  evicted {}  overflow {}",
+            "misses {} / lookups {}  stale {}",
+            tokens(e.kv_slot_misses),
+            tokens(e.kv_slot_lookups),
             e.kv_slot_stale,
+        )));
+        lines.push(Line::raw(format!(
+            "evicted {}  overflow {}",
             e.kv_slot_evicted,
             if e.kv_slot_overflow { "ON" } else { "off" },
         )));
