@@ -6153,7 +6153,8 @@ impl LmEngine {
                             .iter()
                             .filter(|&&il| stage.contains(&il))
                             .map(|&il| pool_hp.kv_cell_bytes(il, types) * KV_BLOCK)
-                            .sum();
+                            .sum::<usize>()
+                            * p.n_slots;
                         slot_cache::slot_blocks(tier_stage_bytes[si], bytes)
                     })
                     .max()

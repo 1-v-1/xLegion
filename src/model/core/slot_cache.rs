@@ -124,10 +124,14 @@ pub fn plan(
 /// Bytes the plan's slot region takes over `hp`'s layers: one block of K and V per slot (no
 /// indexer keys — those stay in VRAM with the pool, as Strata's indexer rows do), per layer.
 pub fn slot_bytes(hp: &Hparams, types: KvTypes, plan: &SlotCachePlan) -> usize {
+    // One block's bytes per layer — times the layers' slot count: every layer holds
+    // `n_slots` blocks of the region, not one (the 696320 that read as 0.0 GiB was a
+    // single block's worth over the ten layers).
     plan.layers
         .iter()
         .map(|&il| hp.kv_cell_bytes(il, types) * KV_BLOCK)
-        .sum()
+        .sum::<usize>()
+        * plan.n_slots
 }
 
 /// How many of the fit's blocks ( [`block_bytes` `exec.kv_block_bytes()`-sized, over all the
