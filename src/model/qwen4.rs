@@ -3251,9 +3251,12 @@ impl Arch for Qwen4Params {
         // before the attention reads, and the attention reads what the resolve placed; the
         // prompt steps bypass (§4.6) and read the pools alone.
         let tokens = q.ne()[2] * q.ne()[3];
-        let resolved = tokens <= qsa_attn::DECODE_TOKENS
-            && qsa_slot::resolve(pass.ctx, pass.kv, il, sel, table, k, v, !m.hp.kv_has_v(il))
-                .is_some();
+        let resolve = if tokens <= qsa_attn::DECODE_TOKENS {
+            qsa_slot::resolve(pass.ctx, pass.kv, il, sel, table, k, v, !m.hp.kv_has_v(il))
+        } else {
+            None
+        };
+        let resolved = resolve.is_some();
         let slots = if resolved {
             // A K-only layer's slots have no V: the attention never reads one, and the resolve
             // copies no V run for it (`k_only`).
@@ -3264,7 +3267,7 @@ impl Arch for Qwen4Params {
             None
         };
         Ok(qsa_attn::attention_resolved(
-            pass.ctx, q, k, v, table, sel, span, slots,
+            pass.ctx, q, k, v, table, sel, span, slots, resolve,
         ))
     }
 

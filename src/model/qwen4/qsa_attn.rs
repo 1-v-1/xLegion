@@ -871,7 +871,7 @@ pub fn attention_within<'a>(
     sel: Tensor<'a>,
     span: i32,
 ) -> Tensor<'a> {
-    attention_nodes(ctx, q, k, v, table, sel, span, None)
+    attention_nodes(ctx, q, k, v, table, sel, span, None, None)
 }
 
 /// [`attention_within`], with the slot cache's tensors (docs/kv-slot-cache.md §4.5): `slots` =
@@ -889,10 +889,16 @@ pub fn attention_resolved<'a>(
     sel: Tensor<'a>,
     span: i32,
     slots: Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>)>,
+    barrier: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let tokens = q.ne()[2] * q.ne()[3];
     let slots = if tokens > DECODE_TOKENS { None } else { slots };
-    attention_nodes(ctx, q, k, v, table, sel, span, slots)
+    let barrier = if tokens > DECODE_TOKENS {
+        None
+    } else {
+        barrier
+    };
+    attention_nodes(ctx, q, k, v, table, sel, span, slots, barrier)
 }
 
 /// [`attention_within`]'s body: the node with the slot cache's three extra inputs when there
@@ -907,6 +913,7 @@ fn attention_nodes<'a>(
     sel: Tensor<'a>,
     span: i32,
     slots: Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>)>,
+    barrier: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let [d, n_head, n_tok, n_seqs] = q.ne();
     let tokens = n_tok * n_seqs;
@@ -922,6 +929,13 @@ fn attention_nodes<'a>(
     let has_slots = slots.is_some();
     if let Some((sk, sv, map)) = slots {
         args.extend([sk, sv, map]);
+    }
+    // The resolve node's own output, unread: a trailing src that puts the resolve in this
+    // node's dependency closure — without it the resolve node belonged to no graph (an
+    // orphaned output is never expanded) and never ran, and every step read the pools with
+    // the slots' stamps still zero. The op reads srcs 0..=7 by the mark; 8 is this.
+    if let Some(b) = barrier {
+        args.push(b);
     }
     // The slot cache's mark at its own parameter (`P_SLOTS`, the last free one): the prompt
     // path's `P_FOLD`/`P_SPAN` keep 0..=8, and a decode node carrying the mark must not read

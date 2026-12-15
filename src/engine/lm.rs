@@ -6159,6 +6159,20 @@ impl LmEngine {
                     })
                     .max()
                     .unwrap_or(0);
+                // The device segment keeps at least half of its blocks for the pool's own
+                // device-resident span: the region overcommits the remainder (the device span
+                // is a scheduling cap, the slot tensors allocate beside it), but giving the
+                // whole headroom to the region left the pool one block a stage — `VRAM 64 tok`
+                // on the box — with every miss crossing the link and nothing resident.
+                let wanted = slot_give;
+                slot_give = wanted.min(hbm_blocks / 2);
+                if slot_give < wanted {
+                    tracing::info!(
+                        slot_give,
+                        wanted,
+                        "KV slot cache: the give-up is capped at half the device segment's blocks — the slot region overcommits the rest; lower --kv-slot-cache to fit it"
+                    );
+                }
                 hbm_blocks = hbm_blocks.saturating_sub(slot_give).max(1);
                 host_blocks += slot_give;
             }
