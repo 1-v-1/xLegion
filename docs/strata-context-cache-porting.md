@@ -341,18 +341,28 @@ Phase 4.4（多会话缓存）依赖 Phase 0，可选
 `cargo test --lib` 停在 25 个 Linux-only 基线错、新/触文件零提及；`rustfmt --check` 干净。
 
 **待跑（Linux 6×V100）**——一键脚本 `scripts/kv_cooling_evidence.sh`（硬判决、exit 1
-on FAIL；`MODEL`/`COMMON_FLAGS`/`REF_DECODE`/`REF_PREFILL` 经环境变量注入）：
+on FAIL；`MODEL`/`COMMON_FLAGS`/`COOL_FLAGS` 经环境变量注入，A/B 基线同跑现测）：
 
 ```sh
-# the acceptance box, with the flags this machine's runs use
-MODEL=/path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf COMMON_FLAGS="--ctx-size 131072 --max-seqs 4 --kv-cache-tokens 131072 \
-              --kv-host-tokens 4194304 --prefix-cache-states 16 --spec mtp --spec-k 2" REF_PREFILL=3089 REF_DECODE=99.58 scripts/kv_cooling_evidence.sh
+# the acceptance box (6×V100), with the flags the runs use
+MODEL=/home/xx/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+COMMON_FLAGS="--device cuda --gpus 6 --max-seqs 50 --ctx-size 1000000 --prefix-cache-states 32 \
+  --spec mtp --spec-draft /home/xx/.cache/huggingface/hub/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/3260a77d6f04ad2a5b227b1915b6a1d148140fad/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+  --spec-k 2 --qsa-attn-chain --qsa-scores-tc --ple-ops --long-dataflow --weights-fp16 load \
+  --weights-fp16-gates --long-pipeline-micro 3072 --hc-fuse --long-dataflow-peer \
+  --kv-cache-tokens 400000 --speed-projection on --kv-admission on-demand \
+  --kv-host-tokens 4194304 --cache-type-k q8_0 --cache-type-v q8_0 \
+  --mtp-window 32768 --spec-pad-longest true --layer-split 7,14,21,28,36" \
+COOL_FLAGS="--kv-cooling --kv-cold-mib 4096 --kv-cold-ssd /tmp/kv-cooling-ssd" \
+scripts/kv_cooling_evidence.sh
+# the A/B baseline is measured in-run (a second server, cooling off, the same two prompts);
+# REF_PREFILL / REF_DECODE override the judgement against a fixed reference instead
 ```
 
 1. `cargo test --lib` 全量（含 `engine::cooling`、`engine::lm::host_tier`、`kv::radix`）；
 2. greedy 开/关同 token 对拍逐字节一致（`--kv-cooling on` vs off，同模型同种子）；
 3. A/B 四指标：decode tok/s、prefill tok/s、`prefix_cache_hit_tokens`、每 token 链路读字节
-   （冷却版定尺 + `--kv-cold-ssd` 开 vs 关基线 99.58 / 3089），外加四个
+   （冷却臂 vs 同跑现测的关窗臂，95% 线；`--kv-cold-ssd` 的 L3 走向另看），外加四个
    `legion_engine_cool_*` gauges 的走向（沉了多少、沉错了多少、L3 写了几条、提回多少）；
 4. 会话落盘往返：`--session-dir` 跑一段 → 重启 → `adopted N tokens` 日志 + 下一轮命中覆盖被恢复前缀。
 
