@@ -7151,6 +7151,9 @@ impl LmEngine {
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
         };
         worker.adopt_sessions();
+        // The panel reads `cooling_enabled` before anything has moved: sync it once at
+        // construction, so a paused path shows its lines at zero instead of vanishing.
+        worker.sync_cool_stats();
         let live = worker.outbox.live();
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
         let worker = std::thread::Builder::new()
