@@ -340,7 +340,8 @@ Phase 4.4（多会话缓存）依赖 Phase 0，可选
 关 = 与改造前逐字节一致。Mac 侧验证口径：cooling 树独立 `rustc --test` 48/48；整 crate
 `cargo test --lib` 停在 25 个 Linux-only 基线错、新/触文件零提及；`rustfmt --check` 干净。
 
-**待跑（Linux 6×V100）**：
+**待跑（Linux 6×V100）**——一键脚本 `scripts/kv_cooling_evidence.sh`（硬判决、exit 1
+on FAIL；`MODEL`/`COMMON_FLAGS`/`REF_DECODE`/`REF_PREFILL` 经环境变量注入）：
 
 1. `cargo test --lib` 全量（含 `engine::cooling`、`engine::lm::host_tier`、`kv::radix`）；
 2. greedy 开/关同 token 对拍逐字节一致（`--kv-cooling on` vs off，同模型同种子）；
