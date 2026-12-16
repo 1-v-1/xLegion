@@ -232,6 +232,20 @@
 
 ---
 
+## 落地对应（分支 `docs/kv-cooling-strata-porting`，2026-12-16）
+
+| 阶段 | 提交 | 入口 / flag | 运行期行为 |
+|---|---|---|---|
+| P0 策略函数 | `2aad7741` | `src/engine/cooling/{checkpoint_grid,victims,boundary,spill,ram_gate}.rs` | 无（纯函数 + 单测） |
+| P1 会话落盘 | `d30eeed4` `2519a322` `17225ccd` `5c172fef` | `--session-dir` / `LEGION_SESSION_DIR` | `save_end` → capture → session file（0600 临时→rename→目录 flush）；启动 `adopt` 按前缀认领回池 + radix + saved states |
+| P2 温度信号 + 下沉 | `a1736357` `48f22fb7` | `--kv-cooling` / `LEGION_KV_COOLING`、`--kv-cold-mib` | step 末打点；`radix.evict` 前 `evict_victims` 预览 → export → `ColdPool::put`（L2，预算制 LRU） |
+| P2 提升 | `7a5576b8` `902a9d8c` | 同上 + `--kv-cold-ssd` / `LEGION_KV_COLD_SSD` | `match_prefix` 前 `cool_promote`：冷池/L3 取回 → 分配新块 → import → `radix.insert` → 冷池副本删除 |
+| P2 L1 定尺 | `8939115b` | `--kv-cooling` | `auto_host_blocks_cooled`：host tier 取所容，长上下文的缓存前缀归冷池 |
+| P2 L3 | `902a9d8c` | `--kv-cold-ssd` | 冷池超预算交还 → `cold-<fp>.sess`（session file 纪律）；启动建前缀索引 |
+| 可观测面 | `10b663ec` | — | `cool_{sunk_bytes,evicted_bytes,ssd_written,promoted_tokens}` 进 `EngineStats` → statusline → `legion_engine_cool_*` gauges |
+
+四个 flag 默认全关 = 与改造前逐字节一致。Linux 6×V100 的验收（`cargo test --lib`、greedy 开/关对拍、A/B 四指标）待跑，清单见 [strata-context-cache-porting.md](strata-context-cache-porting.md) §4.5。
+
 ### 读图顺序建议
 
 图 1（为什么改）→ 图 2（改成什么）→ 图 3（改哪里）→ 图 6（什么时候沉）→ 图 7（哪种快）→ 图 4（跑起来什么样）→ 图 5（先改哪块）。

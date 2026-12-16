@@ -332,6 +332,23 @@ Phase 4.4（多会话缓存）依赖 Phase 0，可选
 
 ---
 
+### 4.5 落地状态与验收清单（2026-12-16）
+
+代码面已全部落地在分支 `docs/kv-cooling-strata-porting`（P0 `2aad7741` … 可观测面
+`10b663ec`，逐笔对应见 [kv-cooling-refactor.md](kv-cooling-refactor.md) 的落地对应表）；
+四个 flag（`--session-dir`、`--kv-cooling`、`--kv-cold-mib`、`--kv-cold-ssd`）默认全关，
+关 = 与改造前逐字节一致。Mac 侧验证口径：cooling 树独立 `rustc --test` 48/48；整 crate
+`cargo test --lib` 停在 25 个 Linux-only 基线错、新/触文件零提及；`rustfmt --check` 干净。
+
+**待跑（Linux 6×V100）**：
+
+1. `cargo test --lib` 全量（含 `engine::cooling`、`engine::lm::host_tier`、`kv::radix`）；
+2. greedy 开/关同 token 对拍逐字节一致（`--kv-cooling on` vs off，同模型同种子）；
+3. A/B 四指标：decode tok/s、prefill tok/s、`prefix_cache_hit_tokens`、每 token 链路读字节
+   （冷却版定尺 + `--kv-cold-ssd` 开 vs 关基线 99.58 / 3089），外加四个
+   `legion_engine_cool_*` gauges 的走向（沉了多少、沉错了多少、L3 写了几条、提回多少）；
+4. 会话落盘往返：`--session-dir` 跑一段 → 重启 → `adopted N tokens` 日志 + 下一轮命中覆盖被恢复前缀。
+
 ## 5. 关键设计决策与约束
 
 1. **块粒度**：Strata 的 page = 4 cell（= 1 个 indexer block），Legion 的 `KV_BLOCK = 64` token。落盘/换出以 Legion 的块为单位即可（定长、可序列化），不需要对齐 Strata 的粒度；但**checkpoint 对齐**必须对齐 Legion 的整块（radix 树只认整块，`radix.rs:271-277`），Strata 的「checkpoint 只能在 chunk 尾取、取 ≥网格点后的第一个 chunk 尾」规则（`prompt_checkpoint_grid.hpp`）翻译时要改成「≥网格点后的第一个块边界」。
