@@ -8317,7 +8317,11 @@ impl Worker {
             },
             started: Instant::now(),
             bytes_at_start: self.exec.model_bytes(),
-            history: if self.drafting.is_on() || self.warm_on || self.on_demand() || self.end_saves
+            history: if self.drafting.is_on()
+                || self.warm_on
+                || self.on_demand()
+                || self.end_saves
+                || self.stateless()
             {
                 job.prompt.clone()
             } else {
@@ -8837,7 +8841,13 @@ impl Worker {
         captures: &mut Vec<Capture>,
     ) {
         // A sequence with images is cached by a key its reply tokens do not extend.
-        if !self.end_saves
+        // A stateless model's KV blocks are its whole state (place's comment), so the tree
+        // entry stands without a saved state: `end_saves` gates the saved-state half, not the
+        // tree half. Without this split a stateless model caches nothing single-shot — the
+        // tree stayed empty, every repeat prompt recomputed, and the cooling path had no
+        // victim to ever sink.
+        let tree_wanted = self.end_saves || self.stateless();
+        if !tree_wanted
             || seq.media.is_some()
             || state_at < KV_BLOCK
             || state_at > seq.history.len()
@@ -10054,7 +10064,11 @@ impl Worker {
         // as for the prompts that end on their first token below.
         let mut sampled = 0u64;
         // Drafters, warm sequences and `on-demand`'s recompute read the tokens so far.
-        let keep_history = self.spec_k > 0 || self.warm_on || self.on_demand() || self.end_saves;
+        let keep_history = self.spec_k > 0
+            || self.warm_on
+            || self.on_demand()
+            || self.end_saves
+            || self.stateless();
         // Whether a row's device argmax is the host argmax of its logits (#695).
         let exact = self.exec.model().hp.arch.argmax_first_of_ties();
         // A verify step over machines (#1176): every sequence's drafts are verified before any
