@@ -29,7 +29,9 @@
 //! direct comparison is the same rule without the cast.
 
 pub mod boundary;
+pub mod cold_pool;
 pub mod grid;
+pub mod heat;
 pub mod ram_gate;
 pub mod session;
 pub mod snapshot;
@@ -37,7 +39,9 @@ pub mod spill;
 pub mod victims;
 
 pub use boundary::message_checkpoint_boundary;
+pub use cold_pool::{ColdEntry, ColdPool};
 pub use grid::next_periodic_checkpoint;
+pub use heat::BlockHeat;
 pub use ram_gate::{
     EvictForRam, auto_conversation_cache_mib, conversation_memory_admit, evict_for_ram,
 };
