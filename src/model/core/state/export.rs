@@ -96,3 +96,62 @@ fn block_rows(t: &Tensor<'_>, first: usize) -> Vec<u8> {
     let per = t.nb()[1];
     t.bytes_at(first * per, KV_BLOCK * per).to_vec()
 }
+
+impl StatePool {
+    /// The inverse of [`Self::export_slot`]: write a saved slot's state and token history back
+    /// (P1 restore). Parts the pool does not own (another pipeline stage's layers) are ignored,
+    /// so every stage can be offered the whole list.
+    pub fn import_slot(&self, slot: usize, parts: &[StatePart]) {
+        assert!(slot < self.n_slots, "slot {slot} out of range");
+        for t in self.tensors() {
+            let Some(part) = parts.iter().find(|p| p.name == t.name()) else {
+                continue;
+            };
+            let per = t.nb()[3];
+            t.set_bytes_at(slot * per, &part.bytes);
+        }
+        if let Some(tok) = parts.iter().find(|p| p.name == "tokens") {
+            let history: Vec<u32> = tok
+                .bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            self.set_tokens(slot, &[], &history);
+        }
+    }
+}
+
+impl KvPool {
+    /// Whether layer `il` belongs to this pool (a pipeline stage's slice of the layers).
+    pub fn owns(&self, il: usize) -> bool {
+        self.dims.get(il).is_some_and(|d| d.is_some())
+    }
+
+    /// The inverse of [`Self::export_block`]: write one block's rows back (P1 restore), at the
+    /// same cell-to-byte offsets [`Self::export_block`] read.
+    pub fn import_block(&self, b: u32, parts: &LayerBytes) {
+        assert!(
+            self.owns(parts.il),
+            "layer {} is not in this pool",
+            parts.il
+        );
+        let first = (b as usize) * KV_BLOCK;
+        let (k, v) = self.pools(parts.il);
+        if !parts.k.is_empty() {
+            k.set_bytes_at(first * k.nb()[1], &parts.k);
+        }
+        if !parts.v.is_empty() && !self.k_only[parts.il] {
+            v.set_bytes_at(first * v.nb()[1], &parts.v);
+        }
+        if !parts.idx.is_empty()
+            && let Some(t) = self.ctx.tensor(&format!("cache_idx-{}", parts.il))
+        {
+            t.set_bytes_at(first * t.nb()[1], &parts.idx);
+        }
+        if !parts.pkey.is_empty()
+            && let Some(t) = self.ctx.tensor(&format!("cache_pkey-{}", parts.il))
+        {
+            t.set_bytes_at(first * t.nb()[1], &parts.pkey);
+        }
+    }
+}

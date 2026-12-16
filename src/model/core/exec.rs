@@ -5542,6 +5542,23 @@ impl Executor {
         self.stages.iter().all(|s| s.kv.exportable())
     }
 
+    /// P1 restore: write a saved slot's state parts back, each stage taking the names it owns.
+    pub fn import_saved_slot(&self, slot: usize, parts: &[StatePart]) {
+        for s in &self.stages {
+            s.saved.import_slot(slot, parts);
+        }
+    }
+
+    /// P1 restore: write one physical block's rows back, each part routed to the stage owning
+    /// its layer.
+    pub fn import_kv_block(&self, b: u32, parts: &[LayerBytes]) {
+        for part in parts {
+            if let Some(s) = self.stages.iter().find(|s| s.kv.owns(part.il)) {
+                s.kv.import_block(b, part);
+            }
+        }
+    }
+
     /// One physical block's K / V / indexer rows per layer (P1 capture).
     pub fn export_kv_block(&self, b: u32) -> Vec<LayerBytes> {
         self.stages

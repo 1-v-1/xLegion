@@ -6962,7 +6962,7 @@ impl LmEngine {
                 "prompt steps: a prompt's last part past the grid's cells runs alone: {why}"
             );
         }
-        let worker = Worker {
+        let mut worker = Worker {
             exec,
             session: SessionCapture::open(&cfg)?,
             tokenizer: tokenizer.clone(),
@@ -7092,6 +7092,7 @@ impl LmEngine {
             clock: Default::default(),
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
         };
+        worker.adopt_sessions();
         let live = worker.outbox.live();
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
         let worker = std::thread::Builder::new()
@@ -10604,6 +10605,139 @@ impl Worker {
         captures.clear();
         self.clock.lap(host_time::Phase::Device, &mut at);
         copied
+    }
+
+    /// P1 restore: adopt the session files of this engine's identity, by prefix. Each entry
+    /// comes back as KV blocks in the pool, a radix-tree prefix and a saved state, so the first
+    /// prompt after a restart resumes past them instead of recomputing them. A file that does
+    /// not fail-closed, or a pool too full for its blocks, is skipped with one line.
+    fn adopt_sessions(&mut self) {
+        let Some(identity) = self.session.as_ref().map(|s| s.identity) else {
+            return;
+        };
+        if self.radix.is_none() {
+            tracing::warn!("--session-dir: prefix caching is off; sessions will not be adopted");
+            return;
+        }
+        let paths = match self.session.as_ref().unwrap().store.adopt(identity) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("--session-dir: adopting: {e}");
+                return;
+            }
+        };
+        for path in paths {
+            // The read borrows the store only; the mutations below borrow the rest.
+            let read = self.session.as_ref().and_then(|s| {
+                s.store
+                    .read(
+                        &path,
+                        identity,
+                        crate::engine::cooling::SessionReadLimits::default(),
+                    )
+                    .ok()
+            });
+            let Some(session) = read else {
+                tracing::warn!(
+                    "--session-dir: {}: unreadable or past the limits",
+                    path.display()
+                );
+                continue;
+            };
+            for entry in &session.entries {
+                self.adopt_entry(&path, entry);
+            }
+        }
+    }
+
+    /// One session file entry: blocks into the pool, the prefix into the radix tree, the state
+    /// into a saved slot.
+    fn adopt_entry(
+        &mut self,
+        path: &std::path::Path,
+        entry: &crate::engine::cooling::SessionEntry,
+    ) {
+        let Ok(snap) = crate::engine::cooling::unpack(
+            &entry.blob,
+            crate::engine::cooling::SnapshotLimits::default(),
+        ) else {
+            tracing::warn!(
+                "--session-dir: {}: snapshot past the limits",
+                path.display()
+            );
+            return;
+        };
+        if snap.prefix != entry.prefix {
+            tracing::warn!(
+                "--session-dir: {}: prefix disagrees with the blob",
+                path.display()
+            );
+            return;
+        }
+        // The capture order of the old block ids, then fresh ones in the same order: the tail,
+        // when there is one, is the last block the sequence held.
+        let mut old_ids: Vec<u32> = Vec::new();
+        for bl in &snap.layers {
+            if !old_ids.contains(&bl.block) {
+                old_ids.push(bl.block);
+            }
+        }
+        if self.pool.free_blocks() < old_ids.len() as u32 {
+            tracing::warn!(
+                "--session-dir: {}: {} blocks do not fit; skipped",
+                path.display(),
+                old_ids.len()
+            );
+            return;
+        }
+        let mut new_ids: Vec<crate::kv::BlockId> = Vec::new();
+        for _ in &old_ids {
+            match self.pool.allocate() {
+                Some(b) => new_ids.push(b),
+                None => break,
+            }
+        }
+        if new_ids.len() != old_ids.len() {
+            for b in &new_ids {
+                self.pool.decref(*b);
+            }
+            tracing::warn!("--session-dir: {}: pool ran dry mid-adopt", path.display());
+            return;
+        }
+        for bl in &snap.layers {
+            let Some(pos) = old_ids.iter().position(|&o| o == bl.block) else {
+                continue;
+            };
+            self.exec.import_kv_block(new_ids[pos].0, &bl.parts);
+        }
+        let tail = (entry.tail_meta != crate::engine::cooling::TAIL_NONE)
+            .then(|| new_ids[new_ids.len() - 1]);
+        self.radix
+            .as_mut()
+            .unwrap()
+            .insert(&mut self.pool, &snap.prefix, &new_ids);
+        match self.saved.store(&snap.prefix, SaveKind::Anchor, tail) {
+            Some(stored) => {
+                if let Some(b) = stored.dropped {
+                    self.pool.decref(b);
+                }
+                self.exec.import_saved_slot(stored.slot, &snap.states);
+            }
+            None => {
+                for b in &new_ids {
+                    self.pool.decref(*b);
+                }
+                tracing::warn!(
+                    "--session-dir: {}: no saved slot left; states dropped",
+                    path.display()
+                );
+            }
+        }
+        tracing::info!(
+            "--session-dir: adopted {} tokens from {}",
+            snap.prefix.len(),
+            path.display()
+        );
     }
 
     /// P1 capture: write each recorded position's state and owned blocks to the session store,
