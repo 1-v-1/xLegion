@@ -1447,7 +1447,8 @@ pub fn kv_lines(h: &Header, e: &EngineSnap) -> Vec<String> {
         ),
         format!("types {}  warm n/a", h.kv_types.as_deref().unwrap_or("n/a")),
     ];
-    if e.cool_sunk_bytes > 0
+    if e.cooling_enabled
+        || e.cool_sunk_bytes > 0
         || e.cool_evicted_bytes > 0
         || e.cool_ssd_written > 0
         || e.cool_promoted_tokens > 0

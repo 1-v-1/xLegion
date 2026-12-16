@@ -10887,6 +10887,7 @@ impl Worker {
         let Ok(mut stats) = self.stats.lock() else {
             return;
         };
+        stats.cooling_enabled = self.cooling.is_some();
         if let Some(c) = self.cooling.as_ref() {
             stats.cool_sunk_bytes = c.sunk;
             stats.cool_evicted_bytes = c.cold_evicted;

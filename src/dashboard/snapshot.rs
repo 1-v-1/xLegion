@@ -85,6 +85,8 @@ pub struct EngineSnap {
     pub kv_blocks_total: u32,
     pub prefix_cache_hit_tokens: u64,
     /// The cooling path's counters (P2), mir [`EngineStats`](crate::engine::EngineStats).
+    #[serde(default)]
+    pub cooling_enabled: bool,
     pub cool_sunk_bytes: u64,
     pub cool_evicted_bytes: u64,
     pub cool_ssd_written: u64,

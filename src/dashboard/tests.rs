@@ -2616,16 +2616,27 @@ fn kv_panel_lines_respect_the_width_rule() {
 }
 
 #[test]
-fn kv_panel_shows_cooling_only_when_it_moved() {
+fn kv_panel_shows_cooling_when_enabled_and_hides_it_when_off() {
     let off = super::ui::kv_lines(
         &super::snapshot::Header::default(),
         &super::snapshot::EngineSnap::default(),
     );
     assert_eq!(off.len(), 3, "{off:?}");
+    // the path on but nothing moved yet: the lines show, at zero — a paused path,
+    // not a missing one
+    let paused = {
+        let mut e = super::snapshot::EngineSnap::default();
+        e.cooling_enabled = true;
+        super::ui::kv_lines(&super::snapshot::Header::default(), &e)
+    };
+    assert_eq!(paused.len(), 5, "{paused:?}");
+    assert!(
+        paused.iter().any(|l| l.contains("cool sink 0")),
+        "{paused:?}"
+    );
     let mut e = super::snapshot::EngineSnap::default();
     e.cool_sunk_bytes = 1;
     let on = super::ui::kv_lines(&super::snapshot::Header::default(), &e);
     assert_eq!(on.len(), 5, "{on:?}");
-    assert!(on.iter().any(|l| l.contains("cool sink")), "{on:?}");
     assert!(on.iter().any(|l| l.contains("cold")), "{on:?}");
 }

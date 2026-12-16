@@ -369,6 +369,10 @@ pub struct EngineStats {
     pub cool_evicted_bytes: u64,
     pub cool_ssd_written: u64,
     pub cool_promoted_tokens: u64,
+    /// Whether the cooling path runs at all (`--kv-cooling`): the panel shows its
+    /// lines even at zero when it does, so "nothing moved yet" reads as a paused
+    /// path rather than a missing one.
+    pub cooling_enabled: bool,
     /// The cold pool's occupancy: bytes held, its budget, entries held.
     pub cool_pool_bytes: u64,
     pub cool_pool_budget_bytes: u64,

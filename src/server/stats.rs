@@ -388,6 +388,7 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         cool_evicted_bytes: s.cool_evicted_bytes,
         cool_ssd_written: s.cool_ssd_written,
         cool_promoted_tokens: s.cool_promoted_tokens,
+        cooling_enabled: s.cooling_enabled,
         cool_pool_bytes: s.cool_pool_bytes,
         cool_pool_budget_bytes: s.cool_pool_budget_bytes,
         cool_pool_entries: s.cool_pool_entries,
