@@ -7020,6 +7020,7 @@ impl LmEngine {
                     ssd_written: 0,
                     promoted_tokens: 0,
                     proactive: 0,
+                    idle_pass_logged: false,
                 }
             }),
             kv_cool_idle: cfg.kv_cool_idle,
@@ -7584,6 +7585,8 @@ struct CoolingState {
     promoted_tokens: u64,
     /// Leaves sunk proactively by the idle window (`--kv-cool-idle`) since the worker started.
     proactive: u64,
+    /// Whether the first idle pass already said why it sank nothing.
+    idle_pass_logged: bool,
 }
 
 /// One finished sequence's resumable position, recorded at [`Worker::save_end`] and written by
@@ -11055,8 +11058,9 @@ impl Worker {
         let Some(radix) = self.radix.as_ref() else {
             return;
         };
-        let mut ranked: Vec<(u64, Vec<u32>, Vec<BlockId>)> = radix
-            .leaf_prefixes()
+        let leaves = radix.leaf_prefixes();
+        let total = leaves.len();
+        let mut ranked: Vec<(u64, Vec<u32>, Vec<BlockId>)> = leaves
             .into_iter()
             .filter(|(_, blocks)| blocks.iter().all(|b| self.pool.ref_count(*b) == 1))
             .map(|(prefix, blocks)| {
@@ -11069,6 +11073,17 @@ impl Worker {
             })
             .collect();
         ranked.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        if !self.cooling.as_ref().unwrap().idle_pass_logged {
+            if let Some(c) = self.cooling.as_mut() {
+                c.idle_pass_logged = true;
+            }
+            tracing::info!(
+                leaves = total,
+                sinkable = ranked.len(),
+                budget = max_leaves,
+                "cooling: first idle pass — a leaf sinks only when the radix tree alone                  references its blocks; the rest belong to a running sequence's table"
+            );
+        }
         let mut sunk = 0u64;
         for (_, prefix, blocks) in ranked.into_iter().take(max_leaves as usize) {
             if self.sink_leaf(prefix, blocks) {
