@@ -128,6 +128,64 @@ impl RadixCache {
         self.cached_blocks += blocks.len() as u32;
     }
 
+    /// The leaves [`Self::evict`] would drop for `n` blocks, in the same order, without
+    /// touching anything: each entry is the leaf's root-to-node token prefix and its blocks.
+    /// The cooling path copies those bytes out (into [`crate::engine::cooling::ColdPool`])
+    /// before the eviction frees them. A preview, not a promise: the cascade below mirrors
+    /// `evict`'s but does not re-check locks mid-way, so a divergence can only cool a block
+    /// the eviction keeps (harmless) or miss one (which is then dropped, as before).
+    pub fn evict_victims(&self, n: u32) -> Vec<(Vec<u32>, Vec<BlockId>)> {
+        let mut out = Vec::new();
+        if n == 0 {
+            return out;
+        }
+        let mut removed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut heap: BinaryHeap<Reverse<(u64, usize)>> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                (id != 0 && node.locks == 0 && node.children.is_empty())
+                    .then_some(Reverse((node.last_access, id)))
+            })
+            .collect();
+        let mut freed = 0u32;
+        while freed < n {
+            let Some(Reverse((_, id))) = heap.pop() else {
+                break;
+            };
+            if removed.contains(&id) {
+                continue;
+            }
+            removed.insert(id);
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            // The root-to-node prefix: the edge tokens, root edge first.
+            let mut edges: Vec<&[u32]> = Vec::new();
+            let mut at = id;
+            while at != 0 {
+                let node = &self.nodes[&at];
+                edges.push(&node.tokens);
+                at = node.parent;
+            }
+            let prefix: Vec<u32> = edges.iter().rev().flat_map(|e| e.iter().copied()).collect();
+            freed += node.blocks.len() as u32;
+            out.push((prefix, node.blocks.clone()));
+            // A parent with nothing left but removed leaves joins the heap, as `evict` does.
+            let mut at = node.parent;
+            while at != 0 {
+                let node = &self.nodes[&at];
+                let live = node.children.values().any(|&c| !removed.contains(&c));
+                if node.locks == 0 && !live {
+                    heap.push(Reverse((node.last_access, at)));
+                    break;
+                }
+                at = node.parent;
+            }
+        }
+        out
+    }
+
     /// Evict unlocked leaves in LRU order until at least `n` blocks become free,
     /// or no evictable leaves remain. Whole edges are removed, so this may free
     /// more than `n`. Blocks still owned by sequences do not count as freed.

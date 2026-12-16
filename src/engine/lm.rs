@@ -85,6 +85,9 @@ use super::{
     SamplingParams, TokenEvent, TokenStream, Usage,
 };
 use crate::chat_template::ChatTemplate;
+use crate::engine::cooling::{
+    BlockHeat, BlockLayer, ColdEntry, ColdPool, Snapshot, TAIL_NONE, pack,
+};
 use crate::gguf::GgufFile;
 use crate::kv::{BlockPool, BlockTable, radix::RadixCache};
 use crate::model::core::{
@@ -1357,6 +1360,12 @@ pub struct LmConfig {
     /// reads in place (no gathered copy), the slot's first part in VRAM and the rest in the
     /// host tier ([`KvSlots`]).
     pub kv_slots: KvSlots,
+    /// `--kv-cooling`: the cooling path (P2): per-step stamps of the blocks each step reads,
+    /// and a budgeted cold pool (`--kv-cold-mib`) that takes evicted prefixes' KV instead of
+    /// dropping it. Off: evicted prefixes are dropped, as before.
+    pub kv_cooling: bool,
+    /// `--kv-cold-mib`: the cold pool's budget in MiB (P2).
+    pub kv_cold_mib: u64,
     /// `--session-dir`: directory of session files (P1): a finished sequence's saved state and
     /// its owned KV blocks are written there, and files carrying this engine's identity
     /// fingerprint are adopted at start. `None`: off.
@@ -2016,6 +2025,8 @@ impl LmConfig {
             cell_gather: false,
             cache_types: Default::default(),
             session_dir: None,
+            kv_cooling: false,
+            kv_cold_mib: 1024,
             switches: Default::default(),
             grammar_threads: GRAMMAR_THREADS,
         }
@@ -6965,6 +6976,12 @@ impl LmEngine {
         let mut worker = Worker {
             exec,
             session: SessionCapture::open(&cfg)?,
+            cooling: cfg.kv_cooling.then(|| CoolingState {
+                heat: BlockHeat::new(n_blocks),
+                cold: ColdPool::new(cfg.kv_cold_mib << 20),
+                sunk: 0,
+                cold_evicted: 0,
+            }),
             tokenizer: tokenizer.clone(),
             chat_format: chat_format
                 .clone()
@@ -7501,6 +7518,17 @@ impl SessionCapture {
     }
 }
 
+/// P2: the cooling path's two organs together — per-block stamps and the budgeted cold pool —
+/// plus the counters a status line would report.
+struct CoolingState {
+    heat: BlockHeat,
+    cold: ColdPool,
+    /// Bytes sunk into the cold pool since the worker started.
+    sunk: u64,
+    /// Bytes the cold pool evicted (to L3, or dropped) since the worker started.
+    cold_evicted: u64,
+}
+
 /// One finished sequence's resumable position, recorded at [`Worker::save_end`] and written by
 /// [`Worker::flush_captures`] once the step's state copies have landed.
 struct Capture {
@@ -7534,6 +7562,8 @@ struct Worker {
     state_digests: bool,
     /// [`LmConfig::session_dir`]: the session store and this engine's identity (P1 capture).
     session: Option<SessionCapture>,
+    /// [`LmConfig::kv_cooling`]: the temperature signal and the L2 cold pool (P2).
+    cooling: Option<CoolingState>,
     /// Whether a finished sequence saves its state past its reply ([`Self::save_end`]): prefix
     /// caching on, through the radix tree, with recurrent state.
     end_saves: bool,
@@ -8316,6 +8346,7 @@ impl Worker {
         let available = |w: &Self| (w.pool.free_blocks() as usize).saturating_sub(w.reserved);
         if want > available(self) {
             let short = want - available(self);
+            self.cool_before_evict(short as u32);
             if let Some(radix) = &mut self.radix {
                 radix.evict(&mut self.pool, short as u32);
             }
@@ -8648,6 +8679,7 @@ impl Worker {
             self.back_slot(seq.kv_slot, seq.table.blocks().len())?;
         } else if seq.table.append(&mut self.pool, (n - have) as u32).is_err() {
             // Reservations make this unreachable; the cache can still give blocks back.
+            self.cool_before_evict((n - have).div_ceil(KV_BLOCK) as u32);
             if let Some(radix) = &mut self.radix {
                 radix.evict(&mut self.pool, (n - have).div_ceil(KV_BLOCK) as u32);
             }
@@ -8808,8 +8840,9 @@ impl Worker {
             // Everything they hold is a kept block while the tail is lent, but blocks the
             // last shrink kept in host memory (#1196).
             let host_held = self.kv_lend.as_ref().is_some_and(|l| l.host_held > 0);
+            let n = need - self.pool.allocatable() as usize;
+            self.cool_before_evict(n as u32);
             if let Some(radix) = &mut self.radix {
-                let n = need - self.pool.allocatable() as usize;
                 radix.evict(&mut self.pool, n as u32);
                 // Evicting an entry on the host-held tail frees no kept block: go on, least
                 // recently used first, until enough kept blocks are free.
@@ -10603,6 +10636,16 @@ impl Worker {
             self.flush_captures(&captures);
         }
         captures.clear();
+        // P2: stamp the blocks this step read, so the cooling path knows what is cold.
+        if let Some(c) = self.cooling.as_mut() {
+            let tick = c.heat.next_tick();
+            let mut scratch: Vec<u32> = Vec::new();
+            for seq in decoding.iter().chain(prefilling.iter()) {
+                scratch.clear();
+                scratch.extend(seq.table.blocks().iter().map(|b| b.0));
+                c.heat.touch(&scratch, tick);
+            }
+        }
         self.clock.lap(host_time::Phase::Device, &mut at);
         copied
     }
@@ -10738,6 +10781,49 @@ impl Worker {
             snap.prefix.len(),
             path.display()
         );
+    }
+
+    /// P2: copy the KV of the prefixes [`RadixCache::evict`] is about to drop into the cold
+    /// pool, before the eviction frees them. Off (`--kv-cooling` unset): nothing happens, and
+    /// the eviction drops as it always did.
+    fn cool_before_evict(&mut self, n: u32) {
+        let Some(c) = self.cooling.as_mut() else {
+            return;
+        };
+        let Some(radix) = self.radix.as_ref() else {
+            return;
+        };
+        for (prefix, blocks) in radix.evict_victims(n) {
+            let mut layers = Vec::new();
+            for b in &blocks {
+                let exported = self.exec.export_kv_block(b.0);
+                if exported.is_empty() {
+                    break;
+                }
+                layers.push(BlockLayer {
+                    block: b.0,
+                    parts: exported,
+                });
+            }
+            if layers.len() != blocks.len() {
+                continue;
+            }
+            let blob = pack(&Snapshot {
+                prefix: prefix.clone(),
+                states: Vec::new(),
+                layers,
+                tail_cells: TAIL_NONE,
+            });
+            c.sunk += blob.len() as u64;
+            if let Some(out) = c.cold.put(ColdEntry {
+                prefix,
+                blocks: blocks.iter().map(|b| b.0).collect(),
+                blob,
+                tail_cells: TAIL_NONE,
+            }) {
+                c.cold_evicted += out.blob.len() as u64;
+            }
+        }
     }
 
     /// P1 capture: write each recorded position's state and owned blocks to the session store,

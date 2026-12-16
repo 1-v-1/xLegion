@@ -1649,6 +1649,19 @@ struct EngineArgs {
     /// are adopted at start. Unset: off.
     #[arg(long, value_name = "DIR", env = "LEGION_SESSION_DIR")]
     session_dir: Option<PathBuf>,
+    /// Model engine: the cooling path (P2): per-step stamps of the blocks each step reads, and
+    /// a budgeted cold pool that takes evicted prefixes' KV instead of dropping it. Off (the
+    /// default): evicted prefixes are dropped, as before.
+    #[arg(long, env = "LEGION_KV_COOLING")]
+    kv_cooling: bool,
+    /// Model engine, with --kv-cooling: the cold pool's budget in MiB.
+    #[arg(
+        long,
+        value_name = "MIB",
+        default_value_t = 1024,
+        env = "LEGION_KV_COLD_MIB"
+    )]
+    kv_cold_mib: u64,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2472,6 +2485,8 @@ pub async fn run(
                 kv_host_tokens: e.kv_host_tokens,
                 kv_stage_tokens: e.kv_stage_tokens,
                 session_dir: e.session_dir.clone(),
+                kv_cooling: e.kv_cooling,
+                kv_cold_mib: e.kv_cold_mib,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,
