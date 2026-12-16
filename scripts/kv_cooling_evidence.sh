@@ -34,21 +34,38 @@ skip() { printf '  SKIP  %s\n' "$1"; }
 head2() { printf '%s\n' "$1"; }
 
 PIDS=()
+WAIT=${WAIT:-1800}
 serve() { # serve NAME PORT FLAGS LOG
     local name=$1 port=$2 flags=$3 log=$4
     # shellcheck disable=SC2086
     "$LEGION" serve --model "$MODEL" --port "$port" $COMMON_FLAGS $flags \
         >"$log" 2>&1 &
     PIDS+=($!)
-    local i
-    for i in $(seq 1 600); do
+    printf '  info  starting %s (port %s), log %s\n' "$name" "$port" "$log"
+    local waited=0
+    while [ "$waited" -lt "$WAIT" ]; do
         if curl -s "http://127.0.0.1:$port/metrics" 2>/dev/null | grep -q legion_engine_; then
+            printf '  info  %s up after %ss\n' "$name" "$waited"
             return 0
         fi
-        sleep 1
+        sleep 5
+        waited=$((waited + 5))
+        if [ $((waited % 120)) -eq 0 ]; then
+            printf '  info  %s still loading (%ss elapsed)\n' "$name" "$waited"
+        fi
     done
-    bad "$name did not come up in 600 s (see $log)"
+    bad "$name did not come up in ${WAIT}s; last lines of $log:"
+    tail -5 "$log" 2>/dev/null | sed 's/^/        /'
     return 1
+}
+
+# PHASES selects which stages run, comma-separated from unit,parity,ab,session.
+PHASES=${PHASES:-unit,parity,ab,session}
+want() {
+    case ",$PHASES," in
+        *",$1,"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 stop_all() {
     local p
@@ -67,6 +84,7 @@ metric() { # metric PORT NAME  → the gauge's value, empty when absent
         awk -v n="legion_engine_$2" '$1 == n {print $2; exit}'
 }
 
+if want unit; then
 head2 "== unit: the cooling path's own suites"
 # The lib test cfg compiles only where the Linux-only deps do (nix's sched/fcntl,
 # libc's mempolicy/io_uring, the NEON dotprod intrinsics); on a host that lacks them
@@ -80,10 +98,13 @@ for suite in "engine::cooling" "engine::lm::host_tier" "kv::radix" "kv::blocks";
     elif grep -E '^error' "$log" | grep -oE -- '--> [^:]+' | sed 's/--> //' |
         grep -vE "$linux_only" | grep -q .; then
         bad "cargo test --lib $suite (errors outside the Linux-only baseline, see $log)"
+        grep -E '^error' "$log" | head -3 | sed 's/^/        /'
     else
-        skip "cargo test --lib $suite (lib test cfg needs the Linux-only deps; runs on the acceptance box)"
+        skip "cargo test --lib $suite (lib test cfg failed with baseline-only or unlocated errors; see $log)"
+        grep -E '^error' "$log" | head -3 | sed 's/^/        /'
     fi
 done
+fi
 
 if [ -z "$MODEL" ] || [ -z "$LEGION" ]; then
     skip "runtime phases (LEGION_MODEL / server binary unset): parity, A/B, session round trip"
@@ -98,6 +119,7 @@ LA=/tmp/kv-cooling-a.log
 LB=/tmp/kv-cooling-b.log
 LC=/tmp/kv-cooling-c.log
 
+if want parity; then
 head2 "== parity: greedy output, cooling off vs on"
 serve arm-a "$PA" "" "$LA" || stop_all
 serve arm-b "$PB" "$COOL_FLAGS" "$LB" || stop_all
@@ -109,7 +131,9 @@ else
     bad "greedy output differs between the arms"
 fi
 stop_all
+fi
 
+if want ab; then
 head2 "== A/B: baseline arm against the cooling arm, same box, same workload"
 # Each arm serves the same two identical long prompts; the first is cold, the second is
 # the warm hit the counters are about. The baseline is measured, not remembered: the
@@ -172,7 +196,9 @@ else
         bad "the warm second prompt hit less than the baseline ($COOL_HITS vs $BASE_HITS)"
     fi
 fi
+fi
 
+if want session; then
 head2 "== session round trip: a restart resumes by prefix"
 SDIR=/tmp/kv-cooling-session
 rm -rf "$SDIR"
@@ -196,6 +222,7 @@ else
     bad "no hits in the restarted process ($H1 pre-restart, $H2 after)"
 fi
 stop_all
+fi
 
 head2 "== verdict"
 if [ "$FAILED" = 0 ]; then
