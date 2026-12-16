@@ -35,13 +35,21 @@ pub struct LayerBytes {
     pub pkey: Vec<u8>,
 }
 
+/// One owned KV block and its per-layer rows. The block id is carried because the snapshot
+/// spans several blocks and a restore has to put each layer's bytes back where they were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockLayer {
+    pub block: u32,
+    pub parts: Vec<LayerBytes>,
+}
+
 /// One resumable position: the token prefix it summarizes, the state and block bytes, and the
 /// cell count of the partly filled block after its full blocks (0: none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub prefix: Vec<u32>,
     pub states: Vec<StatePart>,
-    pub layers: Vec<LayerBytes>,
+    pub layers: Vec<BlockLayer>,
     pub tail_cells: u32,
 }
 
@@ -84,15 +92,21 @@ pub fn pack(s: &Snapshot) -> Vec<u8> {
         out.extend_from_slice(&st.bytes);
     }
     out.extend_from_slice(&(s.layers.len() as u32).to_le_bytes());
-    for l in &s.layers {
-        out.extend_from_slice(&(l.il as u32).to_le_bytes());
-        // The four lengths first, then the four payloads: `unpack` reads the size table as a
-        // table, so a length has to be visible before any byte of it is consumed.
-        for part in [&l.k, &l.v, &l.idx, &l.pkey] {
-            out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+    for bl in &s.layers {
+        out.extend_from_slice(&bl.block.to_le_bytes());
+        out.extend_from_slice(&(bl.parts.len() as u32).to_le_bytes());
+        for l in &bl.parts {
+            out.extend_from_slice(&(l.il as u32).to_le_bytes());
+            // The four lengths first, then the four payloads: `unpack` reads the size table as a
+            // table, so a length has to be visible before any byte of it is consumed.
+            for part in [&l.k, &l.v, &l.idx, &l.pkey] {
+                out.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            }
         }
-        for part in [&l.k, &l.v, &l.idx, &l.pkey] {
-            out.extend_from_slice(part);
+        for l in &bl.parts {
+            for part in [&l.k, &l.v, &l.idx, &l.pkey] {
+                out.extend_from_slice(part);
+            }
         }
     }
     out.extend_from_slice(&s.tail_cells.to_le_bytes());
@@ -147,40 +161,61 @@ pub fn unpack(bytes: &[u8], limits: SnapshotLimits) -> io::Result<Snapshot> {
             bytes: b.to_vec(),
         });
     }
-    let n_layers = r.u32()?;
-    if n_layers > limits.max_layers {
+    let n_blocks = r.u32()?;
+    if n_blocks > limits.max_layers {
         return Err(bad(format!(
-            "{n_layers} layers, limit {}",
+            "{n_blocks} block groups, limit {}",
             limits.max_layers
         )));
     }
-    let mut layers = Vec::with_capacity(n_layers as usize);
-    for _ in 0..n_layers {
-        let il = r.u32()? as usize;
-        let mut part = [0u64; 4];
-        for p in &mut part {
-            *p = r.u64()?;
+    let mut layers = Vec::with_capacity(n_blocks as usize);
+    let mut parts_total: u32 = 0;
+    for _ in 0..n_blocks {
+        let block = r.u32()?;
+        let n_parts = r.u32()?;
+        parts_total = parts_total.saturating_add(n_parts);
+        if parts_total > limits.max_layers {
+            return Err(bad(format!(
+                "{parts_total} layers, limit {}",
+                limits.max_layers
+            )));
         }
-        for (i, len) in part.iter().enumerate() {
-            if *len > limits.max_layer_bytes || used + *len > limits.max_total_bytes {
-                return Err(bad(format!(
-                    "layer {il} part {i} of {len} bytes past the limits"
-                )));
+        // The size table first: every length of the group is checked before a payload byte of
+        // it is consumed.
+        let mut sizes = Vec::with_capacity(n_parts as usize);
+        for _ in 0..n_parts {
+            let il = r.u32()? as usize;
+            let mut part = [0u64; 4];
+            for p in &mut part {
+                *p = r.u64()?;
             }
-            used += *len;
+            for (i, len) in part.iter().enumerate() {
+                if *len > limits.max_layer_bytes || used + *len > limits.max_total_bytes {
+                    return Err(bad(format!(
+                        "layer {il} part {i} of {len} bytes past the limits"
+                    )));
+                }
+                used += *len;
+            }
+            sizes.push((il, part));
         }
-        let mut parts = Vec::with_capacity(4);
-        for len in part {
-            parts.push(r.take(len as usize)?.to_vec());
+        let mut parts = Vec::with_capacity(n_parts as usize);
+        for (n, (_, part)) in sizes.iter().enumerate() {
+            let mut got = Vec::with_capacity(4);
+            for len in part {
+                got.push(r.take(*len as usize)?.to_vec());
+            }
+            parts.push(LayerBytes {
+                il: sizes[n].0,
+                k: got[0].clone(),
+                v: got[1].clone(),
+                idx: got[2].clone(),
+                pkey: got[3].clone(),
+            });
         }
-        layers.push(LayerBytes {
-            il,
-            k: parts[0].clone(),
-            v: parts[1].clone(),
-            idx: parts[2].clone(),
-            pkey: parts[3].clone(),
-        });
+        layers.push(BlockLayer { block, parts });
     }
+
     let tail_cells = r.u32()?;
     if r.rest() != 0 {
         return Err(bad(format!("{} trailing bytes", r.rest())));
@@ -254,12 +289,15 @@ mod tests {
                     bytes: vec![0; 8],
                 },
             ],
-            layers: vec![LayerBytes {
-                il: 3,
-                k: vec![2; 128],
-                v: vec![3; 128],
-                idx: vec![],
-                pkey: vec![4; 16],
+            layers: vec![BlockLayer {
+                block: 77,
+                parts: vec![LayerBytes {
+                    il: 3,
+                    k: vec![2; 128],
+                    v: vec![3; 128],
+                    idx: vec![],
+                    pkey: vec![4; 16],
+                }],
             }],
             tail_cells: 17,
         }
@@ -326,8 +364,30 @@ mod tests {
             unpack(&packed, tight)
                 .unwrap_err()
                 .to_string()
-                .contains("layers")
+                .contains("block groups")
         );
+        // one block group with two layers under a one-layer budget: the part cap is the one
+        // that bites (the group count passed its own check)
+        let mut two = snapshot();
+        two.layers[0].parts.push(LayerBytes {
+            il: 4,
+            k: vec![],
+            v: vec![],
+            idx: vec![],
+            pkey: vec![],
+        });
+        let packed2 = pack(&two);
+        let tight = SnapshotLimits {
+            max_layers: 1,
+            ..SnapshotLimits::default()
+        };
+        assert!(
+            unpack(&packed2, tight)
+                .unwrap_err()
+                .to_string()
+                .contains("2 layers")
+        );
+
         let tight = SnapshotLimits {
             max_total_bytes: 200,
             ..SnapshotLimits::default()

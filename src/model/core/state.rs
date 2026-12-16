@@ -1876,6 +1876,7 @@ impl SeqState {
 
 mod digest;
 pub use digest::fnv1a;
+mod export;
 
 #[cfg(test)]
 mod tests;

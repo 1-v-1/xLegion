@@ -44,7 +44,7 @@ pub use ram_gate::{
 pub use session::{
     Session, SessionEntry, SessionIdentity, SessionReadLimits, SessionStore, TAIL_NONE, fingerprint,
 };
-pub use snapshot::{LayerBytes, Snapshot, SnapshotLimits, StatePart, pack, unpack};
+pub use snapshot::{BlockLayer, LayerBytes, Snapshot, SnapshotLimits, StatePart, pack, unpack};
 pub use spill::{SpillBudget, SpillCost, spill_default_budget};
 pub use victims::{
     RESTORE_FIRST_USE_MIB, eviction_victim, restore_fits, rewind_keep, spread_victim,

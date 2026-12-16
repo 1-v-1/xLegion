@@ -27,6 +27,7 @@ use super::{
     GRAPH_SIZE, Group, GroupShape, Hparams, InputParts, Inputs, KV_BLOCK, Logits, Model,
     ModelError, SeqInput, StepOpts, StepOutput, batch_shape, graph_size, shape_diff, with_kv,
 };
+use crate::engine::cooling::snapshot::{LayerBytes, StatePart};
 use crate::ggml::model_bytes::{Kind, MAX_STAGES};
 use crate::ggml::pinned_io::PinnedIo;
 pub use capture::StateCapture;
@@ -5523,6 +5524,30 @@ impl Executor {
             r.mirror(crate::node::Request::ClearSlot { slot: slot as u32 });
         }
         self.tp_mirror_states(|| crate::node::Request::ClearSlot { slot: slot as u32 });
+    }
+
+    /// The session store's view of one saved slot's state (P1 capture): the bytes
+    /// [`StatePool::slot_digests`] hashes, kept instead of hashed.
+    pub fn export_saved_slot(&self, slot: usize) -> Vec<StatePart> {
+        // One saved slot per pipeline stage, each holding its own layers' state; the part names
+        // carry the layer index, so concatenating the stages stays self-describing.
+        self.stages
+            .iter()
+            .flat_map(|s| s.saved.export_slot(slot))
+            .collect()
+    }
+
+    /// Whether [`Self::export_kv_block`] can speak for this executor's KV pool.
+    pub fn kv_exportable(&self) -> bool {
+        self.stages.iter().all(|s| s.kv.exportable())
+    }
+
+    /// One physical block's K / V / indexer rows per layer (P1 capture).
+    pub fn export_kv_block(&self, b: u32) -> Vec<LayerBytes> {
+        self.stages
+            .iter()
+            .flat_map(|s| s.kv.export_block(b))
+            .collect()
     }
 
     /// Copies recurrent states between slots, in order: `(from pool, slot, to pool, slot)`.

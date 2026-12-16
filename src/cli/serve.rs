@@ -1644,6 +1644,11 @@ struct EngineArgs {
     /// little next to the copy, so small slots are cheap). 0: read the host blocks in place.
     #[arg(long, default_value_t = 16384, env = "LEGION_KV_STAGE_TOKENS")]
     kv_stage_tokens: usize,
+    /// Model engine: directory of session files (P1): a finished sequence's saved state and its
+    /// owned KV blocks are written here, and files carrying this engine's identity fingerprint
+    /// are adopted at start. Unset: off.
+    #[arg(long, value_name = "DIR", env = "LEGION_SESSION_DIR")]
+    session_dir: Option<PathBuf>,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2466,6 +2471,7 @@ pub async fn run(
                 kv_memory: e.kv_memory,
                 kv_host_tokens: e.kv_host_tokens,
                 kv_stage_tokens: e.kv_stage_tokens,
+                session_dir: e.session_dir.clone(),
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,

@@ -1357,6 +1357,10 @@ pub struct LmConfig {
     /// reads in place (no gathered copy), the slot's first part in VRAM and the rest in the
     /// host tier ([`KvSlots`]).
     pub kv_slots: KvSlots,
+    /// `--session-dir`: directory of session files (P1): a finished sequence's saved state and
+    /// its owned KV blocks are written there, and files carrying this engine's identity
+    /// fingerprint are adopted at start. `None`: off.
+    pub session_dir: Option<std::path::PathBuf>,
     /// With sequence slots that reach the host tier: prompt steps of at least this many query
     /// rows per sequence copy a sequence's keys and values into the compute buffers before
     /// attention, so the host part crosses the link once per layer rather than once per tile
@@ -2011,6 +2015,7 @@ impl LmConfig {
             ring_gather: false,
             cell_gather: false,
             cache_types: Default::default(),
+            session_dir: None,
             switches: Default::default(),
             grammar_threads: GRAMMAR_THREADS,
         }
@@ -2029,6 +2034,9 @@ pub enum LoadError {
     Model(#[from] crate::model::core::ModelError),
     #[error(transparent)]
     Ggml(#[from] crate::ggml::GgmlError),
+    /// `--session-dir`: the session store's own I/O (opening, writing, adopting).
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error("{0}")]
     Device(String),
     /// The KV fit's: the context does not fit in GPU memory beside the weights (where a GPU
@@ -6956,6 +6964,7 @@ impl LmEngine {
         }
         let worker = Worker {
             exec,
+            session: SessionCapture::open(&cfg)?,
             tokenizer: tokenizer.clone(),
             chat_format: chat_format
                 .clone()
@@ -7462,6 +7471,44 @@ impl Engine for LmEngine {
     }
 }
 
+/// P1 capture: the session store and this engine's identity fingerprint, plus the once-only
+/// warning for a KV pool [`crate::model::core::KvPool::exportable`] refuses.
+struct SessionCapture {
+    store: crate::engine::cooling::SessionStore,
+    identity: crate::engine::cooling::SessionIdentity,
+    warned: bool,
+}
+
+impl SessionCapture {
+    fn open(cfg: &LmConfig) -> std::io::Result<Option<Self>> {
+        let Some(dir) = &cfg.session_dir else {
+            return Ok(None);
+        };
+        let store = crate::engine::cooling::SessionStore::open(dir)?;
+        let model =
+            crate::engine::cooling::fingerprint(&[cfg.model_path.to_string_lossy().as_bytes()]);
+        let types = format!("{:?}", cfg.cache_types);
+        let block = crate::model::core::KV_BLOCK.to_le_bytes();
+        let ctx = cfg.ctx_size.to_le_bytes();
+        let seqs = cfg.max_seqs.to_le_bytes();
+        let config = crate::engine::cooling::fingerprint(&[types.as_bytes(), &block, &ctx, &seqs]);
+        Ok(Some(Self {
+            store,
+            identity: crate::engine::cooling::SessionIdentity { model, config },
+            warned: false,
+        }))
+    }
+}
+
+/// One finished sequence's resumable position, recorded at [`Worker::save_end`] and written by
+/// [`Worker::flush_captures`] once the step's state copies have landed.
+struct Capture {
+    tokens: Vec<u32>,
+    slot: usize,
+    blocks: Vec<u32>,
+    tail_cells: u32,
+}
+
 /// Owns everything that touches the device, and the scheduler's bookkeeping.
 struct Worker {
     exec: Executor,
@@ -7484,6 +7531,8 @@ struct Worker {
     capture_cut: bool,
     /// [`LmConfig::prefix_state_digests`].
     state_digests: bool,
+    /// [`LmConfig::session_dir`]: the session store and this engine's identity (P1 capture).
+    session: Option<SessionCapture>,
     /// Whether a finished sequence saves its state past its reply ([`Self::save_end`]): prefix
     /// caching on, through the radix tree, with recurrent state.
     end_saves: bool,
@@ -8668,6 +8717,7 @@ impl Worker {
         seq: &Seq<'_>,
         state_at: usize,
         copies: &mut Vec<(Pool, usize, Pool, usize)>,
+        captures: &mut Vec<Capture>,
     ) {
         // A sequence with images is cached by a key its reply tokens do not extend.
         if !self.end_saves
@@ -8699,6 +8749,14 @@ impl Worker {
                     self.pool.decref(b);
                 }
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
+                if self.session.is_some() {
+                    captures.push(Capture {
+                        tokens: tokens.to_vec(),
+                        slot: s.slot,
+                        blocks: seq.table.blocks().iter().map(|b| b.0).collect(),
+                        tail_cells: (state_at % KV_BLOCK) as u32,
+                    });
+                }
             }
             None => {
                 if let Some(b) = tail {
@@ -9840,6 +9898,7 @@ impl Worker {
             .map(|t| super::sampling::device_token(t, n_vocab))
             .zip(out.rows);
         let mut copies = Vec::new();
+        let mut captures: Vec<Capture> = Vec::new();
         let mut commits = Vec::new();
         let mut done = Vec::new();
         // Per finished sequence: the tokens its recurrent state holds ([`Self::save_end`]).
@@ -10497,7 +10556,7 @@ impl Worker {
             let mut seq = decoding.swap_remove(i);
             self.log_done(&seq);
             if let Some(state_at) = state_at {
-                self.save_end(&seq, state_at, &mut copies);
+                self.save_end(&seq, state_at, &mut copies, &mut captures);
             }
             self.release(&mut seq);
             if i < decoding.len() {
@@ -10519,7 +10578,7 @@ impl Worker {
             } else {
                 self.log_done(&seq);
                 let state_at = seq.n_past;
-                self.save_end(&seq, state_at, &mut copies);
+                self.save_end(&seq, state_at, &mut copies, &mut captures);
                 self.release(&mut seq);
             }
         }
@@ -10539,8 +10598,66 @@ impl Worker {
                 }
             }
         }
+        if copied.is_ok() && !captures.is_empty() {
+            self.flush_captures(&captures);
+        }
+        captures.clear();
         self.clock.lap(host_time::Phase::Device, &mut at);
         copied
+    }
+
+    /// P1 capture: write each recorded position's state and owned blocks to the session store,
+    /// after the step's state copies have landed. A pool [`crate::model::core::KvPool::exportable`]
+    /// refuses skips the sequence, with one line of warning.
+    fn flush_captures(&mut self, captures: &[Capture]) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !self.exec.kv_exportable() {
+            if !session.warned {
+                session.warned = true;
+                tracing::warn!(
+                    "--session-dir: the KV pool is not exportable; sessions will not persist"
+                );
+            }
+            return;
+        }
+        for cap in captures {
+            let states = self.exec.export_saved_slot(cap.slot);
+            let layers = cap
+                .blocks
+                .iter()
+                .map(|b| crate::engine::cooling::BlockLayer {
+                    block: *b,
+                    parts: self.exec.export_kv_block(*b),
+                })
+                .collect();
+            let snap = crate::engine::cooling::Snapshot {
+                prefix: cap.tokens.clone(),
+                states,
+                layers,
+                tail_cells: cap.tail_cells,
+            };
+            let prefix_bytes: Vec<u8> = cap.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let parts: [&[u8]; 1] = [&prefix_bytes];
+            let name = format!("{:016x}", crate::engine::cooling::fingerprint(&parts));
+            let entry = crate::engine::cooling::SessionEntry {
+                prefix: cap.tokens.clone(),
+                blob: crate::engine::cooling::pack(&snap),
+                tail_meta: if cap.tail_cells > 0 {
+                    cap.tail_cells
+                } else {
+                    crate::engine::cooling::TAIL_NONE
+                },
+            };
+            if let Err(e) =
+                session
+                    .store
+                    .write(&name, session.identity, std::slice::from_ref(&entry))
+            {
+                tracing::warn!("--session-dir: writing {name}: {e}");
+            }
+        }
     }
 
     fn log_done(&self, seq: &Seq<'_>) {
