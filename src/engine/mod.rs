@@ -4,6 +4,7 @@
 //! Engines are shared across all connections and must accept many requests at once: a real
 //! engine queues them into its scheduler loop (continuous batching), never behind a global lock.
 
+pub mod cooling;
 pub mod lm;
 pub mod mock;
 pub mod queue;
