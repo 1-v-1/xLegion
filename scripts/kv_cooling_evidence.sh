@@ -110,39 +110,68 @@ else
 fi
 stop_all
 
-head2 "== A/B: throughput and the cooling counters"
-serve cool "$PB" "$COOL_FLAGS" "$LB" || stop_all
-# two identical long prompts: the second one is the hit the counters are about
-python3 scripts/determinism.py "http://127.0.0.1:$PB" /tmp/kv-cooling-ab.json long:20000:256
-python3 scripts/determinism.py "http://127.0.0.1:$PB" /tmp/kv-cooling-ab2.json long:20000:256
-HITS=$(metric "$PB" prefix_cache_hit_tokens)
-SUNK=$(metric "$PB" cool_sunk_bytes)
-EVICTED=$(metric "$PB" cool_evicted_bytes)
-SSD=$(metric "$PB" cool_ssd_written)
-PROMOTED=$(metric "$PB" cool_promoted_tokens)
-printf '  info  prefix_cache_hit_tokens=%s cool_sunk_bytes=%s cool_evicted_bytes=%s cool_ssd_written=%s cool_promoted_tokens=%s\n' \
-    "${HITS:-?}" "${SUNK:-?}" "${EVICTED:-?}" "${SSD:-?}" "${PROMOTED:-?}"
-NUMS=$(python3 - <<'PY'
+head2 "== A/B: baseline arm against the cooling arm, same box, same workload"
+# Each arm serves the same two identical long prompts; the first is cold, the second is
+# the warm hit the counters are about. The baseline is measured, not remembered: the
+# cooling arm is held against it at 95% (REF_* overrides when a fixed reference is
+# wanted).
+run_arm() { # run_arm NAME FLAGS PORT LOG TAG
+    local name=$1 flags=$2 port=$3 log=$4 tag=$5
+    serve "$name" "$port" "$flags" "$log" || return 1
+    python3 scripts/determinism.py "http://127.0.0.1:$port" \
+        "/tmp/kv-cooling-$tag-1.json" long:20000:256 >/dev/null
+    python3 scripts/determinism.py "http://127.0.0.1:$port" \
+        "/tmp/kv-cooling-$tag-2.json" long:20000:256 >/dev/null
+    local hits
+    hits=$(metric "$port" prefix_cache_hit_tokens)
+    local nums
+    nums=$(python3 - "/tmp/kv-cooling-$tag-1.json" <<'PY'
 import json, sys
-runs = json.load(open("/tmp/kv-cooling-ab.json"))
-r = runs[-1]
+r = json.load(open(sys.argv[1]))[-1]
 print(r.get("prefill_tok_s") or 0, r.get("decode_tok_s") or 0)
 PY
 )
-set -- $NUMS
-PREFILL=$1
-DECODE=$2
-printf '  info  cooling arm: prefill %.0f tok/s, decode %.1f tok/s\n' "$PREFILL" "$DECODE"
-if [ -n "$REF_PREFILL" ] && [ -n "$REF_DECODE" ]; then
-    if python3 -c "import sys; sys.exit(0 if $PREFILL >= 0.95 * $REF_PREFILL and $DECODE >= 0.95 * $REF_DECODE else 1)"; then
+    stop_all
+    # shellcheck disable=SC2086
+    set -- $nums
+    ARM_PREFILL=$1
+    ARM_DECODE=$2
+    ARM_HITS=${hits:-0}
+    printf '  info  %s: prefill %s tok/s, decode %s tok/s, prefix hits %s\n' \
+        "$name" "$ARM_PREFILL" "$ARM_DECODE" "$ARM_HITS"
+    return 0
+}
+BASE_PREFILL=0 BASE_DECODE=0 BASE_HITS=0
+COOL_PREFILL=0 COOL_DECODE=0 COOL_HITS=0
+if run_arm baseline "" "$PA" "$LA" base; then
+    BASE_PREFILL=$ARM_PREFILL BASE_DECODE=$ARM_DECODE BASE_HITS=$ARM_HITS
+fi
+if run_arm cooling "$COOL_FLAGS" "$PB" "$LB" cool; then
+    COOL_PREFILL=$ARM_PREFILL COOL_DECODE=$ARM_DECODE COOL_HITS=$ARM_HITS
+    printf '  info  cooling counters: sunk=%s evicted=%s L3=%s promoted=%s\n' \
+        "$(metric "$PB" cool_sunk_bytes)" "$(metric "$PB" cool_evicted_bytes)" \
+        "$(metric "$PB" cool_ssd_written)" "$(metric "$PB" cool_promoted_tokens)"
+fi
+if [ "${COOL_PREFILL:-0}" = 0 ] || [ "${BASE_PREFILL:-0}" = 0 ]; then
+    skip "A/B judgement (an arm did not serve)"
+elif [ -n "$REF_PREFILL" ] && [ -n "$REF_DECODE" ]; then
+    if python3 -c "import sys; sys.exit(0 if $COOL_PREFILL >= 0.95 * $REF_PREFILL and $COOL_DECODE >= 0.95 * $REF_DECODE else 1)"; then
         ok "not worse than 95% of the reference baseline ($REF_PREFILL / $REF_DECODE)"
     else
-        bad "worse than 95% of the reference baseline ($REF_PREFILL / $REF_DECODE): got $PREFILL / $DECODE"
+        bad "worse than 95% of the reference baseline ($REF_PREFILL / $REF_DECODE): got $COOL_PREFILL / $COOL_DECODE"
     fi
 else
-    skip "reference baseline (REF_PREFILL / REF_DECODE) unset: reported, not judged"
+    if python3 -c "import sys; sys.exit(0 if $COOL_PREFILL >= 0.95 * $BASE_PREFILL and $COOL_DECODE >= 0.95 * $BASE_DECODE else 1)"; then
+        ok "not worse than 95% of the measured baseline ($BASE_PREFILL / $BASE_DECODE)"
+    else
+        bad "worse than 95% of the measured baseline ($BASE_PREFILL / $BASE_DECODE): got $COOL_PREFILL / $COOL_DECODE"
+    fi
+    if [ "${COOL_HITS:-0}" -ge "${BASE_HITS:-0}" ]; then
+        ok "the warm second prompt hit at least as much as the baseline ($COOL_HITS vs $BASE_HITS)"
+    else
+        bad "the warm second prompt hit less than the baseline ($COOL_HITS vs $BASE_HITS)"
+    fi
 fi
-stop_all
 
 head2 "== session round trip: a restart resumes by prefix"
 SDIR=/tmp/kv-cooling-session
