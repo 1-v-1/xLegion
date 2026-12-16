@@ -179,6 +179,37 @@ mod tests {
     }
 
     #[test]
+    fn the_pool_eviction_reaches_the_ssd_and_comes_back() {
+        let dir = temp("cross");
+        let id = SessionIdentity {
+            model: 1,
+            config: 2,
+        };
+        // a two-entry cold pool: putting a third evicts the least recently used one
+        let mut pool = super::super::ColdPool::new(2 * 32);
+        let mut ssd = ColdSsd::open(&dir, id).unwrap();
+        let mk = |n: u32, fill: u8| super::super::ColdEntry {
+            prefix: vec![n],
+            blocks: vec![9],
+            blob: vec![fill; 32],
+            tail_cells: TAIL_NONE,
+        };
+        pool.put(mk(1, 7));
+        pool.put(mk(2, 8));
+        let evicted = pool.put(mk(3, 9)).expect("the third put evicts the first");
+        assert_eq!(evicted.prefix[0], 1);
+        ssd.write(&evicted).unwrap();
+        // the pool no longer holds it; the disk does, and a hit re-enters the pool
+        assert!(pool.match_prefix(&[1]).is_none());
+        assert_eq!(ssd.match_prefix(&[1, 4]).as_deref(), Some(&[1u32][..]));
+        let back = ssd.read(&[1]).unwrap();
+        assert_eq!(back.blob, vec![7; 32]);
+        pool.put(back);
+        assert!(pool.match_prefix(&[1, 4]).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn another_identity_sees_nothing() {
         let dir = temp("id");
         let id = SessionIdentity {

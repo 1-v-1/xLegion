@@ -474,3 +474,29 @@ fn evict_lru_from_drops_one_past_leaf_least_recently_used_first() {
     assert_eq!(cache.cached_blocks(), 1);
     busy.release(&mut pool);
 }
+
+#[test]
+fn evict_victims_predict_what_evict_will_drop() {
+    let mut pool = BlockPool::new(12, 2);
+    let mut cache = RadixCache::new(2);
+    let long = insert(&mut cache, &mut pool, &[1, 2, 3, 4, 5, 6]);
+    let short = insert(&mut cache, &mut pool, &[1, 2, 3, 4]);
+    assert_eq!(
+        short,
+        long[..2],
+        "the split keeps the shared prefix's blocks"
+    );
+    // touch the root only, so the child edge is the least recently used leaf
+    check_match(&mut cache, &[1, 2, 3, 4], &short);
+    let victims = cache.evict_victims(1);
+    assert_eq!(
+        victims.len(),
+        1,
+        "one block's worth is the child edge alone"
+    );
+    assert_eq!(victims[0].0, vec![1, 2, 3, 4, 5, 6], "root-to-leaf tokens");
+    assert_eq!(victims[0].1, vec![long[2]], "the leaf's own blocks");
+    assert_eq!(cache.evict(&mut pool, 1), 1);
+    check_match(&mut cache, &[1, 2, 3, 4, 5, 6], &short);
+    check_match(&mut cache, &[9], &[]);
+}
