@@ -7024,6 +7024,9 @@ impl LmEngine {
                 }
             }),
             kv_cool_idle: cfg.kv_cool_idle,
+            diag_match: false,
+            diag_tree: false,
+            cool_passes: 0,
             tokenizer: tokenizer.clone(),
             chat_format: chat_format
                 .clone()
@@ -7626,6 +7629,11 @@ struct Worker {
     cooling: Option<CoolingState>,
     /// [`LmConfig::kv_cool_idle`].
     kv_cool_idle: u32,
+    /// One-shot diagnostics for the cooling path's three questions: does the tree ever get
+    /// entries, does a match ever hit, does an evict-time pass ever find victims.
+    diag_match: bool,
+    diag_tree: bool,
+    cool_passes: u32,
     /// Whether a finished sequence saves its state past its reply ([`Self::save_end`]): prefix
     /// caching on, through the radix tree, with recurrent state.
     end_saves: bool,
@@ -8367,6 +8375,14 @@ impl Worker {
         self.cool_promote(prompt);
         if let Some(radix) = &mut self.radix {
             let m = radix.match_prefix(prompt);
+            if !self.diag_match {
+                self.diag_match = true;
+                tracing::info!(
+                    matched = m.num_tokens,
+                    prompt = prompt.len(),
+                    "cooling diag: first prefix match — 0 matched on a repeat prompt means the tree was empty at match time"
+                );
+            }
             matched = m.num_tokens as usize;
             let found = if stateless {
                 let n = matched.min(len - 1) / KV_BLOCK * KV_BLOCK;
@@ -8837,6 +8853,14 @@ impl Worker {
             return;
         }
         radix.insert(&mut self.pool, tokens, seq.table.blocks());
+        if !self.diag_tree {
+            self.diag_tree = true;
+            tracing::info!(
+                tokens = tokens.len(),
+                blocks = seq.table.blocks().len(),
+                "cooling diag: first tree insert (save_end)"
+            );
+        }
         // Past the prompt's partial block (which the radix tree never holds), so only this
         // sequence holds it.
         let tail = (!state_at.is_multiple_of(KV_BLOCK)).then(|| {
@@ -10219,6 +10243,14 @@ impl Worker {
             }
             if let Some(radix) = &mut self.radix {
                 radix.insert(&mut self.pool, seq.cache_key(), seq.table.blocks());
+                if !self.diag_tree {
+                    self.diag_tree = true;
+                    tracing::info!(
+                        tokens = seq.cache_key().len(),
+                        blocks = seq.table.blocks().len(),
+                        "cooling diag: first tree insert (mid-save)"
+                    );
+                }
             }
             // The ring at the end of the prompt, for the next turn of a chat (which resumes
             // there: the reply's reasoning is not in its prompt) once the reply has gone
@@ -10997,8 +11029,24 @@ impl Worker {
         let Some(radix) = self.radix.as_ref() else {
             return;
         };
-        for (prefix, blocks) in radix.evict_victims(n) {
-            self.sink_leaf(prefix, blocks);
+        let victims = radix.evict_victims(n);
+        let vn = victims.len();
+        let blocks: usize = victims.iter().map(|(_, b)| b.len()).sum();
+        let mut sunk = 0u64;
+        for (prefix, bl) in victims {
+            if self.sink_leaf(prefix, bl) {
+                sunk += 1;
+            }
+        }
+        if self.cool_passes < 3 {
+            self.cool_passes += 1;
+            tracing::info!(
+                victims = vn,
+                blocks,
+                sunk,
+                pass = self.cool_passes,
+                "cooling diag: evict-time pass — 0 victims on a full pool means the tree held no unlocked leaf"
+            );
         }
     }
 
