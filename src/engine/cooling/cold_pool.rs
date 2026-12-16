@@ -104,6 +104,18 @@ impl ColdPool {
         evicted
     }
 
+    /// The entry whose prefix is the longest prefix of `prompt` — what a placement resumes
+    /// from after a prefix cooled out of the radix tree. Ties keep the first entry in key
+    /// order, deterministically.
+    pub fn match_prefix(&self, prompt: &[u32]) -> Option<&ColdEntry> {
+        self.entries
+            .values()
+            .filter(|e| {
+                e.prefix.len() <= prompt.len() && e.prefix.iter().zip(prompt).all(|(a, b)| a == b)
+            })
+            .max_by_key(|e| e.prefix.len())
+    }
+
     /// Take an entry out whole (the restore re-inserts its blocks elsewhere).
     pub fn get(&mut self, prefix: &[u32]) -> Option<ColdEntry> {
         let key = prefix_key(prefix);
@@ -174,6 +186,46 @@ mod tests {
         let mut pool = ColdPool::new(0);
         assert!(pool.put(entry(1, 1)).is_some());
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn match_prefix_takes_the_longest() {
+        let mut pool = ColdPool::new(4096);
+        let short = ColdEntry {
+            prefix: vec![1, 2],
+            blocks: vec![1],
+            blob: vec![0; 8],
+            tail_cells: super::super::session::TAIL_NONE,
+        };
+        let long = ColdEntry {
+            prefix: vec![1, 2, 3, 4, 5],
+            blocks: vec![1, 2],
+            blob: vec![0; 16],
+            tail_cells: super::super::session::TAIL_NONE,
+        };
+        let other = ColdEntry {
+            prefix: vec![9],
+            blocks: vec![3],
+            blob: vec![0; 8],
+            tail_cells: super::super::session::TAIL_NONE,
+        };
+        pool.put(short);
+        pool.put(long);
+        pool.put(other);
+        assert_eq!(
+            pool.match_prefix(&[1, 2, 3, 4, 5, 6])
+                .map(|e| e.prefix.len()),
+            Some(5)
+        );
+        assert_eq!(
+            pool.match_prefix(&[1, 2, 7]).map(|e| e.prefix.len()),
+            Some(2)
+        );
+        assert_eq!(pool.match_prefix(&[8]), None);
+        assert_eq!(
+            pool.match_prefix(&[1, 2, 3, 4, 5]).map(|e| e.blocks.len()),
+            Some(2)
+        );
     }
 
     #[test]

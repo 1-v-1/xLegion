@@ -8297,6 +8297,7 @@ impl Worker {
         let mut tail_from = None;
         let mut table = BlockTable::new();
         let stateless = self.stateless();
+        self.cool_promote(prompt);
         if let Some(radix) = &mut self.radix {
             let m = radix.match_prefix(prompt);
             matched = m.num_tokens as usize;
@@ -10780,6 +10781,62 @@ impl Worker {
             "--session-dir: adopted {} tokens from {}",
             snap.prefix.len(),
             path.display()
+        );
+    }
+
+    /// P2: bring back, into the pool and the radix tree, the cold prefix the longest one of
+    /// which resumes `prompt` — a hit on bytes that cooled out of the tree. Before the
+    /// placement's own `match_prefix`, so the match sees what promotion put back. Off
+    /// (`--kv-cooling` unset): nothing happens.
+    fn cool_promote(&mut self, prompt: &[u32]) {
+        let Some(entry) = self
+            .cooling
+            .as_mut()
+            .and_then(|c| c.cold.match_prefix(prompt))
+            .cloned()
+        else {
+            return;
+        };
+        let n = entry.prefix.len() / KV_BLOCK * KV_BLOCK;
+        let nb = n / KV_BLOCK;
+        if nb == 0 || self.radix.is_none() {
+            return;
+        }
+        if self.pool.allocatable() < nb as u32 {
+            return;
+        }
+        let Ok(snap) = crate::engine::cooling::unpack(
+            &entry.blob,
+            crate::engine::cooling::SnapshotLimits::default(),
+        ) else {
+            return;
+        };
+        let mut new_ids: Vec<crate::kv::BlockId> = Vec::new();
+        for _ in 0..nb {
+            match self.pool.allocate() {
+                Some(b) => new_ids.push(b),
+                None => break,
+            }
+        }
+        if new_ids.len() != nb {
+            for b in &new_ids {
+                self.pool.decref(*b);
+            }
+            return;
+        }
+        for bl in &snap.layers {
+            let Some(pos) = entry.blocks.iter().position(|&o| o == bl.block) else {
+                continue;
+            };
+            self.exec.import_kv_block(new_ids[pos].0, &bl.parts);
+        }
+        self.radix
+            .as_mut()
+            .unwrap()
+            .insert(&mut self.pool, &entry.prefix[..n], &new_ids);
+        tracing::info!(
+            "--kv-cooling: promoted {} tokens of cold prefix back into the pool",
+            n
         );
     }
 
