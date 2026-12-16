@@ -655,6 +655,15 @@ fn tokens(n: u64) -> String {
     }
 }
 
+/// A byte count the way the KV panel reads one: GiB to one decimal, else MiB.
+fn bytes(n: u64) -> String {
+    if n >= 1 << 30 {
+        format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MiB", n / (1 << 20))
+    }
+}
+
 fn dim() -> Style {
     Style::default().fg(Color::DarkGray)
 }
@@ -1421,7 +1430,7 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         let all = e.prompt_tokens + e.prefix_cache_hit_tokens;
         (all > 0).then(|| e.prefix_cache_hit_tokens as f64 * 100.0 / all as f64)
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::raw(format!(
             "VRAM {} tok  host {} tok",
             tokens(h.kv_device_tokens),
@@ -1443,6 +1452,15 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
             h.kv_types.as_deref().unwrap_or("n/a")
         )),
     ];
+    if e.cool_sunk_bytes > 0 || e.cool_promoted_tokens > 0 || e.cool_ssd_written > 0 {
+        lines.push(Line::raw(format!(
+            "cooling sunk {}  evicted {}  L3 {} writes  promoted {} tok",
+            bytes(e.cool_sunk_bytes),
+            bytes(e.cool_evicted_bytes),
+            e.cool_ssd_written,
+            tokens(e.cool_promoted_tokens)
+        )));
+    }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
