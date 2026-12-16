@@ -7024,7 +7024,7 @@ impl LmEngine {
                 }
             }),
             kv_cool_idle: cfg.kv_cool_idle,
-            diag_match: false,
+            match_logged: 0,
             diag_tree: false,
             cool_passes: 0,
             tokenizer: tokenizer.clone(),
@@ -7631,7 +7631,7 @@ struct Worker {
     kv_cool_idle: u32,
     /// One-shot diagnostics for the cooling path's three questions: does the tree ever get
     /// entries, does a match ever hit, does an evict-time pass ever find victims.
-    diag_match: bool,
+    match_logged: u32,
     diag_tree: bool,
     cool_passes: u32,
     /// Whether a finished sequence saves its state past its reply ([`Self::save_end`]): prefix
@@ -8379,12 +8379,13 @@ impl Worker {
         self.cool_promote(prompt);
         if let Some(radix) = &mut self.radix {
             let m = radix.match_prefix(prompt);
-            if !self.diag_match {
-                self.diag_match = true;
+            if self.match_logged < 4 {
+                self.match_logged += 1;
                 tracing::info!(
                     matched = m.num_tokens,
                     prompt = prompt.len(),
-                    "cooling diag: first prefix match — 0 matched on a repeat prompt means the tree was empty at match time"
+                    pass = self.match_logged,
+                    "cooling diag: prefix match — 0 matched on a verbatim repeat means the tree was empty or unaligned at match time"
                 );
             }
             matched = m.num_tokens as usize;
@@ -11062,6 +11063,7 @@ impl Worker {
                 "cooling diag: evict-time pass — 0 victims on a full pool means the tree held no unlocked leaf"
             );
         }
+        self.sync_cool_stats();
     }
 
     /// Copy one cached leaf's KV into the cold pool (and, when the pool overflows, on to L3).
@@ -11157,6 +11159,7 @@ impl Worker {
         {
             c.proactive += sunk;
         }
+        self.sync_cool_stats();
     }
 
     /// P1 capture: write each recorded position's state and owned blocks to the session store,
