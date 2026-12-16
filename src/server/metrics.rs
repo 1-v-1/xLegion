@@ -74,6 +74,10 @@ pub struct Metrics {
     kv_blocks_used: Gauge,
     kv_blocks_total: Gauge,
     prefix_cache_hit_tokens: Gauge,
+    cool_sunk_bytes: Gauge,
+    cool_evicted_bytes: Gauge,
+    cool_ssd_written: Gauge,
+    cool_promoted_tokens: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
@@ -184,6 +188,26 @@ impl Metrics {
             &mut registry,
             "legion_engine_prefix_cache_hit_tokens",
             "Prompt tokens served from the prefix cache since start",
+        );
+        let cool_sunk_bytes = gauge(
+            &mut registry,
+            "legion_engine_cool_sunk_bytes",
+            "Bytes sunk into the cold pool since start (--kv-cooling)",
+        );
+        let cool_evicted_bytes = gauge(
+            &mut registry,
+            "legion_engine_cool_evicted_bytes",
+            "Bytes the cold pool evicted since start (to L3 or dropped)",
+        );
+        let cool_ssd_written = gauge(
+            &mut registry,
+            "legion_engine_cool_ssd_written",
+            "Entries written to the cold pool's L3 since start (--kv-cold-ssd)",
+        );
+        let cool_promoted_tokens = gauge(
+            &mut registry,
+            "legion_engine_cool_promoted_tokens",
+            "Tokens promoted back into the KV pool on a cold hit since start",
         );
         let kv_preemptions = gauge(
             &mut registry,
@@ -327,6 +351,10 @@ impl Metrics {
             kv_blocks_used,
             kv_blocks_total,
             prefix_cache_hit_tokens,
+            cool_sunk_bytes,
+            cool_evicted_bytes,
+            cool_ssd_written,
+            cool_promoted_tokens,
             kv_preemptions,
             spec_draft_tokens,
             spec_accepted_tokens,
@@ -405,6 +433,11 @@ impl Metrics {
         self.kv_blocks_total.set(stats.kv_blocks_total.into());
         self.prefix_cache_hit_tokens
             .set(stats.prefix_cache_hit_tokens as i64);
+        self.cool_sunk_bytes.set(stats.cool_sunk_bytes as i64);
+        self.cool_evicted_bytes.set(stats.cool_evicted_bytes as i64);
+        self.cool_ssd_written.set(stats.cool_ssd_written as i64);
+        self.cool_promoted_tokens
+            .set(stats.cool_promoted_tokens as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;

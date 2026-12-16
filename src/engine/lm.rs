@@ -7013,6 +7013,7 @@ impl LmEngine {
                     sunk: 0,
                     cold_evicted: 0,
                     ssd_written: 0,
+                    promoted_tokens: 0,
                 }
             }),
             tokenizer: tokenizer.clone(),
@@ -7569,6 +7570,8 @@ struct CoolingState {
     cold_evicted: u64,
     /// Entries written to L3 since the worker started.
     ssd_written: u64,
+    /// Tokens promoted back into the KV pool on a cold hit since the worker started.
+    promoted_tokens: u64,
 }
 
 /// One finished sequence's resumable position, recorded at [`Worker::save_end`] and written by
@@ -10843,10 +10846,10 @@ impl Worker {
             .as_ref()
             .and_then(|c| c.ssd.as_ref())
             .and_then(|s| s.match_prefix(prompt))?;
-        let pool = self.cooling.as_mut()?;
-        let entry = pool.ssd.as_mut()?.read(&prefix)?;
-        match pool.cold.put(entry) {
-            Some(out) => {
+        let promoted = {
+            let pool = self.cooling.as_mut()?;
+            let entry = pool.ssd.as_mut()?.read(&prefix)?;
+            if let Some(out) = pool.cold.put(entry) {
                 pool.cold_evicted += out.blob.len() as u64;
                 if let Some(ssd) = pool.ssd.as_mut() {
                     if ssd.write(&out).is_ok() {
@@ -10854,9 +10857,24 @@ impl Worker {
                     }
                 }
             }
-            None => {}
+            pool.cold.match_prefix(prompt).cloned()
+        };
+        self.sync_cool_stats();
+        promoted
+    }
+
+    /// The cooling path's counters into the engine stats, for the status line and the
+    /// Prometheus gauges: cumulative values copied, never accumulated twice.
+    fn sync_cool_stats(&mut self) {
+        let Ok(mut stats) = self.stats.lock() else {
+            return;
+        };
+        if let Some(c) = self.cooling.as_ref() {
+            stats.cool_sunk_bytes = c.sunk;
+            stats.cool_evicted_bytes = c.cold_evicted;
+            stats.cool_ssd_written = c.ssd_written;
+            stats.cool_promoted_tokens = c.promoted_tokens;
         }
-        pool.cold.match_prefix(prompt).cloned()
     }
 
     /// P2: bring back, into the pool and the radix tree, the cold prefix the longest one of
@@ -10914,8 +10932,10 @@ impl Worker {
         // The bytes now live in the pool; a second hit must promote fresh blocks, not insert
         // the cold copy's order a second time.
         if let Some(c) = self.cooling.as_mut() {
+            c.promoted_tokens += n as u64;
             c.cold.get(&entry.prefix);
         }
+        self.sync_cool_stats();
         tracing::info!(
             "--kv-cooling: promoted {} tokens of cold prefix back into the pool",
             n
@@ -10969,6 +10989,7 @@ impl Worker {
                 }
             }
         }
+        self.sync_cool_stats();
     }
 
     /// P1 capture: write each recorded position's state and owned blocks to the session store,

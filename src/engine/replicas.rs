@@ -333,6 +333,10 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.ngram_cache_hits += s.ngram_cache_hits;
         out.ngram_hot_rows += s.ngram_hot_rows;
         out.prefix_cache_hit_tokens += s.prefix_cache_hit_tokens;
+        out.cool_sunk_bytes += s.cool_sunk_bytes;
+        out.cool_evicted_bytes += s.cool_evicted_bytes;
+        out.cool_ssd_written += s.cool_ssd_written;
+        out.cool_promoted_tokens += s.cool_promoted_tokens;
         out.preemptions += s.preemptions;
         out.spec.drafted += s.spec.drafted;
         out.spec.accepted += s.spec.accepted;

@@ -362,6 +362,13 @@ pub struct EngineStats {
     pub ngram_hot_rows: u64,
     /// Prompt tokens served from the prefix cache since start.
     pub prefix_cache_hit_tokens: u64,
+    /// The cooling path (P2, `--kv-cooling`): bytes sunk into the cold pool since start,
+    /// bytes the cold pool evicted (to L3 or dropped), entries written to L3
+    /// (`--kv-cold-ssd`) and tokens promoted back into the KV pool on a hit.
+    pub cool_sunk_bytes: u64,
+    pub cool_evicted_bytes: u64,
+    pub cool_ssd_written: u64,
+    pub cool_promoted_tokens: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.
