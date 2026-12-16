@@ -2383,10 +2383,8 @@ fn fit_tp_cache(
             );
         host = match &tier {
             TpTier::Blocks(h) => *h,
-            TpTier::Auto(nodes) => {
-                host_tier::auto_host_blocks(device, ctx_blocks, want, device, nodes)
-                    .map_err(LoadError::Device)?
-            }
+            TpTier::Auto(nodes) => size_host(device, ctx_blocks, want, nodes, cfg.kv_cooling)
+                .map_err(LoadError::Device)?,
             TpTier::Off => 0,
         };
         if host > 0 {
@@ -2585,12 +2583,12 @@ fn fit_tp_slots(
                 } else {
                     nodes
                 };
-                let held = host_tier::auto_host_blocks(
+                let held = size_host(
                     hbm_slot,
                     slot_blocks,
                     host + hbm_slot,
-                    hbm_slot,
                     nodes,
+                    cfg.kv_cooling,
                 )
                 .map_err(LoadError::Device)?;
                 // Every slot backed (`held` = `host`) needs no room past the slots' chunks.
@@ -2939,13 +2937,29 @@ fn tp_tier_for(
 /// before when a native context does not fit). Also the most host tokens the budgets hold.
 /// `stage_bytes`: per stage, the bytes a KV block takes over its pools (the MTP head's own with
 /// the last stage's), all of which the tier holds past the device blocks.
+/// The load-time host tier sizing, exact or cooled (P2): with `--kv-cooling` the tier takes
+/// what fits and the cold pool carries the rest of a long context's cached prefixes.
+fn size_host(
+    fit: usize,
+    ctx_blocks: usize,
+    want: usize,
+    nodes: &[host_tier::Node],
+    cooling: bool,
+) -> Result<usize, String> {
+    if cooling {
+        host_tier::auto_host_blocks_cooled(fit, ctx_blocks, want, fit, nodes)
+    } else {
+        host_tier::auto_host_blocks(fit, ctx_blocks, want, fit, nodes)
+    }
+}
+
 fn auto_host_tokens(
     layout: &layout::Layout,
     cfg: &LmConfig,
     owner: host_tier::Owner,
     stage_bytes: &[usize],
     (fit, fit_full): (Option<usize>, Option<usize>),
-    (ctx_blocks, n_blocks): (usize, usize),
+    (ctx_blocks, _n_blocks): (usize, usize),
     (want, shared): (usize, bool),
 ) -> Result<(usize, usize), LoadError> {
     let (Some(_), Some(full)) = (fit, fit_full) else {
@@ -2980,8 +2994,8 @@ fn auto_host_tokens(
             })?),
         }
     }
-    let blocks = host_tier::auto_host_blocks(full, ctx_blocks, want, n_blocks, &nodes)
-        .map_err(LoadError::NoRoom)?;
+    let blocks =
+        size_host(full, ctx_blocks, want, &nodes, cfg.kv_cooling).map_err(LoadError::NoRoom)?;
     Ok((
         blocks * KV_BLOCK,
         host_tier::budget_blocks(&nodes) * KV_BLOCK,

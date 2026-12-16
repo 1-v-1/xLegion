@@ -145,6 +145,39 @@ pub(crate) fn budget_blocks(nodes: &[Node]) -> usize {
 /// `ctx_blocks`), else the rest of `want` (the automatic pool) past the `device` blocks, capped
 /// by the nodes' budgets ([`node_budget`]). An error when not even a context fits that way;
 /// a pool cut short says by how much (admission then waits for room, every context fits).
+/// The cooled sizing (P2, `--kv-cooling`): the host tier takes what fits and stops asking for
+/// more. The exact sizing above fails the load when the node budget cannot hold a whole
+/// context past the device; with cooling the rest of a long context's *cached* prefixes does
+/// not have to live in the tier at all — eviction sinks them into the cold pool and a hit
+/// brings them back — so the tier only has to carry the in-flight working set, and whatever
+/// fits is enough. An empty budget is still a real failure.
+pub(crate) fn auto_host_blocks_cooled(
+    fit: usize,
+    ctx_blocks: usize,
+    want: usize,
+    device: usize,
+    nodes: &[Node],
+) -> Result<usize, String> {
+    if fit >= ctx_blocks {
+        return Ok(0);
+    }
+    let cap = budget_blocks(nodes);
+    if cap == 0 {
+        return auto_host_blocks(fit, ctx_blocks, want, device, nodes);
+    }
+    let wanted = want.max(ctx_blocks).saturating_sub(device);
+    let blocks = wanted.min(cap);
+    tracing::info!(
+        host_tokens = blocks * KV_BLOCK,
+        wanted_tokens = wanted * KV_BLOCK,
+        "KV host tier sized on NUMA node(s) {}: {} (cooling: a long context's cached prefixes \
+         beyond the tier live in the cold pool and come back on a hit)",
+        node_list(nodes),
+        room_note(nodes)
+    );
+    Ok(blocks)
+}
+
 pub(crate) fn auto_host_blocks(
     fit: usize,
     ctx_blocks: usize,

@@ -626,3 +626,21 @@ fn the_gemma_docs_slots_are_not_cut_to_half_the_node() {
     .unwrap_err();
     assert!(err.contains("pinning at most 80% of a node"), "{err}");
 }
+
+#[test]
+fn cooled_sizing_takes_what_fits_instead_of_failing() {
+    // the exact sizing fails when the node budget cannot hold a whole context past the device
+    let small = node(8 * 1024, 100, 200);
+    assert!(auto_host_blocks(1000, 4096, 4096, 1000, &[small]).is_err());
+    // the cooled sizing takes what fits and says so
+    let got = auto_host_blocks_cooled(1000, 4096, 4096, 1000, &[small]).unwrap();
+    assert!(got > 0 && got < 4096 - 1000, "got {got}");
+    // an empty budget is still fatal
+    let none = node(0, 100, 0);
+    assert!(auto_host_blocks_cooled(1000, 4096, 4096, 1000, &[none]).is_err());
+    // a context that fits needs no tier either way
+    assert_eq!(
+        auto_host_blocks_cooled(4096, 4096, 4096, 1000, &[small]).unwrap(),
+        0
+    );
+}
