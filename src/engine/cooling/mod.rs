@@ -17,6 +17,12 @@
 //! - [`ram_gate`] — `engine/include/strata/core/conversation_memory.hpp` (`auto_conversation_cache_mib`,
 //!   `conversation_memory_admit`, `evict_for_ram`).
 //!
+//! And, in pattern rather than ported code, [`session`] — the session file of
+//! `conversation_file.hpp`: Strata's byte format is bound to its `SessionConfig` field set and
+//! its five-part K/V layout, so what carries over is the discipline (exclusive 0600 temporary,
+//! flush, rename, directory flush; identity fingerprints checked before the payload; every read
+//! length checked against limits before a buffer is allocated).
+//!
 //! One deliberate deviation from Strata: [`victims::rewind_keep`] compares tokens at full width.
 //! Strata casts the prompt to `int32_t` before comparing (`conv_cache.hpp`'s `rewind_keep`);
 //! Legion's token ids are `u32` and stay under 2^31, so the truncation would be a no-op — the
@@ -25,6 +31,7 @@
 pub mod boundary;
 pub mod grid;
 pub mod ram_gate;
+pub mod session;
 pub mod spill;
 pub mod victims;
 
@@ -32,6 +39,9 @@ pub use boundary::message_checkpoint_boundary;
 pub use grid::next_periodic_checkpoint;
 pub use ram_gate::{
     EvictForRam, auto_conversation_cache_mib, conversation_memory_admit, evict_for_ram,
+};
+pub use session::{
+    Session, SessionEntry, SessionIdentity, SessionReadLimits, SessionStore, TAIL_NONE, fingerprint,
 };
 pub use spill::{SpillBudget, SpillCost, spill_default_budget};
 pub use victims::{
