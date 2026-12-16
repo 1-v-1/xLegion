@@ -350,6 +350,21 @@ on FAIL；`MODEL`/`COMMON_FLAGS`/`REF_DECODE`/`REF_PREFILL` 经环境变量注�
    `legion_engine_cool_*` gauges 的走向（沉了多少、沉错了多少、L3 写了几条、提回多少）；
 4. 会话落盘往返：`--session-dir` 跑一段 → 重启 → `adopted N tokens` 日志 + 下一轮命中覆盖被恢复前缀。
 
+### 4.6 审计注记（2026-12-16，round 16）
+
+落地后按「写→读→提升→沉」四条链逐函数复核过一遍，结论记在这里，免得后人重新推导：
+
+1. **临时名不冲突**：`SessionStore::write` 的临时名是 `.tmp-<name>-<pid>.sess`，但成功路径
+   以 rename 收尾、把临时名带走，失败路径 unlink 它——所以同进程对同一会话名的第二次写
+   不会撞 `create_new`；崩溃残留的 `.tmp-*` 由 `open()` 起步清扫。
+2. **capture 端完整**：`flush_captures` 写的是 saved 槽的 state（`export_saved_slot`）加
+   逐块 KV（`export_kv_block`）加 `tail_meta`，与 `adopt_entry` 读回的四件一一对应。
+3. **tail 语义与 `save_end` 一致**：adopt 把「最后一个新块」交给 `saved.store(anchor, tail)`，
+   与 `save_end` 用序列自己的半块的做法同构；`radix.insert` 接受半块前缀 + 含半块的块表，
+   两处用法相同。
+4. **已知代价**：`adopt_entry` 的 `old_ids.contains` 是 O(块数²)——100K token 前缀约 1600 块、
+   百万次比较，启动期一次，可接受；若以后前缀更长再换 `HashMap`。
+
 ## 5. 关键设计决策与约束
 
 1. **块粒度**：Strata 的 page = 4 cell（= 1 个 indexer block），Legion 的 `KV_BLOCK = 64` token。落盘/换出以 Legion 的块为单位即可（定长、可序列化），不需要对齐 Strata 的粒度；但**checkpoint 对齐**必须对齐 Legion 的整块（radix 树只认整块，`radix.rs:271-277`），Strata 的「checkpoint 只能在 chunk 尾取、取 ≥网格点后的第一个 chunk 尾」规则（`prompt_checkpoint_grid.hpp`）翻译时要改成「≥网格点后的第一个块边界」。
