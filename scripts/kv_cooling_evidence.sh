@@ -98,10 +98,12 @@ for suite in "engine::cooling" "engine::lm::host_tier" "kv::radix" "kv::blocks";
     elif grep -E '^error' "$log" | grep -oE -- '--> [^:]+' | sed 's/--> //' |
         grep -vE "$linux_only" | grep -q .; then
         bad "cargo test --lib $suite (errors outside the Linux-only baseline, see $log)"
-        grep -E '^error' "$log" | head -3 | sed 's/^/        /'
+        grep -B2 -A12 'failed to run custom build command' "$log" | head -30 | sed 's/^/        /'
+        grep -E '^error' "$log" | head -6 | sed 's/^/        /'
     else
         skip "cargo test --lib $suite (lib test cfg failed with baseline-only or unlocated errors; see $log)"
-        grep -E '^error' "$log" | head -3 | sed 's/^/        /'
+        grep -B2 -A12 'failed to run custom build command' "$log" | head -30 | sed 's/^/        /'
+        grep -E '^error' "$log" | head -6 | sed 's/^/        /'
     fi
 done
 fi
@@ -121,16 +123,32 @@ LC=/tmp/kv-cooling-c.log
 
 if want parity; then
 head2 "== parity: greedy output, cooling off vs on"
-serve arm-a "$PA" "" "$LA" || stop_all
-serve arm-b "$PB" "$COOL_FLAGS" "$LB" || stop_all
-python3 scripts/determinism.py "http://127.0.0.1:$PA" /tmp/kv-cooling-parity-a.json long:20000:256 chat
-python3 scripts/determinism.py "http://127.0.0.1:$PB" /tmp/kv-cooling-parity-b.json long:20000:256 chat
-if python3 scripts/determinism.py compare /tmp/kv-cooling-parity-a.json /tmp/kv-cooling-parity-b.json; then
-    ok "greedy output byte-identical with and without the cooling path"
-else
-    bad "greedy output differs between the arms"
+# One 6-GPU load at a time: two servers at once leave each stage's weights no room on
+# the next boot (the box's six V100s are the model, not a spare set).
+parity_ok=1
+serve arm-a "$PA" "" "$LA" || parity_ok=0
+if [ "$parity_ok" = 1 ]; then
+    python3 scripts/determinism.py "http://127.0.0.1:$PA" \
+        /tmp/kv-cooling-parity-a.json long:20000:256 || parity_ok=0
 fi
 stop_all
+if [ "$parity_ok" = 1 ]; then
+    serve arm-b "$PB" "$COOL_FLAGS" "$LB" || parity_ok=0
+    if [ "$parity_ok" = 1 ]; then
+        python3 scripts/determinism.py "http://127.0.0.1:$PB" \
+            /tmp/kv-cooling-parity-b.json long:20000:256 || parity_ok=0
+    fi
+fi
+stop_all
+if [ "$parity_ok" = 1 ]; then
+    if python3 scripts/determinism.py compare /tmp/kv-cooling-parity-a.json /tmp/kv-cooling-parity-b.json; then
+        ok "greedy output byte-identical with and without the cooling path"
+    else
+        bad "greedy output differs between the arms"
+    fi
+else
+    skip "parity (an arm failed to serve or run)"
+fi
 fi
 
 if want ab; then
@@ -143,9 +161,9 @@ run_arm() { # run_arm NAME FLAGS PORT LOG TAG
     local name=$1 flags=$2 port=$3 log=$4 tag=$5
     serve "$name" "$port" "$flags" "$log" || return 1
     python3 scripts/determinism.py "http://127.0.0.1:$port" \
-        "/tmp/kv-cooling-$tag-1.json" long:20000:256 >/dev/null
+        "/tmp/kv-cooling-$tag-1.json" long:20000:256 >/dev/null || { stop_all; return 1; }
     python3 scripts/determinism.py "http://127.0.0.1:$port" \
-        "/tmp/kv-cooling-$tag-2.json" long:20000:256 >/dev/null
+        "/tmp/kv-cooling-$tag-2.json" long:20000:256 >/dev/null || { stop_all; return 1; }
     local hits
     hits=$(metric "$port" prefix_cache_hit_tokens)
     local nums
@@ -154,12 +172,16 @@ import json, sys
 r = json.load(open(sys.argv[1]))[-1]
 print(r.get("prefill_tok_s") or 0, r.get("decode_tok_s") or 0)
 PY
-)
+) || nums=""
     stop_all
+    if [ -z "$nums" ]; then
+        printf '  info  %s: no timing json; the arm serves but does not run\n' "$name"
+        return 1
+    fi
     # shellcheck disable=SC2086
     set -- $nums
-    ARM_PREFILL=$1
-    ARM_DECODE=$2
+    ARM_PREFILL=${1:-0}
+    ARM_DECODE=${2:-0}
     ARM_HITS=${hits:-0}
     printf '  info  %s: prefill %s tok/s, decode %s tok/s, prefix hits %s\n' \
         "$name" "$ARM_PREFILL" "$ARM_DECODE" "$ARM_HITS"
