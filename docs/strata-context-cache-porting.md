@@ -334,7 +334,7 @@ Phase 4.4（多会话缓存）依赖 Phase 0，可选
 
 ### 4.5 落地状态与验收清单（2026-12-16）
 
-代码面已全部落地在分支 `docs/kv-cooling-strata-porting`（P0 `2aad7741` … 可观测面
+代码面已全部落地在分支 `feat/kv-cooling`（P0 `2aad7741` … 可观测面
 `10b663ec`，逐笔对应见 [kv-cooling-refactor.md](kv-cooling-refactor.md) 的落地对应表）；
 四个 flag（`--session-dir`、`--kv-cooling`、`--kv-cold-mib`、`--kv-cold-ssd`）默认全关，
 关 = 与改造前逐字节一致。Mac 侧验证口径：cooling 树独立 `rustc --test` 48/48；整 crate
