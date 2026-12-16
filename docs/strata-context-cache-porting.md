@@ -343,6 +343,12 @@ Phase 4.4（多会话缓存）依赖 Phase 0，可选
 **待跑（Linux 6×V100）**——一键脚本 `scripts/kv_cooling_evidence.sh`（硬判决、exit 1
 on FAIL；`MODEL`/`COMMON_FLAGS`/`REF_DECODE`/`REF_PREFILL` 经环境变量注入）：
 
+```sh
+# the acceptance box, with the flags this machine's runs use
+MODEL=/path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf COMMON_FLAGS="--ctx-size 131072 --max-seqs 4 --kv-cache-tokens 131072 \
+              --kv-host-tokens 4194304 --prefix-cache-states 16 --spec mtp --spec-k 2" REF_PREFILL=3089 REF_DECODE=99.58 scripts/kv_cooling_evidence.sh
+```
+
 1. `cargo test --lib` 全量（含 `engine::cooling`、`engine::lm::host_tier`、`kv::radix`）；
 2. greedy 开/关同 token 对拍逐字节一致（`--kv-cooling on` vs off，同模型同种子）；
 3. A/B 四指标：decode tok/s、prefill tok/s、`prefix_cache_hit_tokens`、每 token 链路读字节
