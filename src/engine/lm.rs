@@ -8888,14 +8888,32 @@ impl Worker {
             let host_held = self.kv_lend.as_ref().is_some_and(|l| l.host_held > 0);
             let n = need - self.pool.allocatable() as usize;
             self.cool_before_evict(n as u32);
-            if let Some(radix) = &mut self.radix {
-                radix.evict(&mut self.pool, n as u32);
-                // Evicting an entry on the host-held tail frees no kept block: go on, least
-                // recently used first, until enough kept blocks are free.
-                while host_held
-                    && need > self.pool.allocatable() as usize
-                    && radix.evict(&mut self.pool, 1) > 0
-                {}
+            let mut lack = n;
+            loop {
+                if lack == 0 {
+                    if !host_held {
+                        break;
+                    }
+                    // Evicting an entry on the host-held tail frees no kept block: go on,
+                    // least recently used first, until enough kept blocks are free — and sink
+                    // each one before the eviction frees it, as the first pass did.
+                    self.cool_before_evict(1);
+                }
+                let Some(radix) = self.radix.as_mut() else {
+                    break;
+                };
+                let take = if lack > 0 { lack as u32 } else { 1 };
+                let got = radix.evict(&mut self.pool, take);
+                if got == 0 {
+                    break;
+                }
+                lack = lack.saturating_sub(got as usize);
+                if lack == 0 && !host_held {
+                    break;
+                }
+                if self.pool.allocatable() as usize >= need {
+                    break;
+                }
             }
             while short(self) && self.evict_warm() {}
             if short(self) {
