@@ -337,6 +337,9 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.cool_evicted_bytes += s.cool_evicted_bytes;
         out.cool_ssd_written += s.cool_ssd_written;
         out.cool_promoted_tokens += s.cool_promoted_tokens;
+        out.cool_pool_bytes += s.cool_pool_bytes;
+        out.cool_pool_budget_bytes += s.cool_pool_budget_bytes;
+        out.cool_pool_entries += s.cool_pool_entries;
         out.preemptions += s.preemptions;
         out.spec.drafted += s.spec.drafted;
         out.spec.accepted += s.spec.accepted;

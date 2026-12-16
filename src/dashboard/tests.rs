@@ -2568,3 +2568,64 @@ fn a_snapshot_without_ranks_still_parses() {
     let again: Snapshot = serde_json::from_str(&serde_json::to_string(&two).unwrap()).unwrap();
     assert_eq!(again, two);
 }
+
+#[test]
+fn kv_panel_lines_respect_the_width_rule() {
+    let busy = {
+        let mut e = super::snapshot::EngineSnap::default();
+        e.prompt_tokens = 1_234_567;
+        e.prefix_cache_hit_tokens = 999_999;
+        e.kv_blocks_used = 6553;
+        e.kv_blocks_total = 6553;
+        e.preemptions = 12;
+        e.cool_sunk_bytes = 4_294_967_296;
+        e.cool_evicted_bytes = 4_294_967_296;
+        e.cool_ssd_written = 99999;
+        e.cool_promoted_tokens = 999_999;
+        e.cool_pool_bytes = 4_294_967_296;
+        e.cool_pool_budget_bytes = 4_294_967_296;
+        e.cool_pool_entries = 99999;
+        let h = super::snapshot::Header {
+            kv_types: Some("q8_0/q8_0".into()),
+            kv_device_tokens: 400_000,
+            kv_host_tokens: 4_200_000,
+            ..Default::default()
+        };
+        (h, e)
+    };
+    let tiny = {
+        let mut e = super::snapshot::EngineSnap::default();
+        e.prompt_tokens = 5;
+        e.prefix_cache_hit_tokens = 1;
+        e.cool_pool_entries = 1;
+        (super::snapshot::Header::default(), e)
+    };
+    for (h, e) in [busy, tiny] {
+        let lines = super::ui::kv_lines(&h, &e);
+        let first = lines[0].chars().count();
+        for l in &lines {
+            assert!(
+                l.chars().count() * 2 <= first * 3,
+                "line {:?} is {} chars against a {}-char first line",
+                l,
+                l.chars().count(),
+                first
+            );
+        }
+    }
+}
+
+#[test]
+fn kv_panel_shows_cooling_only_when_it_moved() {
+    let off = super::ui::kv_lines(
+        &super::snapshot::Header::default(),
+        &super::snapshot::EngineSnap::default(),
+    );
+    assert_eq!(off.len(), 3, "{off:?}");
+    let mut e = super::snapshot::EngineSnap::default();
+    e.cool_sunk_bytes = 1;
+    let on = super::ui::kv_lines(&super::snapshot::Header::default(), &e);
+    assert_eq!(on.len(), 5, "{on:?}");
+    assert!(on.iter().any(|l| l.contains("cool sink")), "{on:?}");
+    assert!(on.iter().any(|l| l.contains("cold")), "{on:?}");
+}

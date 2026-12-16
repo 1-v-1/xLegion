@@ -10892,6 +10892,9 @@ impl Worker {
             stats.cool_evicted_bytes = c.cold_evicted;
             stats.cool_ssd_written = c.ssd_written;
             stats.cool_promoted_tokens = c.promoted_tokens;
+            stats.cool_pool_bytes = c.cold.used() as u64;
+            stats.cool_pool_budget_bytes = c.cold.budget();
+            stats.cool_pool_entries = c.cold.len() as u64;
         }
     }
 

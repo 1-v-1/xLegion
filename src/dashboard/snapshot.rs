@@ -89,6 +89,16 @@ pub struct EngineSnap {
     pub cool_evicted_bytes: u64,
     pub cool_ssd_written: u64,
     pub cool_promoted_tokens: u64,
+    /// The cold pool's occupancy: bytes held, its budget, entries held.
+    #[serde(default)]
+    pub cool_pool_bytes: u64,
+    #[serde(default)]
+    pub cool_pool_budget_bytes: u64,
+    #[serde(default)]
+    pub cool_pool_entries: u64,
+    /// Sequences preempted for KV blocks since start.
+    #[serde(default)]
+    pub preemptions: u64,
     pub expert_cache_hits: u64,
     pub expert_cache_misses: u64,
     pub expert_cache_slots: u32,

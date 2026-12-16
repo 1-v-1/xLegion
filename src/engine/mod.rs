@@ -369,6 +369,10 @@ pub struct EngineStats {
     pub cool_evicted_bytes: u64,
     pub cool_ssd_written: u64,
     pub cool_promoted_tokens: u64,
+    /// The cold pool's occupancy: bytes held, its budget, entries held.
+    pub cool_pool_bytes: u64,
+    pub cool_pool_budget_bytes: u64,
+    pub cool_pool_entries: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.

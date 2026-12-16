@@ -6,6 +6,7 @@
 //! Small terminals drop the sparklines first (under 36 rows), then the step bar (under 28);
 //! 80 x 24 works.
 
+use crate::dashboard::snapshot::{EngineSnap, Header};
 use std::collections::{HashMap, VecDeque};
 
 use ratatui::Frame;
@@ -1417,13 +1418,12 @@ pub fn draw_spec(f: &mut Frame, area: Rect, app: &App, sparklines: bool) {
     );
 }
 
-pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
-    let block = panel_block(app, Panel::Kv, "KV cache".into());
-    let Some(s) = &app.snap else {
-        f.render_widget(block, area);
-        return;
-    };
-    let (h, e) = (&s.header, &s.engine);
+/// The KV panel's lines, pure so the width rule is testable: the panel truncates
+/// anything longer than 1.5× the first line, so every line stays inside it. The
+/// cooling path's counters join (Strata's monitor window shows the analogous cache
+/// facts — `vllm:kv_cache_usage_perc`, `prefix_cache_queries/hits`, preemptions, and
+/// the expert cache's `last_hit_rate`) only when one of them moved.
+pub fn kv_lines(h: &Header, e: &EngineSnap) -> Vec<String> {
     let used = (e.kv_blocks_total > 0)
         .then(|| f64::from(e.kv_blocks_used) * 100.0 / f64::from(e.kv_blocks_total));
     let hit_rate = {
@@ -1431,36 +1431,55 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
         (all > 0).then(|| e.prefix_cache_hit_tokens as f64 * 100.0 / all as f64)
     };
     let mut lines = vec![
-        Line::raw(format!(
-            "VRAM {} tok  host {} tok",
+        format!(
+            "VRAM {}  host {}  blocks {}/{} ({})",
             tokens(h.kv_device_tokens),
-            tokens(h.kv_host_tokens)
-        )),
-        Line::raw(format!(
-            "blocks {}/{} ({})",
+            tokens(h.kv_host_tokens),
             e.kv_blocks_used,
             e.kv_blocks_total,
             pct(used)
-        )),
-        Line::raw(format!(
-            "prefix hits {} ({} tok)",
+        ),
+        format!(
+            "hits {} ({} tok)  preempt {}",
             pct(hit_rate),
-            tokens(e.prefix_cache_hit_tokens)
-        )),
-        Line::raw(format!(
-            "types {}  warm n/a",
-            h.kv_types.as_deref().unwrap_or("n/a")
-        )),
+            tokens(e.prefix_cache_hit_tokens),
+            e.preemptions
+        ),
+        format!("types {}  warm n/a", h.kv_types.as_deref().unwrap_or("n/a")),
     ];
-    if e.cool_sunk_bytes > 0 || e.cool_promoted_tokens > 0 || e.cool_ssd_written > 0 {
-        lines.push(Line::raw(format!(
-            "cooling sunk {}  evicted {}  L3 {} writes  promoted {} tok",
+    if e.cool_sunk_bytes > 0
+        || e.cool_evicted_bytes > 0
+        || e.cool_ssd_written > 0
+        || e.cool_promoted_tokens > 0
+        || e.cool_pool_entries > 0
+    {
+        lines.push(format!(
+            "cool sink {} evict {}  L3 {}",
             bytes(e.cool_sunk_bytes),
             bytes(e.cool_evicted_bytes),
-            e.cool_ssd_written,
-            tokens(e.cool_promoted_tokens)
-        )));
+            e.cool_ssd_written
+        ));
+        lines.push(format!(
+            "promo {}  cold {}/{} MiB  n {}",
+            tokens(e.cool_promoted_tokens),
+            e.cool_pool_bytes >> 20,
+            e.cool_pool_budget_bytes >> 20,
+            e.cool_pool_entries
+        ));
     }
+    lines
+}
+
+pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
+    let block = panel_block(app, Panel::Kv, "KV cache".into());
+    let Some(s) = &app.snap else {
+        f.render_widget(block, area);
+        return;
+    };
+    let lines = kv_lines(&s.header, &s.engine)
+        .into_iter()
+        .map(Line::raw)
+        .collect::<Vec<_>>();
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
