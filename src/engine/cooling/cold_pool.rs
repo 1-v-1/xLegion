@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use super::fingerprint;
 
 /// The pool's key for a prefix: the FNV-1a fingerprint of its little-endian token bytes.
-fn prefix_key(prefix: &[u32]) -> u64 {
+pub fn prefix_key(prefix: &[u32]) -> u64 {
     let bytes: Vec<u8> = prefix.iter().flat_map(|t| t.to_le_bytes()).collect();
     fingerprint(&[&bytes])
 }

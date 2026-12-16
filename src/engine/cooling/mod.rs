@@ -30,6 +30,7 @@
 
 pub mod boundary;
 pub mod cold_pool;
+pub mod cold_ssd;
 pub mod grid;
 pub mod heat;
 pub mod ram_gate;
@@ -39,7 +40,9 @@ pub mod spill;
 pub mod victims;
 
 pub use boundary::message_checkpoint_boundary;
+pub use cold_pool::prefix_key as cold_key;
 pub use cold_pool::{ColdEntry, ColdPool};
+pub use cold_ssd::ColdSsd;
 pub use grid::next_periodic_checkpoint;
 pub use heat::BlockHeat;
 pub use ram_gate::{

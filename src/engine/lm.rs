@@ -86,7 +86,7 @@ use super::{
 };
 use crate::chat_template::ChatTemplate;
 use crate::engine::cooling::{
-    BlockHeat, BlockLayer, ColdEntry, ColdPool, Snapshot, TAIL_NONE, pack,
+    BlockHeat, BlockLayer, ColdEntry, ColdPool, ColdSsd, Snapshot, TAIL_NONE, pack,
 };
 use crate::gguf::GgufFile;
 use crate::kv::{BlockPool, BlockTable, radix::RadixCache};
@@ -1366,6 +1366,10 @@ pub struct LmConfig {
     pub kv_cooling: bool,
     /// `--kv-cold-mib`: the cold pool's budget in MiB (P2).
     pub kv_cold_mib: u64,
+    /// `--kv-cold-ssd`: directory for the cold pool's L3 (P2): entries the cold pool evicts
+    /// sink here as session files and come back on a hit. `None`: the cold pool's evictions
+    /// are dropped, as they would be without L3.
+    pub kv_cold_ssd: Option<std::path::PathBuf>,
     /// `--session-dir`: directory of session files (P1): a finished sequence's saved state and
     /// its owned KV blocks are written there, and files carrying this engine's identity
     /// fingerprint are adopted at start. `None`: off.
@@ -2027,6 +2031,7 @@ impl LmConfig {
             session_dir: None,
             kv_cooling: false,
             kv_cold_mib: 1024,
+            kv_cold_ssd: None,
             switches: Default::default(),
             grammar_threads: GRAMMAR_THREADS,
         }
@@ -6990,11 +6995,25 @@ impl LmEngine {
         let mut worker = Worker {
             exec,
             session: SessionCapture::open(&cfg)?,
-            cooling: cfg.kv_cooling.then(|| CoolingState {
-                heat: BlockHeat::new(n_blocks),
-                cold: ColdPool::new(cfg.kv_cold_mib << 20),
-                sunk: 0,
-                cold_evicted: 0,
+            cooling: cfg.kv_cooling.then(|| {
+                let ssd = match &cfg.kv_cold_ssd {
+                    Some(dir) => match ColdSsd::open(dir, session_identity(&cfg)) {
+                        Ok(s) => Some(s),
+                        Err(e) => {
+                            tracing::warn!("--kv-cold-ssd {}: {e}", dir.display());
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                CoolingState {
+                    heat: BlockHeat::new(n_blocks),
+                    cold: ColdPool::new(cfg.kv_cold_mib << 20),
+                    ssd,
+                    sunk: 0,
+                    cold_evicted: 0,
+                    ssd_written: 0,
+                }
             }),
             tokenizer: tokenizer.clone(),
             chat_format: chat_format
@@ -7517,19 +7536,24 @@ impl SessionCapture {
             return Ok(None);
         };
         let store = crate::engine::cooling::SessionStore::open(dir)?;
-        let model =
-            crate::engine::cooling::fingerprint(&[cfg.model_path.to_string_lossy().as_bytes()]);
-        let types = format!("{:?}", cfg.cache_types);
-        let block = crate::model::core::KV_BLOCK.to_le_bytes();
-        let ctx = cfg.ctx_size.to_le_bytes();
-        let seqs = cfg.max_seqs.to_le_bytes();
-        let config = crate::engine::cooling::fingerprint(&[types.as_bytes(), &block, &ctx, &seqs]);
         Ok(Some(Self {
             store,
-            identity: crate::engine::cooling::SessionIdentity { model, config },
+            identity: session_identity(cfg),
             warned: false,
         }))
     }
+}
+
+/// The identity both disk layers of the cooling path sign with (P1 sessions, P2 cold L3):
+/// the model path plus everything that changes what the stored bytes mean.
+fn session_identity(cfg: &LmConfig) -> crate::engine::cooling::SessionIdentity {
+    let model = crate::engine::cooling::fingerprint(&[cfg.model_path.to_string_lossy().as_bytes()]);
+    let types = format!("{:?}", cfg.cache_types);
+    let block = crate::model::core::KV_BLOCK.to_le_bytes();
+    let ctx = cfg.ctx_size.to_le_bytes();
+    let seqs = cfg.max_seqs.to_le_bytes();
+    let config = crate::engine::cooling::fingerprint(&[types.as_bytes(), &block, &ctx, &seqs]);
+    crate::engine::cooling::SessionIdentity { model, config }
 }
 
 /// P2: the cooling path's two organs together — per-block stamps and the budgeted cold pool —
@@ -7537,10 +7561,14 @@ impl SessionCapture {
 struct CoolingState {
     heat: BlockHeat,
     cold: ColdPool,
+    /// L3: the cold pool's evictions, on disk (`--kv-cold-ssd`).
+    ssd: Option<ColdSsd>,
     /// Bytes sunk into the cold pool since the worker started.
     sunk: u64,
     /// Bytes the cold pool evicted (to L3, or dropped) since the worker started.
     cold_evicted: u64,
+    /// Entries written to L3 since the worker started.
+    ssd_written: u64,
 }
 
 /// One finished sequence's resumable position, recorded at [`Worker::save_end`] and written by
@@ -10798,17 +10826,45 @@ impl Worker {
         );
     }
 
+    /// The cold entry a placement resumes `prompt` from: the cold pool's longest match first,
+    /// then L3 — an L3 hit is put into the cold pool (whatever that evicts sinks back to L3)
+    /// and read from there, so the two layers behave alike once past this point.
+    fn cold_entry_for(&mut self, prompt: &[u32]) -> Option<ColdEntry> {
+        if let Some(e) = self
+            .cooling
+            .as_mut()
+            .and_then(|c| c.cold.match_prefix(prompt))
+            .cloned()
+        {
+            return Some(e);
+        }
+        let prefix = self
+            .cooling
+            .as_ref()
+            .and_then(|c| c.ssd.as_ref())
+            .and_then(|s| s.match_prefix(prompt))?;
+        let pool = self.cooling.as_mut()?;
+        let entry = pool.ssd.as_mut()?.read(&prefix)?;
+        match pool.cold.put(entry) {
+            Some(out) => {
+                pool.cold_evicted += out.blob.len() as u64;
+                if let Some(ssd) = pool.ssd.as_mut() {
+                    if ssd.write(&out).is_ok() {
+                        pool.ssd_written += 1;
+                    }
+                }
+            }
+            None => {}
+        }
+        pool.cold.match_prefix(prompt).cloned()
+    }
+
     /// P2: bring back, into the pool and the radix tree, the cold prefix the longest one of
     /// which resumes `prompt` — a hit on bytes that cooled out of the tree. Before the
     /// placement's own `match_prefix`, so the match sees what promotion put back. Off
     /// (`--kv-cooling` unset): nothing happens.
     fn cool_promote(&mut self, prompt: &[u32]) {
-        let Some(entry) = self
-            .cooling
-            .as_mut()
-            .and_then(|c| c.cold.match_prefix(prompt))
-            .cloned()
-        else {
+        let Some(entry) = self.cold_entry_for(prompt) else {
             return;
         };
         let n = entry.prefix.len() / KV_BLOCK * KV_BLOCK;
@@ -10838,9 +10894,16 @@ impl Worker {
             }
             return;
         }
-        for bl in &snap.layers {
-            let Some(pos) = entry.blocks.iter().position(|&o| o == bl.block) else {
-                continue;
+        for (i, bl) in snap.layers.iter().enumerate() {
+            // The L3 round trip does not carry the capture order (the packed layers do, in
+            // order); fall back to position when the entry arrived without block ids.
+            let pos = if entry.blocks.is_empty() {
+                i
+            } else {
+                let Some(p) = entry.blocks.iter().position(|&o| o == bl.block) else {
+                    continue;
+                };
+                p
             };
             self.exec.import_kv_block(new_ids[pos].0, &bl.parts);
         }
@@ -10848,6 +10911,11 @@ impl Worker {
             .as_mut()
             .unwrap()
             .insert(&mut self.pool, &entry.prefix[..n], &new_ids);
+        // The bytes now live in the pool; a second hit must promote fresh blocks, not insert
+        // the cold copy's order a second time.
+        if let Some(c) = self.cooling.as_mut() {
+            c.cold.get(&entry.prefix);
+        }
         tracing::info!(
             "--kv-cooling: promoted {} tokens of cold prefix back into the pool",
             n
@@ -10893,6 +10961,12 @@ impl Worker {
                 tail_cells: TAIL_NONE,
             }) {
                 c.cold_evicted += out.blob.len() as u64;
+                if let Some(ssd) = c.ssd.as_mut() {
+                    match ssd.write(&out) {
+                        Ok(()) => c.ssd_written += 1,
+                        Err(e) => tracing::warn!("--kv-cold-ssd write: {e}"),
+                    }
+                }
             }
         }
     }

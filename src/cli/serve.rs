@@ -1662,6 +1662,11 @@ struct EngineArgs {
         env = "LEGION_KV_COLD_MIB"
     )]
     kv_cold_mib: u64,
+    /// Model engine, with --kv-cooling: directory for the cold pool's L3 (P2): entries the
+    /// cold pool evicts sink here as session files and come back on a hit. Unset: the cold
+    /// pool's evictions are dropped.
+    #[arg(long, value_name = "DIR", env = "LEGION_KV_COLD_SSD")]
+    kv_cold_ssd: Option<PathBuf>,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2487,6 +2492,7 @@ pub async fn run(
                 session_dir: e.session_dir.clone(),
                 kv_cooling: e.kv_cooling,
                 kv_cold_mib: e.kv_cold_mib,
+                kv_cold_ssd: e.kv_cold_ssd.clone(),
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,
