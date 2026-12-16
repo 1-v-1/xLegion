@@ -500,3 +500,21 @@ fn evict_victims_predict_what_evict_will_drop() {
     check_match(&mut cache, &[1, 2, 3, 4, 5, 6], &short);
     check_match(&mut cache, &[9], &[]);
 }
+
+#[test]
+fn leaf_prefixes_lists_unlocked_leaves_only() {
+    let mut pool = BlockPool::new(12, 2);
+    let mut cache = RadixCache::new(2);
+    let short = insert(&mut cache, &mut pool, &[1, 2, 3, 4]);
+    let long = insert(&mut cache, &mut pool, &[1, 2, 3, 4, 5, 6]);
+    assert_eq!(short, long[..2]);
+    // a mount locks the path it walked without unlocking: its leaves leave the set
+    let m = cache.match_prefix(&[1, 2, 3, 4, 5, 6]);
+    assert_eq!(m.num_tokens, 6);
+    assert!(cache.leaf_prefixes().is_empty());
+    cache.unlock(&m);
+    let leaves = cache.leaf_prefixes();
+    assert_eq!(leaves.len(), 1, "{leaves:?}");
+    assert_eq!(leaves[0].0, vec![1u32, 2, 3, 4, 5, 6]);
+    assert_eq!(leaves[0].1, vec![long[2]]);
+}

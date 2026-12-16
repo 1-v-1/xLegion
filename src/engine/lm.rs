@@ -89,6 +89,7 @@ use crate::engine::cooling::{
     BlockHeat, BlockLayer, ColdEntry, ColdPool, ColdSsd, Snapshot, TAIL_NONE, pack,
 };
 use crate::gguf::GgufFile;
+use crate::kv::BlockId;
 use crate::kv::{BlockPool, BlockTable, radix::RadixCache};
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
@@ -1364,6 +1365,9 @@ pub struct LmConfig {
     /// and a budgeted cold pool (`--kv-cold-mib`) that takes evicted prefixes' KV instead of
     /// dropping it. Off: evicted prefixes are dropped, as before.
     pub kv_cooling: bool,
+    /// `--kv-cool-idle`: leaves the idle window sinks proactively per idle window (P2, figure 6
+    /// ②); 0 turns the pass off.
+    pub kv_cool_idle: u32,
     /// `--kv-cold-mib`: the cold pool's budget in MiB (P2).
     pub kv_cold_mib: u64,
     /// `--kv-cold-ssd`: directory for the cold pool's L3 (P2): entries the cold pool evicts
@@ -2030,6 +2034,7 @@ impl LmConfig {
             cache_types: Default::default(),
             session_dir: None,
             kv_cooling: false,
+            kv_cool_idle: 4,
             kv_cold_mib: 1024,
             kv_cold_ssd: None,
             switches: Default::default(),
@@ -7014,8 +7019,10 @@ impl LmEngine {
                     cold_evicted: 0,
                     ssd_written: 0,
                     promoted_tokens: 0,
+                    proactive: 0,
                 }
             }),
+            kv_cool_idle: cfg.kv_cool_idle,
             tokenizer: tokenizer.clone(),
             chat_format: chat_format
                 .clone()
@@ -7572,6 +7579,8 @@ struct CoolingState {
     ssd_written: u64,
     /// Tokens promoted back into the KV pool on a cold hit since the worker started.
     promoted_tokens: u64,
+    /// Leaves sunk proactively by the idle window (`--kv-cool-idle`) since the worker started.
+    proactive: u64,
 }
 
 /// One finished sequence's resumable position, recorded at [`Worker::save_end`] and written by
@@ -7609,6 +7618,8 @@ struct Worker {
     session: Option<SessionCapture>,
     /// [`LmConfig::kv_cooling`]: the temperature signal and the L2 cold pool (P2).
     cooling: Option<CoolingState>,
+    /// [`LmConfig::kv_cool_idle`].
+    kv_cool_idle: u32,
     /// Whether a finished sequence saves its state past its reply ([`Self::save_end`]): prefix
     /// caching on, through the radix tree, with recurrent state.
     end_saves: bool,
@@ -7969,6 +7980,11 @@ impl Worker {
                 && !pipe.is_active()
                 && waiting.is_empty()
             {
+                // P2 proactive cooling: the box is idle, so sink the coldest cached-only
+                // leaves ahead of any pressure (`--kv-cool-idle`, 0 off).
+                if self.kv_cool_idle > 0 {
+                    self.cool_proactively(self.kv_cool_idle);
+                }
                 if let Some(quiet) = self.gather {
                     // A new wave: what arrived meanwhile, and what follows within the window.
                     held.retain(|j| !(j.cancel.is_cancelled() || j.out.is_closed()));
@@ -10896,6 +10912,7 @@ impl Worker {
             stats.cool_pool_bytes = c.cold.used() as u64;
             stats.cool_pool_budget_bytes = c.cold.budget();
             stats.cool_pool_entries = c.cold.len() as u64;
+            stats.cool_proactive_leaves = c.proactive;
         }
     }
 
@@ -10968,50 +10985,98 @@ impl Worker {
     /// pool, before the eviction frees them. Off (`--kv-cooling` unset): nothing happens, and
     /// the eviction drops as it always did.
     fn cool_before_evict(&mut self, n: u32) {
-        let Some(c) = self.cooling.as_mut() else {
+        if self.cooling.is_none() {
             return;
-        };
+        }
         let Some(radix) = self.radix.as_ref() else {
             return;
         };
         for (prefix, blocks) in radix.evict_victims(n) {
-            let mut layers = Vec::new();
-            for b in &blocks {
-                let exported = self.exec.export_kv_block(b.0);
-                if exported.is_empty() {
-                    break;
-                }
-                layers.push(BlockLayer {
-                    block: b.0,
-                    parts: exported,
-                });
+            self.sink_leaf(prefix, blocks);
+        }
+    }
+
+    /// Copy one cached leaf's KV into the cold pool (and, when the pool overflows, on to L3).
+    /// Returns whether the work happened: an incomplete export sinks nothing.
+    fn sink_leaf(&mut self, prefix: Vec<u32>, blocks: Vec<BlockId>) -> bool {
+        let Some(c) = self.cooling.as_mut() else {
+            return false;
+        };
+        let mut layers = Vec::new();
+        for b in &blocks {
+            let exported = self.exec.export_kv_block(b.0);
+            if exported.is_empty() {
+                break;
             }
-            if layers.len() != blocks.len() {
-                continue;
-            }
-            let blob = pack(&Snapshot {
-                prefix: prefix.clone(),
-                states: Vec::new(),
-                layers,
-                tail_cells: TAIL_NONE,
+            layers.push(BlockLayer {
+                block: b.0,
+                parts: exported,
             });
-            c.sunk += blob.len() as u64;
-            if let Some(out) = c.cold.put(ColdEntry {
-                prefix,
-                blocks: blocks.iter().map(|b| b.0).collect(),
-                blob,
-                tail_cells: TAIL_NONE,
-            }) {
-                c.cold_evicted += out.blob.len() as u64;
-                if let Some(ssd) = c.ssd.as_mut() {
-                    match ssd.write(&out) {
-                        Ok(()) => c.ssd_written += 1,
-                        Err(e) => tracing::warn!("--kv-cold-ssd write: {e}"),
-                    }
+        }
+        if layers.len() != blocks.len() {
+            return false;
+        }
+        let blob = pack(&Snapshot {
+            prefix: prefix.clone(),
+            states: Vec::new(),
+            layers,
+            tail_cells: TAIL_NONE,
+        });
+        c.sunk += blob.len() as u64;
+        if let Some(out) = c.cold.put(ColdEntry {
+            prefix,
+            blocks: blocks.iter().map(|b| b.0).collect(),
+            blob,
+            tail_cells: TAIL_NONE,
+        }) {
+            c.cold_evicted += out.blob.len() as u64;
+            if let Some(ssd) = c.ssd.as_mut() {
+                match ssd.write(&out) {
+                    Ok(()) => c.ssd_written += 1,
+                    Err(e) => tracing::warn!("--kv-cold-ssd write: {e}"),
                 }
             }
         }
-        self.sync_cool_stats();
+        true
+    }
+
+    /// P2 proactive cooling (figure 6 ②): the box is idle, so sink the coldest cached-only
+    /// leaves — ranked by the per-step heat stamps, a leaf as hot as its hottest block — ahead
+    /// of any eviction pressure. Only leaves the radix tree alone references may sink
+    /// (`ref_count == 1`); a leaf a running sequence still reads stays. `max_leaves` bounds the
+    /// pass; the ranking is by (heat tick, prefix), deterministic.
+    fn cool_proactively(&mut self, max_leaves: u32) {
+        if self.cooling.is_none() || max_leaves == 0 {
+            return;
+        }
+        let Some(radix) = self.radix.as_ref() else {
+            return;
+        };
+        let mut ranked: Vec<(u64, Vec<u32>, Vec<BlockId>)> = radix
+            .leaf_prefixes()
+            .into_iter()
+            .filter(|(_, blocks)| blocks.iter().all(|b| self.pool.ref_count(*b) == 1))
+            .map(|(prefix, blocks)| {
+                let heat = blocks
+                    .iter()
+                    .map(|b| self.cooling.as_ref().unwrap().heat.tick_of(b.0))
+                    .min()
+                    .unwrap_or(0);
+                (heat, prefix, blocks)
+            })
+            .collect();
+        ranked.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let mut sunk = 0u64;
+        for (_, prefix, blocks) in ranked.into_iter().take(max_leaves as usize) {
+            if self.sink_leaf(prefix, blocks) {
+                sunk += 1;
+            }
+        }
+        if sunk > 0
+            && let Some(c) = self.cooling.as_mut()
+        {
+            c.proactive += sunk;
+        }
     }
 
     /// P1 capture: write each recorded position's state and owned blocks to the session store,

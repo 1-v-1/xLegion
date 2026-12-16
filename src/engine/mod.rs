@@ -377,6 +377,8 @@ pub struct EngineStats {
     pub cool_pool_bytes: u64,
     pub cool_pool_budget_bytes: u64,
     pub cool_pool_entries: u64,
+    /// Leaves the idle window sank proactively (`--kv-cool-idle`).
+    pub cool_proactive_leaves: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.

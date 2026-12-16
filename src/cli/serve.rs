@@ -1667,6 +1667,15 @@ struct EngineArgs {
     /// pool's evictions are dropped.
     #[arg(long, value_name = "DIR", env = "LEGION_KV_COLD_SSD")]
     kv_cold_ssd: Option<PathBuf>,
+    /// Model engine, with --kv-cooling: leaves the idle window sinks proactively per idle
+    /// window (P2, figure 6 ②); 0 turns the pass off.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 4,
+        env = "LEGION_KV_COOL_IDLE"
+    )]
+    kv_cool_idle: u32,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2493,6 +2502,7 @@ pub async fn run(
                 kv_cooling: e.kv_cooling,
                 kv_cold_mib: e.kv_cold_mib,
                 kv_cold_ssd: e.kv_cold_ssd.clone(),
+                kv_cool_idle: e.kv_cool_idle,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,

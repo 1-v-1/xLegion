@@ -134,6 +134,31 @@ impl RadixCache {
     /// before the eviction frees them. A preview, not a promise: the cascade below mirrors
     /// `evict`'s but does not re-check locks mid-way, so a divergence can only cool a block
     /// the eviction keeps (harmless) or miss one (which is then dropped, as before).
+    /// Every unlocked leaf (a cached prefix's last edge), as its root-to-node prefix and its
+    /// blocks — the set proactive cooling ranks by heat. Deterministic order: by prefix.
+    pub fn leaf_prefixes(&self) -> Vec<(Vec<u32>, Vec<BlockId>)> {
+        let mut out: Vec<(Vec<u32>, Vec<BlockId>)> = self
+            .nodes
+            .iter()
+            .filter(|(id, node)| **id != 0 && node.locks == 0 && node.children.is_empty())
+            .map(|(id, node)| {
+                let mut edges: Vec<&[u32]> = Vec::new();
+                let mut at = *id;
+                while at != 0 {
+                    let n = &self.nodes[&at];
+                    edges.push(&n.tokens);
+                    at = n.parent;
+                }
+                (
+                    edges.iter().rev().flat_map(|e| e.iter().copied()).collect(),
+                    node.blocks.clone(),
+                )
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     pub fn evict_victims(&self, n: u32) -> Vec<(Vec<u32>, Vec<BlockId>)> {
         let mut out = Vec::new();
         if n == 0 {
