@@ -9050,7 +9050,7 @@ impl Worker {
         }
         // The park-time free, where it belongs: the save is done and the captures queued, so
         // every cached leaf whose bytes already have a copy gives its tree edge back now.
-        self.compact_after_save(tokens);
+        self.compact_copies();
     }
 
     /// Rolls `seq`'s block table back to `n` tokens after a verify step: whole blocks past
@@ -11550,11 +11550,14 @@ impl Worker {
         }
     }
 
-    /// Park-time compaction (`--kv-compact-save`): after a save, every cached leaf whose prefix
-    /// is a prefix of the saved one and whose bytes already have a copy in the cold pool or on
-    /// L3 gives its tree edge back — Strata frees at park, and this is the same event on our
-    /// side: the copy is the body from here on, the pool blocks go back now.
-    fn compact_after_save(&mut self, tokens: &[u32]) {
+    /// Park-time compaction (`--kv-compact-save`): every cached leaf whose bytes already have
+    /// a copy in the cold pool or on L3 gives its tree edge back — Strata frees at park, and
+    /// this is the same event on our side: the copy is the body from here on, the pool blocks
+    /// go back now. The candidate set is deliberately **not** restricted to prefixes of the
+    /// saved one: a converged edge from an earlier conversation qualifies the moment its copy
+    /// exists, and waiting for a relation that never comes is how the pool freezes with both
+    /// copies alive.
+    fn compact_copies(&mut self) {
         if !self.kv_compact_save {
             return;
         }
@@ -11569,9 +11572,7 @@ impl Worker {
                 .leaf_prefixes()
                 .into_iter()
                 .filter(|(p, _)| {
-                    p.len() <= tokens.len()
-                        && p.iter().zip(tokens).all(|(a, b)| a == b)
-                        && (c.cold.contains(p) || c.ssd.as_ref().is_some_and(|s| s.contains(p)))
+                    c.cold.contains(p) || c.ssd.as_ref().is_some_and(|s| s.contains(p))
                 })
                 .map(|(p, _)| p)
                 .take(64)
