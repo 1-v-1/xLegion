@@ -251,6 +251,53 @@ impl RadixCache {
         freed
     }
 
+    /// The root-to-node token chain of `id`, root edge first.
+    fn prefix_of(&self, id: usize) -> Vec<u32> {
+        let mut edges: Vec<&[u32]> = Vec::new();
+        let mut at = id;
+        while at != 0 {
+            let n = &self.nodes[&at];
+            edges.push(&n.tokens);
+            at = n.parent;
+        }
+        edges
+            .into_iter()
+            .rev()
+            .flat_map(|e| e.iter().copied())
+            .collect()
+    }
+
+    /// Drops the single unlocked leaf whose root-to-node prefix is exactly `prefix`, giving
+    /// its blocks back — the park-time compaction's hand: the copy already exists somewhere
+    /// colder, so the tree edge may go and the pool blocks may follow. `0` when no unlocked
+    /// leaf carries that prefix.
+    pub fn drop_prefix_leaf(&mut self, pool: &mut BlockPool, prefix: &[u32]) -> u32 {
+        assert_eq!(pool.block_size(), self.block_size, "block sizes must match");
+        let Some(id) = self
+            .nodes
+            .keys()
+            .filter(|&&id| id != 0)
+            .find(|&&id| {
+                let n = &self.nodes[&id];
+                n.locks == 0 && n.children.is_empty() && self.prefix_of(id) == prefix
+            })
+            .copied()
+        else {
+            return 0;
+        };
+        let node = self.nodes.remove(&id).unwrap();
+        let freed = node.blocks.len() as u32;
+        self.cached_blocks -= freed;
+        for block in node.blocks {
+            pool.decref(block);
+        }
+        let parent = self.nodes.get_mut(&node.parent).unwrap();
+        parent
+            .children
+            .remove(&node.tokens[..self.block_size as usize]);
+        freed
+    }
+
     /// Evicts every unlocked entry that holds a block from `first` on, and the longer cached
     /// prefixes under it (they cannot stay without it): a KV pool giving its blocks past
     /// `first` back (`--kv-vmm-keep`). Returns the blocks freed.

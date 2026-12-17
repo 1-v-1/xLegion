@@ -1410,6 +1410,9 @@ pub struct LmConfig {
     pub kv_prefetch: bool,
     /// `--session-async`: session captures hand their bytes to the background writer.
     pub session_async: bool,
+    /// `--kv-compact-save`: a saved prefix whose bytes already have a copy in the cold pool or
+    /// on L3 gives its tree edge back at `save_end` (Strata's park-time free).
+    pub kv_compact_save: bool,
     /// With prefix caching on a model with sliding-window rings (Gemma 4): copies of rings
     /// kept in pinned host memory for the warm sequences ([`RingCheckpoints`]); `None`:
     /// [`ring_checkpoint_slots`]'s default.
@@ -1969,6 +1972,7 @@ impl LmConfig {
             session_phase_limit_ms: 0,
             kv_prefetch: true,
             session_async: false,
+            kv_compact_save: true,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
@@ -7087,6 +7091,7 @@ impl LmEngine {
                     capture_queued: 0,
                     capture_async: 0,
                     capture_fallback: 0,
+                    compact_dropped_blocks: 0,
                     prefetch: crate::engine::cooling::PrefetchQueue::default(),
                     cost: SpillCost::default(),
                     idle_pass_logged: false,
@@ -7104,6 +7109,7 @@ impl LmEngine {
             session_reclaim_bytes: 0,
             kv_prefetch: cfg.kv_prefetch,
             session_async: cfg.session_async,
+            kv_compact_save: cfg.kv_compact_save,
             match_logged: 0,
             diag_tree: false,
             cool_passes: 0,
@@ -7682,6 +7688,8 @@ struct CoolingState {
     capture_queued: u64,
     capture_async: u64,
     capture_fallback: u64,
+    /// Blocks the park-time compaction gave back (`--kv-compact-save`).
+    compact_dropped_blocks: u64,
     /// The prefetch queue (item ⑥): promotes issue, the reader drains.
     prefetch: crate::engine::cooling::PrefetchQueue,
     /// Strata's spill cost model, fed by this engine's own write/read timings.
@@ -7750,6 +7758,8 @@ struct Worker {
     kv_prefetch: bool,
     /// [`LmConfig::session_async`].
     session_async: bool,
+    /// [`LmConfig::kv_compact_save`].
+    kv_compact_save: bool,
     max_seqs: usize,
     /// [`LmConfig::prefill_slots`].
     prefill_slots: usize,
@@ -11056,6 +11066,7 @@ impl Worker {
             snap.prefix.len(),
             path.display()
         );
+        self.compact_after_save(&snap.prefix);
     }
 
     /// The cold entry a placement resumes `prompt` from: the cold pool's longest match first,
@@ -11160,6 +11171,7 @@ impl Worker {
             stats.capture_queued = c.capture_queued;
             stats.capture_async = c.capture_async;
             stats.capture_fallback = c.capture_fallback;
+            stats.compact_dropped_blocks = c.compact_dropped_blocks;
         }
     }
 
@@ -11533,6 +11545,50 @@ impl Worker {
             if let Some(el) = self.session.as_ref().and_then(|st| st.store.last_over()) {
                 tracing::warn!("--session-dir: {name} over its phase limit: {el:?}");
             }
+        }
+    }
+
+    /// Park-time compaction (`--kv-compact-save`): after a save, every cached leaf whose prefix
+    /// is a prefix of the saved one and whose bytes already have a copy in the cold pool or on
+    /// L3 gives its tree edge back — Strata frees at park, and this is the same event on our
+    /// side: the copy is the body from here on, the pool blocks go back now.
+    fn compact_after_save(&mut self, tokens: &[u32]) {
+        if !self.kv_compact_save {
+            return;
+        }
+        let candidates: Vec<Vec<u32>> = {
+            let Some(c) = self.cooling.as_ref() else {
+                return;
+            };
+            let Some(radix) = self.radix.as_ref() else {
+                return;
+            };
+            radix
+                .leaf_prefixes()
+                .into_iter()
+                .filter(|(p, _)| {
+                    p.len() <= tokens.len()
+                        && p.iter().zip(tokens).all(|(a, b)| a == b)
+                        && (c.cold.contains(p) || c.ssd.as_ref().is_some_and(|s| s.contains(p)))
+                })
+                .map(|(p, _)| p)
+                .take(64)
+                .collect()
+        };
+        let mut freed_total = 0u64;
+        for p in candidates {
+            let freed = {
+                let Some(radix) = self.radix.as_mut() else {
+                    break;
+                };
+                radix.drop_prefix_leaf(&mut self.pool, &p)
+            };
+            freed_total += freed as u64;
+        }
+        if freed_total > 0
+            && let Some(c) = self.cooling.as_mut()
+        {
+            c.compact_dropped_blocks += freed_total;
         }
     }
 

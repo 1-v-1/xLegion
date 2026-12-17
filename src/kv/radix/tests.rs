@@ -531,3 +531,23 @@ fn the_root_edge_survives_eviction() {
     assert_eq!(m.blocks, shared[..2], "and still owns its blocks");
     cache.unlock(&m);
 }
+
+#[test]
+fn drop_prefix_leaf_gives_the_blocks_back_and_keeps_the_root() {
+    let mut pool = BlockPool::new(12, 2);
+    let mut cache = RadixCache::new(2);
+    let _root = insert(&mut cache, &mut pool, &[1, 2, 3, 4]);
+    let _child = insert(&mut cache, &mut pool, &[1, 2, 3, 4, 5, 6]);
+    let before = pool.free_blocks();
+    let freed = cache.drop_prefix_leaf(&mut pool, &[1, 2, 3, 4, 5, 6]);
+    assert_eq!(freed, 1, "the child edge holds one block");
+    assert_eq!(pool.free_blocks(), before + 1);
+    let m = cache.match_prefix(&[1, 2, 3, 4, 5, 6]);
+    assert_eq!(m.num_tokens, 4, "the shared prefix survives");
+    cache.unlock(&m);
+    assert_eq!(
+        cache.drop_prefix_leaf(&mut pool, &[9, 9]),
+        0,
+        "an unknown prefix frees nothing"
+    );
+}

@@ -1732,6 +1732,10 @@ struct EngineArgs {
     /// background writer; off keeps the synchronous write on the worker.
     #[arg(long, default_value_t = false, env = "LEGION_SESSION_ASYNC")]
     session_async: bool,
+    /// Model engine: a saved prefix whose bytes already have a copy in the cold pool or on
+    /// L3 gives its tree edge back at save end (Strata's park-time free); on by default.
+    #[arg(long, default_value_t = true, env = "LEGION_KV_COMPACT_SAVE")]
+    kv_compact_save: bool,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2567,6 +2571,7 @@ pub async fn run(
                 session_phase_limit_ms: e.session_phase_limit_ms,
                 kv_prefetch: e.kv_prefetch,
                 session_async: e.session_async,
+                kv_compact_save: e.kv_compact_save,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,

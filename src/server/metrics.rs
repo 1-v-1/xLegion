@@ -99,6 +99,7 @@ pub struct Metrics {
     capture_queued: Gauge,
     capture_async: Gauge,
     capture_fallback: Gauge,
+    compact_dropped_blocks: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
@@ -335,6 +336,11 @@ impl Metrics {
             "legion_engine_capture_fallback",
             "Captures written synchronously because the channel was full",
         );
+        let compact_dropped_blocks = gauge(
+            &mut registry,
+            "legion_engine_compact_dropped_blocks",
+            "Blocks the park-time compaction gave back (--kv-compact-save)",
+        );
         let kv_preemptions = gauge(
             &mut registry,
             "legion_engine_kv_preemptions",
@@ -502,6 +508,7 @@ impl Metrics {
             capture_queued,
             capture_async,
             capture_fallback,
+            compact_dropped_blocks,
             kv_preemptions,
             spec_draft_tokens,
             spec_accepted_tokens,
@@ -615,6 +622,8 @@ impl Metrics {
         self.capture_queued.set(stats.capture_queued as i64);
         self.capture_async.set(stats.capture_async as i64);
         self.capture_fallback.set(stats.capture_fallback as i64);
+        self.compact_dropped_blocks
+            .set(stats.compact_dropped_blocks as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;

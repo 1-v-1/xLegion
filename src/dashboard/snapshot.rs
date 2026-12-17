@@ -132,6 +132,8 @@ pub struct EngineSnap {
     pub capture_async: u64,
     #[serde(default)]
     pub capture_fallback: u64,
+    #[serde(default)]
+    pub compact_dropped_blocks: u64,
     /// Sequences preempted for KV blocks since start.
     #[serde(default)]
     pub preemptions: u64,

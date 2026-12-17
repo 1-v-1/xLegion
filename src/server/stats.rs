@@ -409,6 +409,7 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         capture_queued: s.capture_queued,
         capture_async: s.capture_async,
         capture_fallback: s.capture_fallback,
+        compact_dropped_blocks: s.compact_dropped_blocks,
         preemptions: s.preemptions,
         expert_cache_hits: s.expert_cache_hits,
         expert_cache_misses: s.expert_cache_misses,

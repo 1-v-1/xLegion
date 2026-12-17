@@ -429,6 +429,8 @@ pub struct EngineStats {
     pub capture_async: u64,
     /// Captures written synchronously because the channel was full.
     pub capture_fallback: u64,
+    /// Blocks the park-time compaction gave back (`--kv-compact-save`).
+    pub compact_dropped_blocks: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.
