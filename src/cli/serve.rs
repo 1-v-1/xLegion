@@ -1694,6 +1694,10 @@ struct EngineArgs {
         env = "LEGION_KV_CHECKPOINT_GRID"
     )]
     checkpoint_grid: usize,
+    /// Model engine, with --kv-cold-ssd: the L3 writes go through a background writer
+    /// thread; off keeps the synchronous write on the sink path.
+    #[arg(long, default_value_t = false, env = "LEGION_KV_COLD_SSD_ASYNC")]
+    kv_cold_ssd_async: bool,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2523,6 +2527,7 @@ pub async fn run(
                 kv_cool_idle: e.kv_cool_idle,
                 kv_cold_ssd_cap_mib: e.kv_cold_ssd_cap_mib,
                 checkpoint_grid: e.checkpoint_grid,
+                kv_cold_ssd_async: e.kv_cold_ssd_async,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,

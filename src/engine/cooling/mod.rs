@@ -37,6 +37,7 @@ pub mod ram_gate;
 pub mod session;
 pub mod snapshot;
 pub mod spill;
+pub mod ssd_writer;
 pub mod victims;
 
 pub use boundary::message_checkpoint_boundary;
@@ -55,6 +56,7 @@ pub use session::{
 pub use snapshot::{BlockLayer, LayerBytes, Snapshot, SnapshotLimits, StatePart, pack, unpack};
 pub use spill::SPILL_CAP_BYTES;
 pub use spill::{SpillBudget, SpillCost, spill_default_budget};
+pub use ssd_writer::{Ack, Pending, QUEUE_CAP_BYTES, Queue};
 pub use victims::{
     RESTORE_FIRST_USE_MIB, eviction_victim, restore_fits, rewind_keep, spread_victim,
 };

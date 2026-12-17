@@ -85,6 +85,9 @@ pub struct Metrics {
     cool_ssd_used_bytes: Gauge,
     session_adopted_tokens: Gauge,
     session_adopted_files: Gauge,
+    cool_ssd_queued: Gauge,
+    cool_ssd_async: Gauge,
+    cool_ssd_fallback: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
@@ -251,6 +254,21 @@ impl Metrics {
             "legion_engine_session_adopted_files",
             "Session files adopted at start (--session-dir)",
         );
+        let cool_ssd_queued = gauge(
+            &mut registry,
+            "legion_engine_cool_ssd_queued",
+            "L3 entries the background writer has queued (--kv-cold-ssd-async)",
+        );
+        let cool_ssd_async = gauge(
+            &mut registry,
+            "legion_engine_cool_ssd_async",
+            "L3 entries the background writer has acknowledged (--kv-cold-ssd-async)",
+        );
+        let cool_ssd_fallback = gauge(
+            &mut registry,
+            "legion_engine_cool_ssd_fallback",
+            "L3 entries written synchronously because the queue was full",
+        );
         let kv_preemptions = gauge(
             &mut registry,
             "legion_engine_kv_preemptions",
@@ -404,6 +422,9 @@ impl Metrics {
             cool_ssd_used_bytes,
             session_adopted_tokens,
             session_adopted_files,
+            cool_ssd_queued,
+            cool_ssd_async,
+            cool_ssd_fallback,
             kv_preemptions,
             spec_draft_tokens,
             spec_accepted_tokens,
@@ -498,6 +519,9 @@ impl Metrics {
             .set(stats.session_adopted_tokens as i64);
         self.session_adopted_files
             .set(stats.session_adopted_files as i64);
+        self.cool_ssd_queued.set(stats.cool_ssd_queued as i64);
+        self.cool_ssd_async.set(stats.cool_ssd_async as i64);
+        self.cool_ssd_fallback.set(stats.cool_ssd_fallback as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;

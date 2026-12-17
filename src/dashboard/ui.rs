@@ -1455,12 +1455,13 @@ pub fn kv_lines(h: &Header, e: &EngineSnap) -> Vec<String> {
         || e.cool_pool_entries > 0
     {
         lines.push(format!(
-            "cool sink {} (pre {}) evict {}  L3 {} skip {}",
+            "cool sink {} (pre {}) evict {}  L3 {} skip {} q {}",
             bytes(e.cool_sunk_bytes),
             e.cool_proactive_leaves,
             bytes(e.cool_evicted_bytes),
             e.cool_ssd_written,
-            e.cool_ssd_skipped
+            e.cool_ssd_skipped,
+            e.cool_ssd_async
         ));
         lines.push(format!(
             "promo {}  cold {}/{} MiB  n {}",

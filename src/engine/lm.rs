@@ -87,7 +87,7 @@ use super::{
 use crate::chat_template::ChatTemplate;
 use crate::engine::cooling::{
     BlockHeat, BlockLayer, ColdEntry, ColdPool, ColdSsd, SPILL_CAP_BYTES, Snapshot, SpillCost,
-    TAIL_NONE, Write, pack,
+    TAIL_NONE, Write, pack, ssd_writer,
 };
 use crate::gguf::GgufFile;
 use crate::kv::BlockId;
@@ -1395,6 +1395,9 @@ pub struct LmConfig {
     /// `--kv-checkpoint-grid`: the periodic checkpoint grid's spacing in tokens (Strata's
     /// `next_periodic_checkpoint`); 0 leaves `--prefix-cache-interval`'s uniform points alone.
     pub checkpoint_grid: usize,
+    /// `--kv-cold-ssd-async`: the L3 writes go through a background writer thread; off keeps
+    /// the synchronous write on the sink path.
+    pub kv_cold_ssd_async: bool,
     /// With prefix caching on a model with sliding-window rings (Gemma 4): copies of rings
     /// kept in pinned host memory for the warm sequences ([`RingCheckpoints`]); `None`:
     /// [`ring_checkpoint_slots`]'s default.
@@ -1948,6 +1951,7 @@ impl LmConfig {
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             checkpoint_grid: 0,
+            kv_cold_ssd_async: false,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
@@ -7027,16 +7031,36 @@ impl LmEngine {
                     },
                     None => None,
                 };
+                // The background writer's ends (borrow-list item ④): spawned from the L3 directory
+                // itself; off, or on a spawn failure, the sink path writes synchronously as before.
+                let (ssd_tx, ssd_rx) = if cfg.kv_cold_ssd_async && ssd.is_some() {
+                    let dir = ssd.as_ref().unwrap().root().to_path_buf();
+                    match ssd_writer::spawn(dir, session_identity(&cfg)) {
+                        Ok((tx, rx)) => (Some(tx), Some(rx)),
+                        Err(e) => {
+                            tracing::warn!("--kv-cold-ssd-async: writer thread: {e}");
+                            (None, None)
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
                 CoolingState {
                     heat: BlockHeat::new(n_blocks),
                     cold: ColdPool::new(cfg.kv_cold_mib << 20),
                     ssd,
+                    ssd_tx,
+                    ssd_rx,
                     sunk: 0,
                     cold_evicted: 0,
                     ssd_written: 0,
                     promoted_tokens: 0,
                     proactive: 0,
                     ssd_skipped: 0,
+                    ssd_queued: 0,
+                    ssd_async: 0,
+                    ssd_fallback: 0,
+                    ssd_queue: ssd_writer::Queue::default(),
                     cost: SpillCost::default(),
                     idle_pass_logged: false,
                 }
@@ -7609,6 +7633,13 @@ struct CoolingState {
     proactive: u64,
     /// L3 writes the cap or the cost check refused since the worker started.
     ssd_skipped: u64,
+    /// The background writer's ends: queued, acknowledged, and fell back to synchronous.
+    ssd_queued: u64,
+    ssd_async: u64,
+    ssd_fallback: u64,
+    ssd_tx: Option<std::sync::mpsc::SyncSender<ssd_writer::Pending>>,
+    ssd_rx: Option<std::sync::mpsc::Receiver<ssd_writer::Ack>>,
+    ssd_queue: ssd_writer::Queue,
     /// Strata's spill cost model, fed by this engine's own write/read timings.
     cost: SpillCost,
     /// Whether the first idle pass already said why it sank nothing.
@@ -11007,6 +11038,33 @@ impl Worker {
     /// The cooling path's counters into the engine stats, for the status line and the
     /// Prometheus gauges: cumulative values copied, never accumulated twice.
     fn sync_cool_stats(&mut self) {
+        // The background writer's handshake, on the same cadence as the counters: acknowledgements
+        // first (settle the budget, index the file), then whatever the queue holds, to the thread.
+        if let Some(c) = self.cooling.as_mut() {
+            if let Some(rx) = c.ssd_rx.as_ref() {
+                while let Ok(ack) = rx.try_recv() {
+                    if let Some(ssd) = c.ssd.as_mut() {
+                        ssd.absorb(
+                            ack.key,
+                            ack.prefix.clone(),
+                            ack.bytes,
+                            ack.reserve,
+                            ack.failed,
+                        );
+                    }
+                    if !ack.failed {
+                        c.ssd_async += 1;
+                    }
+                }
+            }
+            if let Some(tx) = c.ssd_tx.as_ref() {
+                for p in c.ssd_queue.drain(8) {
+                    if tx.send(p).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
         let Ok(mut stats) = self.stats.lock() else {
             return;
         };
@@ -11022,6 +11080,9 @@ impl Worker {
             stats.cool_proactive_leaves = c.proactive;
             stats.cool_ssd_skipped = c.ssd_skipped;
             stats.cool_ssd_used_bytes = c.ssd.as_ref().map_or(0, |s| s.used());
+            stats.cool_ssd_queued = c.ssd_queued;
+            stats.cool_ssd_async = c.ssd_async;
+            stats.cool_ssd_fallback = c.ssd_fallback;
         }
     }
 
@@ -11029,15 +11090,30 @@ impl Worker {
     /// worth it, the budget's reservation decides whether the cap has room; whichever refuses
     /// counts as skipped, a landed write feeds the cost model with its own timing.
     fn l3_handoff(c: &mut CoolingState, out: &ColdEntry) {
-        let Some(ssd) = c.ssd.as_mut() else {
-            return;
-        };
         let tokens = out.prefix.len() as i64;
         let bytes = out.blob.len() as u64;
         if !c.cost.worth(tokens, bytes) {
             c.ssd_skipped += 1;
             return;
         }
+        // The background path, before any synchronous borrow: reserve the cap, queue the
+        // entry, let the writer thread do the I/O. A full queue or a failed reservation falls
+        // back to today's synchronous write.
+        if c.ssd_tx.is_some()
+            && c.ssd
+                .as_mut()
+                .is_some_and(|s| s.try_reserve(out.blob.len() as u64))
+        {
+            if c.ssd_queue.push(out.clone()).is_some() {
+                c.ssd_queued += 1;
+                return;
+            }
+            c.ssd.as_mut().unwrap().release(out.blob.len() as u64);
+            c.ssd_fallback += 1;
+        }
+        let Some(ssd) = c.ssd.as_mut() else {
+            return;
+        };
         let started = std::time::Instant::now();
         match ssd.write(out) {
             Ok(Write::Written(written)) => {

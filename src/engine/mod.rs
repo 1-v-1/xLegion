@@ -401,6 +401,12 @@ pub struct EngineStats {
     pub cool_ssd_skipped: u64,
     /// Bytes the L3 directory holds now (`--kv-cold-ssd`).
     pub cool_ssd_used_bytes: u64,
+    /// L3 entries the background writer has queued (`--kv-cold-ssd-async`).
+    pub cool_ssd_queued: u64,
+    /// L3 entries the background writer has acknowledged (`--kv-cold-ssd-async`).
+    pub cool_ssd_async: u64,
+    /// L3 entries the sink path wrote synchronously because the queue was full.
+    pub cool_ssd_fallback: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.

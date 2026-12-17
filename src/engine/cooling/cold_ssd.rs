@@ -80,6 +80,47 @@ impl ColdSsd {
         })
     }
 
+    /// Reserve `n` bytes of the cap for a write the background thread will perform.
+    pub fn try_reserve(&mut self, n: u64) -> bool {
+        self.budget.reserve(n)
+    }
+
+    /// A reservation whose write will not happen: hand it back.
+    pub fn release(&mut self, n: u64) {
+        self.budget.finish(n, 0);
+    }
+
+    /// Apply one background write's acknowledgement: settle the reservation, then index the
+    /// file — replacing any earlier file of the same key — or, past the cap, take the oldest
+    /// files back until `used` fits. A failed write releases its reservation and indexes
+    /// nothing.
+    pub fn absorb(&mut self, key: u64, prefix: Vec<u32>, bytes: u64, reserve: u64, failed: bool) {
+        self.budget.finish(reserve, if failed { 0 } else { bytes });
+        if failed {
+            return;
+        }
+        if let Some(pos) = self.index.iter().position(|(k, _, _, _)| *k == key) {
+            let (_, _, old, old_len) = self.index.remove(pos);
+            let _ = self.store.remove(&old);
+            self.budget.drop(old_len);
+        }
+        let path = self.store.root().join(format!("cold-{key:016x}.sess"));
+        self.index.push((key, prefix, path, bytes));
+        while self.budget.over() && self.index.len() > 1 {
+            let Some(pos) = self.index.iter().position(|(k, _, _, _)| *k != key) else {
+                break;
+            };
+            let (_, _, old, old_len) = self.index.remove(pos);
+            let _ = self.store.remove(&old);
+            self.budget.drop(old_len);
+        }
+    }
+
+    /// The directory the tier writes to (the background writer's own handle opens it too).
+    pub fn root(&self) -> &std::path::Path {
+        self.store.root()
+    }
+
     /// What the tier holds, and what it has promised.
     pub fn used(&self) -> u64 {
         self.budget.used
