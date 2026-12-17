@@ -9048,6 +9048,9 @@ impl Worker {
                 }
             }
         }
+        // The park-time free, where it belongs: the save is done and the captures queued, so
+        // every cached leaf whose bytes already have a copy gives its tree edge back now.
+        self.compact_after_save(tokens);
     }
 
     /// Rolls `seq`'s block table back to `n` tokens after a verify step: whole blocks past
@@ -11066,7 +11069,6 @@ impl Worker {
             snap.prefix.len(),
             path.display()
         );
-        self.compact_after_save(&snap.prefix);
     }
 
     /// The cold entry a placement resumes `prompt` from: the cold pool's longest match first,
