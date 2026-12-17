@@ -245,11 +245,25 @@ pub enum FinishReason {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct UsageDetails {
+    /// Prompt tokens served from the prefix cache.
+    pub cached_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     /// Prompt tokens served from the prefix cache.
     pub cached_tokens: u32,
+    /// OpenAI's nested alias of [`Self::cached_tokens`], present when the value is non-zero, so
+    /// clients that read `usage.prompt_tokens_details.cached_tokens` (Strata's field) see it
+    /// without the flat field going away.
+    #[serde(
+        rename = "prompt_tokens_details",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub prompt_tokens_details: Option<UsageDetails>,
     /// Wall time from admission until the first generated token was available (prompt
     /// processing), in milliseconds. `None` when the engine does not measure it.
     pub prefill_ms: Option<f64>,
@@ -379,6 +393,10 @@ pub struct EngineStats {
     pub cool_pool_entries: u64,
     /// Leaves the idle window sank proactively (`--kv-cool-idle`).
     pub cool_proactive_leaves: u64,
+    /// Prompt tokens adopted from session files at start (`--session-dir`).
+    pub session_adopted_tokens: u64,
+    /// Session files adopted at start (`--session-dir`).
+    pub session_adopted_files: u64,
     /// L3 writes the cap or the cost check refused (`--kv-cold-ssd`).
     pub cool_ssd_skipped: u64,
     /// Bytes the L3 directory holds now (`--kv-cold-ssd`).

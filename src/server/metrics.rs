@@ -83,6 +83,8 @@ pub struct Metrics {
     cool_proactive_leaves: Gauge,
     cool_ssd_skipped: Gauge,
     cool_ssd_used_bytes: Gauge,
+    session_adopted_tokens: Gauge,
+    session_adopted_files: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
@@ -239,6 +241,16 @@ impl Metrics {
             "legion_engine_cool_ssd_used_bytes",
             "Bytes the L3 directory holds now (--kv-cold-ssd)",
         );
+        let session_adopted_tokens = gauge(
+            &mut registry,
+            "legion_engine_session_adopted_tokens",
+            "Prompt tokens adopted from session files at start (--session-dir)",
+        );
+        let session_adopted_files = gauge(
+            &mut registry,
+            "legion_engine_session_adopted_files",
+            "Session files adopted at start (--session-dir)",
+        );
         let kv_preemptions = gauge(
             &mut registry,
             "legion_engine_kv_preemptions",
@@ -390,6 +402,8 @@ impl Metrics {
             cool_proactive_leaves,
             cool_ssd_skipped,
             cool_ssd_used_bytes,
+            session_adopted_tokens,
+            session_adopted_files,
             kv_preemptions,
             spec_draft_tokens,
             spec_accepted_tokens,
@@ -480,6 +494,10 @@ impl Metrics {
         self.cool_ssd_skipped.set(stats.cool_ssd_skipped as i64);
         self.cool_ssd_used_bytes
             .set(stats.cool_ssd_used_bytes as i64);
+        self.session_adopted_tokens
+            .set(stats.session_adopted_tokens as i64);
+        self.session_adopted_files
+            .set(stats.session_adopted_files as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;

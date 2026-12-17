@@ -10927,6 +10927,10 @@ impl Worker {
                 );
             }
         }
+        if let Ok(mut st) = self.stats.lock() {
+            st.session_adopted_tokens += snap.prefix.len() as u64;
+            st.session_adopted_files += 1;
+        }
         tracing::info!(
             "--session-dir: adopted {} tokens from {}",
             snap.prefix.len(),
@@ -11876,6 +11880,9 @@ impl<'t> Active<'t> {
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.generated,
             cached_tokens: self.cached,
+            prompt_tokens_details: (self.cached > 0).then(|| crate::engine::UsageDetails {
+                cached_tokens: self.cached as u64,
+            }),
             prefill_ms: Some(prefill_ms),
             decode_ms: Some(decode_ms),
             queue_ms: Some(self.queue_ms),

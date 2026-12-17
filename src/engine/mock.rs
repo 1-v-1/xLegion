@@ -518,6 +518,7 @@ fn advance(seq: &mut Sequence) -> bool {
             reason,
             stop_sequence,
             usage: Usage {
+                prompt_tokens_details: None,
                 prompt_tokens: seq.prompt_tokens,
                 completion_tokens: seq.generated,
                 cached_tokens: 0,
