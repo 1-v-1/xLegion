@@ -11479,7 +11479,10 @@ impl Worker {
             };
             // ⑦'s live half: with `--session-async` the capture write hands its bytes to the
             // background writer; a full channel falls back to today's synchronous write.
-            if self.session_async {
+            // `capture_fallback` means the channel was full: with no writer thread at all
+            // (neither async directory present) the capture simply writes synchronously, and
+            // saying "full" would misreport the reason.
+            if self.session_async && self.cooling.as_ref().is_some_and(|c| c.ssd_tx.is_some()) {
                 let queued = self.cooling.as_mut().and_then(|c| {
                     let tx = c.ssd_tx.as_ref()?;
                     let pending = ssd_writer::Pending {
