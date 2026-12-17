@@ -239,4 +239,5 @@
 - **② 完成**（`f7e07ea6`）：`usage.prompt_tokens_details.cached_tokens`（OpenAI 嵌套别名，非零才出现）；`session_adopted_tokens`/`session_adopted_files` 计数器 + gauge。
 - **③ 前半完成**（`9d994f8d`）：周期网格以 `seq.saves` 生产者的身份接线（`--kv-checkpoint-grid`，按 KV 块对齐、去重、按位置排序）；根 pin = `evict_victims` 的 `id != 0` 过滤，加注释命名 + `the_root_edge_survives_eviction` 测试钉住。
 - **③ 留案（带理由）**：`message_checkpoint_boundary`（Seq 携带平铺 token，没有消息边界可snap）；`eviction_victim`/`spread_victim`（saved 链不携带 tail/pinned 标志，级联无输入）；`restore_fits`（没有 per-card free/stream_ready 样本可喂）。
-- **④–⑦ 未动**：BackgroundWriter、会话准入三小件、KV prefetch、异步 capture 族。
+- **④ 完成**（`b44d6086`）：`ssd_writer.rs` 的 std-only `Queue`（2 GiB 字节帽、push 拒超、drain 老先）+ 写线程（自持 `SessionStore` 句柄、有界通道 64 建背压）；`ColdSsd::try_reserve/release/absorb` 三件（预占/退回/ack 结算+入索引+超帽回淘）；`l3_handoff` 先走后台路（reserve→queue→`ssd_queued`），队满退同步（`ssd_fallback`）；`sync_cool_stats` 同节奏做握手（ack→`ssd_async`，再喂 ≤8 条进线程）；`--kv-cold-ssd-async`（默认关 = 同步原样）；三个 gauge + 面板 `q {}`；在途未 ack 的查找 = miss、硬退出留队不写，两条语义写进模块头。
+- **⑤–⑦ 未动**：会话准入三小件、KV prefetch、异步 capture 族。
