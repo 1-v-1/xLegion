@@ -118,6 +118,11 @@ impl Default for SessionReadLimits {
 #[derive(Debug)]
 pub struct SessionStore {
     root: PathBuf,
+    /// [`Self::set_phase_limit`]'s limit.
+    phase_limit: Option<std::time::Duration>,
+    /// The last write's duration when it passed [`Self::phase_limit`] (`Cell` because the
+    /// write takes `&self`; the cooling tree is std-only, so the worker logs it).
+    last_over: std::cell::Cell<Option<std::time::Duration>>,
 }
 
 impl SessionStore {
@@ -134,7 +139,16 @@ impl SessionStore {
                 }
             }
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            phase_limit: None,
+            last_over: std::cell::Cell::new(None),
+        })
+    }
+
+    /// The last write's duration when it passed the phase limit, if any.
+    pub fn last_over(&self) -> Option<std::time::Duration> {
+        self.last_over.get()
     }
 
     pub fn root(&self) -> &Path {
@@ -144,12 +158,23 @@ impl SessionStore {
     /// Writes `identity` + `entries` atomically: exclusive 0600 temporary, write, flush, rename,
     /// directory flush. A failure before the rename unlinks the temporary and leaves whatever the
     /// final name held untouched.
+    /// B11's bounded limit, in milliseconds: a write over it is reported, not killed (the
+    /// phases are synchronous std::fs calls; the report is the diagnostic). 0 = off.
+    pub fn set_phase_limit(&mut self, ms: u64) {
+        self.phase_limit = if ms > 0 {
+            Some(std::time::Duration::from_millis(ms))
+        } else {
+            None
+        };
+    }
+
     pub fn write(
         &self,
         name: &str,
         identity: SessionIdentity,
         entries: &[SessionEntry],
     ) -> io::Result<()> {
+        let started = std::time::Instant::now();
         let final_path = self.root.join(format!("{name}.sess"));
         let tmp_path = self
             .root
@@ -169,6 +194,12 @@ impl SessionStore {
                 // The rename is durable only once the directory entry is flushed too.
                 if let Ok(dir) = File::open(&self.root) {
                     let _ = dir.sync_all();
+                }
+                if let Some(l) = self.phase_limit {
+                    let el = started.elapsed();
+                    if el > l {
+                        self.last_over.set(Some(el));
+                    }
                 }
                 Ok(())
             }

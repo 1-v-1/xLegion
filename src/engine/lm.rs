@@ -1398,6 +1398,12 @@ pub struct LmConfig {
     /// `--kv-cold-ssd-async`: the L3 writes go through a background writer thread; off keeps
     /// the synchronous write on the sink path.
     pub kv_cold_ssd_async: bool,
+    /// `--session-min-tokens`: a sequence shorter than this takes no session slot (B9).
+    pub session_min_tokens: usize,
+    /// `--session-park-gain`: a repeat captures again only after advancing this far (B9).
+    pub session_park_gain: usize,
+    /// `--session-phase-limit-ms`: B11's bounded write report; 0 = off.
+    pub session_phase_limit_ms: u64,
     /// With prefix caching on a model with sliding-window rings (Gemma 4): copies of rings
     /// kept in pinned host memory for the warm sequences ([`RingCheckpoints`]); `None`:
     /// [`ring_checkpoint_slots`]'s default.
@@ -1952,6 +1958,9 @@ impl LmConfig {
             prefix_cache_interval: 0,
             checkpoint_grid: 0,
             kv_cold_ssd_async: false,
+            session_min_tokens: 0,
+            session_park_gain: 0,
+            session_phase_limit_ms: 0,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
@@ -7067,6 +7076,14 @@ impl LmEngine {
             }),
             kv_cool_idle: cfg.kv_cool_idle,
             checkpoint_grid: cfg.checkpoint_grid,
+            session_min_tokens: cfg.session_min_tokens,
+            session_park_gain: cfg.session_park_gain,
+            last_captured: std::collections::HashMap::new(),
+            session_skipped_short: 0,
+            session_skipped_gain: 0,
+            promote_rewind_dropped: 0,
+            session_reclaim_tries: 0,
+            session_reclaim_bytes: 0,
             match_logged: 0,
             diag_tree: false,
             cool_passes: 0,
@@ -7593,7 +7610,8 @@ impl SessionCapture {
         let Some(dir) = &cfg.session_dir else {
             return Ok(None);
         };
-        let store = crate::engine::cooling::SessionStore::open(dir)?;
+        let mut store = crate::engine::cooling::SessionStore::open(dir)?;
+        store.set_phase_limit(cfg.session_phase_limit_ms);
         Ok(Some(Self {
             store,
             identity: session_identity(cfg),
@@ -7693,6 +7711,15 @@ struct Worker {
     end_saves: bool,
     /// [`LmConfig::checkpoint_grid`].
     checkpoint_grid: usize,
+    /// [`LmConfig::session_min_tokens`] and friends, with B9's/B10's counters.
+    session_min_tokens: usize,
+    session_park_gain: usize,
+    last_captured: std::collections::HashMap<u64, usize>,
+    session_skipped_short: u64,
+    session_skipped_gain: u64,
+    promote_rewind_dropped: u64,
+    session_reclaim_tries: u64,
+    session_reclaim_bytes: u64,
     max_seqs: usize,
     /// [`LmConfig::prefill_slots`].
     prefill_slots: usize,
@@ -8966,7 +8993,7 @@ impl Worker {
                     self.pool.decref(b);
                 }
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
-                if self.session.is_some() {
+                if self.session.is_some() && self.session_admit_capture(tokens) {
                     captures.push(Capture {
                         tokens: tokens.to_vec(),
                         slot: s.slot,
@@ -11083,6 +11110,11 @@ impl Worker {
             stats.cool_ssd_queued = c.ssd_queued;
             stats.cool_ssd_async = c.ssd_async;
             stats.cool_ssd_fallback = c.ssd_fallback;
+            stats.session_skipped_short = self.session_skipped_short;
+            stats.session_skipped_gain = self.session_skipped_gain;
+            stats.promote_rewind_dropped = self.promote_rewind_dropped;
+            stats.session_reclaim_tries = self.session_reclaim_tries;
+            stats.session_reclaim_bytes = self.session_reclaim_bytes;
         }
     }
 
@@ -11137,6 +11169,17 @@ impl Worker {
         let n = entry.prefix.len() / KV_BLOCK * KV_BLOCK;
         let nb = n / KV_BLOCK;
         if nb == 0 || self.radix.is_none() {
+            return;
+        }
+        // Strata's rewind rule (B9): a parked prefix is resumed only while it stays the bulk of
+        // the incoming prompt and the suffix stays bounded; past that, recompute.
+        if !crate::engine::cooling::rewind_keep(
+            &entry.prefix,
+            prompt,
+            n as i64,
+            crate::engine::cooling::REWIND_MAX_SUFFIX,
+        ) {
+            self.promote_rewind_dropped += 1;
             return;
         }
         if self.pool.allocatable() < nb as u32 {
@@ -11358,14 +11401,79 @@ impl Worker {
                     crate::engine::cooling::TAIL_NONE
                 },
             };
-            if let Err(e) =
-                session
-                    .store
-                    .write(&name, session.identity, std::slice::from_ref(&entry))
-            {
+            let mut res = {
+                let Some(st) = self.session.as_mut() else {
+                    break;
+                };
+                st.store
+                    .write(&name, st.identity, std::slice::from_ref(&entry))
+            };
+            if res.is_err() {
+                let freed = self.reclaim_for_session(entry.blob.len() as u64);
+                if freed > 0 {
+                    self.session_reclaim_tries += 1;
+                    self.session_reclaim_bytes += freed;
+                    if let Some(st) = self.session.as_mut() {
+                        res = st
+                            .store
+                            .write(&name, st.identity, std::slice::from_ref(&entry));
+                    }
+                }
+            }
+            if let Err(e) = res {
                 tracing::warn!("--session-dir: writing {name}: {e}");
             }
+            if let Some(el) = self.session.as_ref().and_then(|st| st.store.last_over()) {
+                tracing::warn!("--session-dir: {name} over its phase limit: {el:?}");
+            }
         }
+    }
+
+    /// B9's admission on the capture side: a short request takes no session slot, and a repeat
+    /// that has not advanced far enough does not rewrite one.
+    fn session_admit_capture(&mut self, tokens: &[u32]) -> bool {
+        if self.session_min_tokens > 0 && tokens.len() < self.session_min_tokens {
+            self.session_skipped_short += 1;
+            return false;
+        }
+        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let key = crate::engine::cooling::fingerprint(&[&bytes]);
+        if self.session_park_gain > 0 {
+            let gained = self
+                .last_captured
+                .get(&key)
+                .is_none_or(|last| tokens.len() >= last + self.session_park_gain);
+            if !gained {
+                self.session_skipped_gain += 1;
+                return false;
+            }
+        }
+        self.last_captured.insert(key, tokens.len());
+        true
+    }
+
+    /// B10: a session write that failed for room frees what can be rebuilt — the cold pool's
+    /// entries that already have an L3 copy, oldest first — and reports the bytes freed. Host
+    /// RAM is not sampled here, so the pool's own budget is the handle the reclaim works
+    /// against; an entry without an L3 copy goes back (as the newest entry: the order
+    /// distortion is the price of not losing it).
+    fn reclaim_for_session(&mut self, need: u64) -> u64 {
+        let mut freed = 0u64;
+        let Some(c) = self.cooling.as_mut() else {
+            return 0;
+        };
+        while c.cold.used() + need > c.cold.budget() {
+            let Some(e) = c.cold.evict_oldest() else {
+                break;
+            };
+            if c.ssd.as_ref().is_some_and(|s| s.contains(&e.prefix)) {
+                freed += e.blob.len() as u64;
+            } else {
+                c.cold.put(e);
+                break;
+            }
+        }
+        freed
     }
 
     fn log_done(&self, seq: &Seq<'_>) {

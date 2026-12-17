@@ -79,6 +79,19 @@ impl ColdPool {
     /// Add an entry, charging its bytes; returns the least recently used entry when the budget
     /// is over (the caller sinks it further or drops it). An entry larger than the whole budget
     /// is refused whole — there is nothing to evict that would make room for it.
+    /// Take the least recently used entry out whole (B10's reclaim works from here).
+    pub fn evict_oldest(&mut self) -> Option<ColdEntry> {
+        let (oldest, _) = self
+            .last_used
+            .iter()
+            .min_by_key(|(_, t)| **t)
+            .map(|(k, _)| (*k, ()))?;
+        let taken = self.entries.remove(&oldest)?;
+        self.last_used.remove(&oldest);
+        self.used -= taken.blob.len() as u64;
+        Some(taken)
+    }
+
     pub fn put(&mut self, entry: ColdEntry) -> Option<ColdEntry> {
         let key = prefix_key(&entry.prefix);
         let size = entry.blob.len() as u64;

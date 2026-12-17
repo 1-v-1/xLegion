@@ -57,6 +57,7 @@ pub use snapshot::{BlockLayer, LayerBytes, Snapshot, SnapshotLimits, StatePart, 
 pub use spill::SPILL_CAP_BYTES;
 pub use spill::{SpillBudget, SpillCost, spill_default_budget};
 pub use ssd_writer::{Ack, Pending, QUEUE_CAP_BYTES, Queue};
+pub use victims::REWIND_MAX_SUFFIX;
 pub use victims::{
     RESTORE_FIRST_USE_MIB, eviction_victim, restore_fits, rewind_keep, spread_victim,
 };

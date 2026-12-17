@@ -1698,6 +1698,32 @@ struct EngineArgs {
     /// thread; off keeps the synchronous write on the sink path.
     #[arg(long, default_value_t = false, env = "LEGION_KV_COLD_SSD_ASYNC")]
     kv_cold_ssd_async: bool,
+    /// Model engine, with --session-dir: a sequence shorter than this takes no session slot.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 0,
+        env = "LEGION_SESSION_MIN_TOKENS"
+    )]
+    session_min_tokens: usize,
+    /// Model engine, with --session-dir: a repeat captures again only after advancing this
+    /// far past the last capture of the same prefix.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 0,
+        env = "LEGION_SESSION_PARK_GAIN"
+    )]
+    session_park_gain: usize,
+    /// Model engine, with --session-dir: a session write over this many milliseconds is
+    /// reported against its phase limit; 0 = off.
+    #[arg(
+        long,
+        value_name = "MS",
+        default_value_t = 0,
+        env = "LEGION_SESSION_PHASE_LIMIT_MS"
+    )]
+    session_phase_limit_ms: u64,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2528,6 +2554,9 @@ pub async fn run(
                 kv_cold_ssd_cap_mib: e.kv_cold_ssd_cap_mib,
                 checkpoint_grid: e.checkpoint_grid,
                 kv_cold_ssd_async: e.kv_cold_ssd_async,
+                session_min_tokens: e.session_min_tokens,
+                session_park_gain: e.session_park_gain,
+                session_phase_limit_ms: e.session_phase_limit_ms,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,

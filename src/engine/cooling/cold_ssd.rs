@@ -80,6 +80,13 @@ impl ColdSsd {
         })
     }
 
+    /// Whether an entry's prefix already has a file on the tier (B10's reclaim works from
+    /// here: an entry with an L3 copy can leave the pool without losing its bytes).
+    pub fn contains(&self, prefix: &[u32]) -> bool {
+        let key = super::cold_key(prefix);
+        self.index.iter().any(|(k, _, _, _)| *k == key)
+    }
+
     /// Reserve `n` bytes of the cap for a write the background thread will perform.
     pub fn try_reserve(&mut self, n: u64) -> bool {
         self.budget.reserve(n)

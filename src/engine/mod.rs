@@ -407,6 +407,16 @@ pub struct EngineStats {
     pub cool_ssd_async: u64,
     /// L3 entries the sink path wrote synchronously because the queue was full.
     pub cool_ssd_fallback: u64,
+    /// Captures B9's min-tokens gate refused (`--session-min-tokens`).
+    pub session_skipped_short: u64,
+    /// Captures B9's park-gain gate refused (`--session-park-gain`).
+    pub session_skipped_gain: u64,
+    /// Cold promotions B9's rewind rule dropped (`rewind_keep`).
+    pub promote_rewind_dropped: u64,
+    /// B10's reclaim attempts (`--session-dir` write failures freed host room).
+    pub session_reclaim_tries: u64,
+    /// Bytes B10's reclaim freed.
+    pub session_reclaim_bytes: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.

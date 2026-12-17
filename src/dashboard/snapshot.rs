@@ -110,6 +110,16 @@ pub struct EngineSnap {
     pub cool_ssd_async: u64,
     #[serde(default)]
     pub cool_ssd_fallback: u64,
+    #[serde(default)]
+    pub session_skipped_short: u64,
+    #[serde(default)]
+    pub session_skipped_gain: u64,
+    #[serde(default)]
+    pub promote_rewind_dropped: u64,
+    #[serde(default)]
+    pub session_reclaim_tries: u64,
+    #[serde(default)]
+    pub session_reclaim_bytes: u64,
     /// Sequences preempted for KV blocks since start.
     #[serde(default)]
     pub preemptions: u64,

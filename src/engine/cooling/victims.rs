@@ -16,6 +16,10 @@
 /// #2409: what a conversation restore can allocate on a card before it refuses (a copy stream and
 /// the two small residency kernels' first launch; Strata: `kRestoreFirstUseMib`).
 pub const RESTORE_FIRST_USE_MIB: u64 = 64;
+/// The bounded suffix a rewind may keep (Strata's `--conversation-cache-rewind-keep` bound);
+/// past it the shared prefix is no longer the bulk of the conversation and the resume is
+/// dropped in favour of recomputing.
+pub const REWIND_MAX_SUFFIX: i64 = 4096;
 
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.
 /// `stamps` are the items' last-use stamps; the caller owns the chain and erases the returned

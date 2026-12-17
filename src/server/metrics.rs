@@ -88,6 +88,11 @@ pub struct Metrics {
     cool_ssd_queued: Gauge,
     cool_ssd_async: Gauge,
     cool_ssd_fallback: Gauge,
+    session_skipped_short: Gauge,
+    session_skipped_gain: Gauge,
+    promote_rewind_dropped: Gauge,
+    session_reclaim_tries: Gauge,
+    session_reclaim_bytes: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
@@ -269,6 +274,31 @@ impl Metrics {
             "legion_engine_cool_ssd_fallback",
             "L3 entries written synchronously because the queue was full",
         );
+        let session_skipped_short = gauge(
+            &mut registry,
+            "legion_engine_session_skipped_short",
+            "Captures the min-tokens gate refused (--session-min-tokens)",
+        );
+        let session_skipped_gain = gauge(
+            &mut registry,
+            "legion_engine_session_skipped_gain",
+            "Captures the park-gain gate refused (--session-park-gain)",
+        );
+        let promote_rewind_dropped = gauge(
+            &mut registry,
+            "legion_engine_promote_rewind_dropped",
+            "Cold promotions the rewind rule dropped (rewind_keep)",
+        );
+        let session_reclaim_tries = gauge(
+            &mut registry,
+            "legion_engine_session_reclaim_tries",
+            "Session write failures freed by B10 reclaim (--session-dir)",
+        );
+        let session_reclaim_bytes = gauge(
+            &mut registry,
+            "legion_engine_session_reclaim_bytes",
+            "Bytes B10 reclaim freed (--session-dir)",
+        );
         let kv_preemptions = gauge(
             &mut registry,
             "legion_engine_kv_preemptions",
@@ -425,6 +455,11 @@ impl Metrics {
             cool_ssd_queued,
             cool_ssd_async,
             cool_ssd_fallback,
+            session_skipped_short,
+            session_skipped_gain,
+            promote_rewind_dropped,
+            session_reclaim_tries,
+            session_reclaim_bytes,
             kv_preemptions,
             spec_draft_tokens,
             spec_accepted_tokens,
@@ -522,6 +557,16 @@ impl Metrics {
         self.cool_ssd_queued.set(stats.cool_ssd_queued as i64);
         self.cool_ssd_async.set(stats.cool_ssd_async as i64);
         self.cool_ssd_fallback.set(stats.cool_ssd_fallback as i64);
+        self.session_skipped_short
+            .set(stats.session_skipped_short as i64);
+        self.session_skipped_gain
+            .set(stats.session_skipped_gain as i64);
+        self.promote_rewind_dropped
+            .set(stats.promote_rewind_dropped as i64);
+        self.session_reclaim_tries
+            .set(stats.session_reclaim_tries as i64);
+        self.session_reclaim_bytes
+            .set(stats.session_reclaim_bytes as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;
