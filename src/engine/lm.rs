@@ -11555,6 +11555,11 @@ impl Worker {
                 return false;
             }
         }
+        if self.last_captured.len() >= 4096 {
+            // Bounded bookkeeping: the park-gain gate suppresses rewrite storms, it does not
+            // track history, so forgetting the map wholesale is cheaper than an LRU over it.
+            self.last_captured.clear();
+        }
         self.last_captured.insert(key, tokens.len());
         true
     }
