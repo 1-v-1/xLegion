@@ -232,3 +232,11 @@
 ## 6. 覆盖声明
 
 本轮通读了：`Strata/engine/include/strata/core/`（window_evict、kv_grow_rules、page_cache_drop、shared_kv_pool/plan、slot_kv_vmm、kv_lazy、spill_gate、park_pool_policy、auto_cache、uma_cache、resident_ram_copy、stream_watch、foresight_swap、pinned_ring、ssd_stream_scheduler、conversation_* 全部、conv_cache、session_save_reclaim、ink_kv_*）、`kernels/`（kv_stream、window_limits、window_start）、`prefill/`（kva、kva_floor、routed_stream、stream_floor_rule）、`program/`（draft_kv_plan）、`spec/window_rule.hpp`；`docs/`（DETAILS.md 的 Memory modes/KV cache/Low-RAM/file tier/Reading the tiers/Conversation cache/Session files/慢链路拷贝表/Inkling 会话目录各节、KVA.md、KV_PREFETCH.md、PROMPT_CACHE_TAIL.md、MESSAGE_BOUNDARY_CACHE.md、VRAM_ELASTIC.md、BATCHING.md 引用行）；`terminal/serve/`（prometheus.py 全部指标定义、server.py 的 RESUME/conversation_cache/metrics/cached_tokens 各点）。VRAM_ELASTIC.md 主体是专家 cache 分段弹性（`--vram-elastic`），与 KV 的交点只有「`--vram-elastic` 与 `--kv-grow` 互斥」一条（`VRAM_ELASTIC.md` 末节），已并入 A6 判断。未逐行读：`engine/metal/**`（Metal 后端）、`q4lite`/`ling32`/`inkling2` 的模型专用目录、`split/` 多卡工具链——判定依据是头部注释与文档，若其中藏有通用 KV 机制属漏检风险（标**存疑**级别）。
+
+## 接线状态（2026-12-17，目标 goal-ca67fc14 轮 1–3）
+
+- **① 完成**（`ac253a18` + `5027517a`）：`ColdSsd` 的 cap/预占/结算 + `Write::Skipped`；`l3_handoff`（成本判定 + 预算判定 + `saw_write`/`saw_read` 自喂速度）；`--kv-cold-ssd-cap-mib`；`cool_ssd_skipped`/`cool_ssd_used_bytes` 两个 gauge。
+- **② 完成**（`f7e07ea6`）：`usage.prompt_tokens_details.cached_tokens`（OpenAI 嵌套别名，非零才出现）；`session_adopted_tokens`/`session_adopted_files` 计数器 + gauge。
+- **③ 前半完成**（`9d994f8d`）：周期网格以 `seq.saves` 生产者的身份接线（`--kv-checkpoint-grid`，按 KV 块对齐、去重、按位置排序）；根 pin = `evict_victims` 的 `id != 0` 过滤，加注释命名 + `the_root_edge_survives_eviction` 测试钉住。
+- **③ 留案（带理由）**：`message_checkpoint_boundary`（Seq 携带平铺 token，没有消息边界可snap）；`eviction_victim`/`spread_victim`（saved 链不携带 tail/pinned 标志，级联无输入）；`restore_fits`（没有 per-card free/stream_ready 样本可喂）。
+- **④–⑦ 未动**：BackgroundWriter、会话准入三小件、KV prefetch、异步 capture 族。
