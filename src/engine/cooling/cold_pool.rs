@@ -86,7 +86,14 @@ impl ColdPool {
             return Some(entry);
         }
         self.tick += 1;
-        self.entries.insert(key, entry);
+        // An insert over an existing key replaces the entry: charge the difference, not the
+        // whole new size on top of bytes the pool no longer holds. Re-sinking a prefix the
+        // pool already holds (a repeating workload's idle passes do exactly that) used to
+        // inflate `used` by every re-sink while `len` stayed put.
+        let replaced = self.entries.insert(key, entry);
+        if let Some(old) = replaced {
+            self.used -= old.blob.len() as u64;
+        }
         self.last_used.insert(key, self.tick);
         self.used += size;
         let mut evicted = None;
@@ -171,6 +178,36 @@ mod tests {
         assert_eq!(pool.used(), 200);
         assert!(pool.contains(&vec![1u32; 4]));
         assert!(pool.contains(&vec![3u32; 4]));
+    }
+
+    #[test]
+    fn re_sinking_a_prefix_replaces_its_bytes_instead_of_stacking() {
+        let mut pool = ColdPool::new(1024);
+        let mk = |fill: u8, len: usize| ColdEntry {
+            prefix: vec![7],
+            blocks: vec![1],
+            blob: vec![fill; len],
+            tail_cells: super::super::TAIL_NONE,
+        };
+        assert!(pool.put(mk(1, 100)).is_none());
+        assert_eq!(pool.used(), 100);
+        // the same prefix again, bigger: the old bytes leave the account with the entry
+        assert!(pool.put(mk(2, 250)).is_none());
+        assert_eq!(
+            pool.used(),
+            250,
+            "replaced entry must not stack on the old bytes"
+        );
+        assert_eq!(pool.len(), 1);
+        // three distinct keys still add up
+        let mut e8 = mk(3, 50);
+        e8.prefix = vec![8];
+        assert!(pool.put(e8).is_none());
+        let mut e9 = mk(4, 50);
+        e9.prefix = vec![9];
+        assert!(pool.put(e9).is_none());
+        assert_eq!(pool.used(), 350);
+        assert_eq!(pool.len(), 3);
     }
 
     #[test]
