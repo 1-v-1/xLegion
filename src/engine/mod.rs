@@ -423,6 +423,12 @@ pub struct EngineStats {
     pub prefetch_joined: u64,
     /// Placements the depth cap refused (`--kv-prefetch`).
     pub prefetch_refused: u64,
+    /// Captures the background writer has queued (`--session-async`).
+    pub capture_queued: u64,
+    /// Captures the background writer has acknowledged (`--session-async`).
+    pub capture_async: u64,
+    /// Captures written synchronously because the channel was full.
+    pub capture_fallback: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.

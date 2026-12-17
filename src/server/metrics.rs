@@ -96,6 +96,9 @@ pub struct Metrics {
     prefetch_issued: Gauge,
     prefetch_joined: Gauge,
     prefetch_refused: Gauge,
+    capture_queued: Gauge,
+    capture_async: Gauge,
+    capture_fallback: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
@@ -317,6 +320,21 @@ impl Metrics {
             "legion_engine_prefetch_refused",
             "Placements the prefetch depth cap refused (--kv-prefetch)",
         );
+        let capture_queued = gauge(
+            &mut registry,
+            "legion_engine_capture_queued",
+            "Captures the background writer has queued (--session-async)",
+        );
+        let capture_async = gauge(
+            &mut registry,
+            "legion_engine_capture_async",
+            "Captures the background writer has acknowledged (--session-async)",
+        );
+        let capture_fallback = gauge(
+            &mut registry,
+            "legion_engine_capture_fallback",
+            "Captures written synchronously because the channel was full",
+        );
         let kv_preemptions = gauge(
             &mut registry,
             "legion_engine_kv_preemptions",
@@ -481,6 +499,9 @@ impl Metrics {
             prefetch_issued,
             prefetch_joined,
             prefetch_refused,
+            capture_queued,
+            capture_async,
+            capture_fallback,
             kv_preemptions,
             spec_draft_tokens,
             spec_accepted_tokens,
@@ -591,6 +612,9 @@ impl Metrics {
         self.prefetch_issued.set(stats.prefetch_issued as i64);
         self.prefetch_joined.set(stats.prefetch_joined as i64);
         self.prefetch_refused.set(stats.prefetch_refused as i64);
+        self.capture_queued.set(stats.capture_queued as i64);
+        self.capture_async.set(stats.capture_async as i64);
+        self.capture_fallback.set(stats.capture_fallback as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;

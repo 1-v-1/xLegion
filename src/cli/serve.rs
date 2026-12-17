@@ -1728,6 +1728,10 @@ struct EngineArgs {
     /// on by default.
     #[arg(long, default_value_t = true, env = "LEGION_KV_PREFETCH")]
     kv_prefetch: bool,
+    /// Model engine, with --session-dir: session captures hand their bytes to the
+    /// background writer; off keeps the synchronous write on the worker.
+    #[arg(long, default_value_t = false, env = "LEGION_SESSION_ASYNC")]
+    session_async: bool,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2562,6 +2566,7 @@ pub async fn run(
                 session_park_gain: e.session_park_gain,
                 session_phase_limit_ms: e.session_phase_limit_ms,
                 kv_prefetch: e.kv_prefetch,
+                session_async: e.session_async,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,

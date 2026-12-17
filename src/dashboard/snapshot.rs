@@ -126,6 +126,12 @@ pub struct EngineSnap {
     pub prefetch_joined: u64,
     #[serde(default)]
     pub prefetch_refused: u64,
+    #[serde(default)]
+    pub capture_queued: u64,
+    #[serde(default)]
+    pub capture_async: u64,
+    #[serde(default)]
+    pub capture_fallback: u64,
     /// Sequences preempted for KV blocks since start.
     #[serde(default)]
     pub preemptions: u64,

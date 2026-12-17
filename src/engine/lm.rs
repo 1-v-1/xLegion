@@ -1408,6 +1408,8 @@ pub struct LmConfig {
     /// (borrow-list item ⑥'s live half); on by default, and a pass-through while the
     /// cross-layer form waits for the CUDA hook.
     pub kv_prefetch: bool,
+    /// `--session-async`: session captures hand their bytes to the background writer.
+    pub session_async: bool,
     /// With prefix caching on a model with sliding-window rings (Gemma 4): copies of rings
     /// kept in pinned host memory for the warm sequences ([`RingCheckpoints`]); `None`:
     /// [`ring_checkpoint_slots`]'s default.
@@ -1966,6 +1968,7 @@ impl LmConfig {
             session_park_gain: 0,
             session_phase_limit_ms: 0,
             kv_prefetch: true,
+            session_async: false,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
@@ -7047,9 +7050,15 @@ impl LmEngine {
                 };
                 // The background writer's ends (borrow-list item ④): spawned from the L3 directory
                 // itself; off, or on a spawn failure, the sink path writes synchronously as before.
-                let (ssd_tx, ssd_rx) = if cfg.kv_cold_ssd_async && ssd.is_some() {
-                    let dir = ssd.as_ref().unwrap().root().to_path_buf();
-                    match ssd_writer::spawn(dir, session_identity(&cfg)) {
+                let (ssd_tx, ssd_rx) = if (cfg.kv_cold_ssd_async || cfg.session_async)
+                    && (ssd.is_some() || cfg.session_dir.is_some())
+                {
+                    let dir = ssd
+                        .as_ref()
+                        .map(|s| s.root().to_path_buf())
+                        .or_else(|| cfg.session_dir.clone())
+                        .unwrap_or_default();
+                    match ssd_writer::spawn(dir, session_identity(&cfg), cfg.session_dir.clone()) {
                         Ok((tx, rx)) => (Some(tx), Some(rx)),
                         Err(e) => {
                             tracing::warn!("--kv-cold-ssd-async: writer thread: {e}");
@@ -7075,6 +7084,9 @@ impl LmEngine {
                     ssd_async: 0,
                     ssd_fallback: 0,
                     ssd_queue: ssd_writer::Queue::default(),
+                    capture_queued: 0,
+                    capture_async: 0,
+                    capture_fallback: 0,
                     prefetch: crate::engine::cooling::PrefetchQueue::default(),
                     cost: SpillCost::default(),
                     idle_pass_logged: false,
@@ -7091,6 +7103,7 @@ impl LmEngine {
             session_reclaim_tries: 0,
             session_reclaim_bytes: 0,
             kv_prefetch: cfg.kv_prefetch,
+            session_async: cfg.session_async,
             match_logged: 0,
             diag_tree: false,
             cool_passes: 0,
@@ -7665,6 +7678,10 @@ struct CoolingState {
     ssd_tx: Option<std::sync::mpsc::SyncSender<ssd_writer::Pending>>,
     ssd_rx: Option<std::sync::mpsc::Receiver<ssd_writer::Ack>>,
     ssd_queue: ssd_writer::Queue,
+    /// The capture writer's ends (`--session-async`): queued, acknowledged, fell back.
+    capture_queued: u64,
+    capture_async: u64,
+    capture_fallback: u64,
     /// The prefetch queue (item ⑥): promotes issue, the reader drains.
     prefetch: crate::engine::cooling::PrefetchQueue,
     /// Strata's spill cost model, fed by this engine's own write/read timings.
@@ -7731,6 +7748,8 @@ struct Worker {
     session_reclaim_bytes: u64,
     /// [`LmConfig::kv_prefetch`].
     kv_prefetch: bool,
+    /// [`LmConfig::session_async`].
+    session_async: bool,
     max_seqs: usize,
     /// [`LmConfig::prefill_slots`].
     prefill_slots: usize,
@@ -11081,17 +11100,26 @@ impl Worker {
         if let Some(c) = self.cooling.as_mut() {
             if let Some(rx) = c.ssd_rx.as_ref() {
                 while let Ok(ack) = rx.try_recv() {
-                    if let Some(ssd) = c.ssd.as_mut() {
-                        ssd.absorb(
-                            ack.key,
-                            ack.prefix.clone(),
-                            ack.bytes,
-                            ack.reserve,
-                            ack.failed,
-                        );
-                    }
-                    if !ack.failed {
-                        c.ssd_async += 1;
+                    match ack.kind {
+                        ssd_writer::JobKind::L3 => {
+                            if let Some(ssd) = c.ssd.as_mut() {
+                                ssd.absorb(
+                                    ack.key,
+                                    ack.prefix.clone(),
+                                    ack.bytes,
+                                    ack.reserve,
+                                    ack.failed,
+                                );
+                            }
+                            if !ack.failed {
+                                c.ssd_async += 1;
+                            }
+                        }
+                        ssd_writer::JobKind::Capture => {
+                            if !ack.failed {
+                                c.capture_async += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -11129,6 +11157,9 @@ impl Worker {
             stats.prefetch_issued = c.prefetch.issued();
             stats.prefetch_joined = c.prefetch.joined();
             stats.prefetch_refused = c.prefetch.refused();
+            stats.capture_queued = c.capture_queued;
+            stats.capture_async = c.capture_async;
+            stats.capture_fallback = c.capture_fallback;
         }
     }
 
@@ -11150,7 +11181,17 @@ impl Worker {
                 .as_mut()
                 .is_some_and(|s| s.try_reserve(out.blob.len() as u64))
         {
-            if c.ssd_queue.push(out.clone()).is_some() {
+            if c.ssd_queue
+                .push(
+                    out.clone(),
+                    ssd_writer::JobKind::L3,
+                    format!(
+                        "cold-{:016x}",
+                        crate::engine::cooling::cold_key(&out.prefix)
+                    ),
+                )
+                .is_some()
+            {
                 c.ssd_queued += 1;
                 return;
             }
@@ -11426,15 +11467,44 @@ impl Worker {
             let prefix_bytes: Vec<u8> = cap.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
             let parts: [&[u8]; 1] = [&prefix_bytes];
             let name = format!("{:016x}", crate::engine::cooling::fingerprint(&parts));
+            let blob = crate::engine::cooling::pack(&snap);
             let entry = crate::engine::cooling::SessionEntry {
                 prefix: cap.tokens.clone(),
-                blob: crate::engine::cooling::pack(&snap),
+                blob: blob.clone(),
                 tail_meta: if cap.tail_cells > 0 {
                     cap.tail_cells
                 } else {
                     crate::engine::cooling::TAIL_NONE
                 },
             };
+            // ⑦'s live half: with `--session-async` the capture write hands its bytes to the
+            // background writer; a full channel falls back to today's synchronous write.
+            if self.session_async {
+                let queued = self.cooling.as_mut().and_then(|c| {
+                    let tx = c.ssd_tx.as_ref()?;
+                    let pending = ssd_writer::Pending {
+                        kind: ssd_writer::JobKind::Capture,
+                        name: name.clone(),
+                        entry: crate::engine::cooling::ColdEntry {
+                            prefix: cap.tokens.clone(),
+                            blocks: Vec::new(),
+                            blob: blob.clone(),
+                            tail_cells: cap.tail_cells,
+                        },
+                        reserve: 0,
+                    };
+                    tx.try_send(pending).ok().map(|_| ())
+                });
+                if queued.is_some() {
+                    if let Some(c) = self.cooling.as_mut() {
+                        c.capture_queued += 1;
+                    }
+                    continue;
+                }
+                if let Some(c) = self.cooling.as_mut() {
+                    c.capture_fallback += 1;
+                }
+            }
             let mut res = {
                 let Some(st) = self.session.as_mut() else {
                     break;

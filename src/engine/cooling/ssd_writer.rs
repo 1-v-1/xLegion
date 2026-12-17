@@ -20,12 +20,24 @@ use super::{ColdEntry, SessionEntry, SessionIdentity, SessionStore, TAIL_NONE};
 
 /// What the sink path hands the writer: the entry plus the reservation its size was charged
 /// under, so the acknowledgement can settle the reservation against the file's real size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    /// A cold-pool overflow: the L3 directory.
+    L3,
+    /// A session capture: the session directory.
+    Capture,
+}
+
 #[derive(Debug, Clone)]
 pub struct Pending {
     /// The entry to write.
     pub entry: ColdEntry,
     /// The bytes the worker's budget reserved for this write.
     pub reserve: u64,
+    /// Which directory the write belongs to.
+    pub kind: JobKind,
+    /// The file name the writer must use.
+    pub name: String,
 }
 
 /// What the writer thread returns: the file's real size and the reservation it settles.
@@ -41,6 +53,8 @@ pub struct Ack {
     pub reserve: u64,
     /// The write failed: the reservation goes back and nothing enters the index.
     pub failed: bool,
+    /// Which directory the write belonged to.
+    pub kind: JobKind,
 }
 
 /// The pending queue's byte cap: past it the sink path falls back to writing synchronously
@@ -58,13 +72,15 @@ pub struct Queue {
 impl Queue {
     /// Append `entry`, reserving `entry`'s blob under [`QUEUE_CAP_BYTES`]. `None` when the cap
     /// is already reached: the caller writes synchronously instead.
-    pub fn push(&mut self, entry: ColdEntry) -> Option<()> {
+    pub fn push(&mut self, entry: ColdEntry, kind: JobKind, name: String) -> Option<()> {
         let size = entry.blob.len() as u64;
         if self.queued_bytes + size > QUEUE_CAP_BYTES {
             return None;
         }
         self.queued_bytes += size;
         self.pending.push_back(Pending {
+            kind,
+            name,
             entry,
             reserve: size,
         });
@@ -106,8 +122,10 @@ impl Queue {
 pub fn spawn(
     dir: PathBuf,
     identity: SessionIdentity,
+    session_dir: Option<PathBuf>,
 ) -> std::io::Result<(SyncSender<Pending>, Receiver<Ack>)> {
     let store = SessionStore::open(dir)?;
+    let session_store = session_dir.map(SessionStore::open).transpose()?;
     // Bounded: a stalled writer builds backpressure instead of an unbounded queue.
     let (tx, rx) = sync_channel::<Pending>(64);
     let (atx, arx) = channel::<Ack>();
@@ -118,7 +136,11 @@ pub fn spawn(
             let tx = atx;
             while let Ok(p) = rx.recv() {
                 let key = super::cold_key(&p.entry.prefix);
-                let name = format!("cold-{key:016x}");
+                let name = p.name.clone();
+                let store = match p.kind {
+                    JobKind::L3 => &store,
+                    JobKind::Capture => session_store.as_ref().unwrap_or(&store),
+                };
                 let outcome = store.write(
                     &name,
                     identity,
@@ -137,6 +159,7 @@ pub fn spawn(
                     .unwrap_or(p.reserve);
                 let ack = match outcome {
                     Ok(()) => Ack {
+                        kind: p.kind,
                         key,
                         prefix: p.entry.prefix.clone(),
                         bytes,
@@ -144,6 +167,7 @@ pub fn spawn(
                         failed: false,
                     },
                     Err(_) => Ack {
+                        kind: p.kind,
                         key,
                         prefix: p.entry.prefix.clone(),
                         bytes: 0,
@@ -174,8 +198,8 @@ mod tests {
     #[test]
     fn the_cap_refuses_further_writes_and_drain_keeps_order_and_accounting() {
         let mut q = Queue::default();
-        assert!(q.push(mk(1, 10)).is_some());
-        assert!(q.push(mk(2, 20)).is_some());
+        assert!(q.push(mk(1, 10), JobKind::L3, "a".into()).is_some());
+        assert!(q.push(mk(2, 20), JobKind::L3, "b".into()).is_some());
         assert_eq!(q.queued_bytes(), 30);
         assert_eq!(q.len(), 2);
         let out = q.drain(1);
@@ -187,7 +211,14 @@ mod tests {
         assert!(q.is_empty() == false);
         // the cap is byte-based: a single entry past it is refused whole
         let mut big = Queue::default();
-        assert!(big.push(mk(3, (QUEUE_CAP_BYTES + 1) as usize)).is_none());
+        assert!(
+            big.push(
+                mk(3, (QUEUE_CAP_BYTES + 1) as usize),
+                JobKind::L3,
+                "c".into()
+            )
+            .is_none()
+        );
         assert_eq!(big.queued_bytes(), 0);
     }
 
@@ -201,14 +232,19 @@ mod tests {
                 model: 1,
                 config: 2,
             },
+            None,
         )
         .unwrap();
         tx.send(Pending {
+            kind: JobKind::L3,
+            name: "cold-0000000000000007".into(),
             entry: mk(7, 64),
             reserve: 64,
         })
         .unwrap();
         tx.send(Pending {
+            kind: JobKind::Capture,
+            name: "0000000000000008".into(),
             entry: mk(8, 96),
             reserve: 96,
         })
