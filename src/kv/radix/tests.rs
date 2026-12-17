@@ -518,3 +518,16 @@ fn leaf_prefixes_lists_unlocked_leaves_only() {
     assert_eq!(leaves[0].0, vec![1u32, 2, 3, 4, 5, 6]);
     assert_eq!(leaves[0].1, vec![long[2]]);
 }
+
+#[test]
+fn the_root_edge_survives_eviction() {
+    let mut pool = BlockPool::new(12, 2);
+    let mut cache = RadixCache::new(2);
+    let shared = insert(&mut cache, &mut pool, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let _other = insert(&mut cache, &mut pool, &[1, 2, 3, 4, 9, 10, 11, 12]);
+    let _freed = cache.evict(&mut pool, 64);
+    let m = cache.match_prefix(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(m.num_tokens, 8, "the root edge survives eviction");
+    assert_eq!(m.blocks, shared[..2], "and still owns its blocks");
+    cache.unlock(&m);
+}

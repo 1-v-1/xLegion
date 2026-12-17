@@ -165,6 +165,9 @@ impl RadixCache {
             return out;
         }
         let mut removed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        // The root node (id 0) is never a victim: the `id != 0` filter below is the root pin —
+        // Strata's pinned root segment of the conversation chain — so the first shared edge
+        // survives every eviction and a later request always resumes from it.
         let mut heap: BinaryHeap<Reverse<(u64, usize)>> = self
             .nodes
             .iter()

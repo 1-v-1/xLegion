@@ -1685,6 +1685,15 @@ struct EngineArgs {
         env = "LEGION_KV_COLD_SSD_CAP_MIB"
     )]
     kv_cold_ssd_cap_mib: u64,
+    /// Model engine: the periodic checkpoint grid's spacing in tokens (Strata's
+    /// `next_periodic_checkpoint`); 0 leaves --prefix-cache-interval's uniform points alone.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 0,
+        env = "LEGION_KV_CHECKPOINT_GRID"
+    )]
+    checkpoint_grid: usize,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
     /// own --ctx-size range of the cache, its first part in GPU memory and the rest in the
     /// host tier; attention reads it in place instead of gathering it into the compute buffers
@@ -2513,6 +2522,7 @@ pub async fn run(
                 kv_cold_ssd: e.kv_cold_ssd.clone(),
                 kv_cool_idle: e.kv_cool_idle,
                 kv_cold_ssd_cap_mib: e.kv_cold_ssd_cap_mib,
+                checkpoint_grid: e.checkpoint_grid,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
                 prefix_cache_states,

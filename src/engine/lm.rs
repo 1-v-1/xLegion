@@ -1392,6 +1392,9 @@ pub struct LmConfig {
     /// many prompt tokens (`--prefix-cache-interval`, [`super::saved_states::save_points`]);
     /// 0: only at branch points and ends.
     pub prefix_cache_interval: usize,
+    /// `--kv-checkpoint-grid`: the periodic checkpoint grid's spacing in tokens (Strata's
+    /// `next_periodic_checkpoint`); 0 leaves `--prefix-cache-interval`'s uniform points alone.
+    pub checkpoint_grid: usize,
     /// With prefix caching on a model with sliding-window rings (Gemma 4): copies of rings
     /// kept in pinned host memory for the warm sequences ([`RingCheckpoints`]); `None`:
     /// [`ring_checkpoint_slots`]'s default.
@@ -1944,6 +1947,7 @@ impl LmConfig {
             kv_slot_stage_rows: KV_SLOT_STAGE_ROWS,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
+            checkpoint_grid: 0,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
@@ -7038,6 +7042,7 @@ impl LmEngine {
                 }
             }),
             kv_cool_idle: cfg.kv_cool_idle,
+            checkpoint_grid: cfg.checkpoint_grid,
             match_logged: 0,
             diag_tree: false,
             cool_passes: 0,
@@ -7655,6 +7660,8 @@ struct Worker {
     /// Whether a finished sequence saves its state past its reply ([`Self::save_end`]): prefix
     /// caching on, through the radix tree, with recurrent state.
     end_saves: bool,
+    /// [`LmConfig::checkpoint_grid`].
+    checkpoint_grid: usize,
     max_seqs: usize,
     /// [`LmConfig::prefill_slots`].
     prefill_slots: usize,
@@ -8331,7 +8338,32 @@ impl Worker {
             saves: if self.saved.is_empty() || stateless {
                 Vec::new()
             } else {
-                save_points(len, matched, resumed, KV_BLOCK, self.prefix_interval)
+                let mut pts = save_points(len, matched, resumed, KV_BLOCK, self.prefix_interval);
+                // Strata's periodic grid (borrow-list item ③): laid from the resume point, one
+                // checkpoint per crossed spacing, block-aligned because Legion's prefill steps on
+                // whole KV blocks (grid.rs's own note). Uniform points stay when the grid is off.
+                if self.checkpoint_grid > 0 {
+                    let every = self.checkpoint_grid as i64;
+                    let base = resumed as i64;
+                    let mut probe = base;
+                    while pts.len() < 256 {
+                        let Some(cp) =
+                            crate::engine::cooling::next_periodic_checkpoint(base, probe, every)
+                        else {
+                            break;
+                        };
+                        if cp >= len as i64 {
+                            break;
+                        }
+                        let at = (cp / KV_BLOCK as i64 * KV_BLOCK as i64) as usize;
+                        if !pts.iter().any(|&(q, _)| q == at) {
+                            pts.push((at, SaveKind::Spaced));
+                        }
+                        probe = cp + 1;
+                    }
+                    pts.sort_by_key(|&(at, _)| at);
+                }
+                pts
             },
             started: Instant::now(),
             bytes_at_start: self.exec.model_bytes(),
