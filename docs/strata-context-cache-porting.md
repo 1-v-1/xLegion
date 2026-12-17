@@ -387,6 +387,15 @@ scripts/kv_cooling_evidence.sh
    evict 后 `sink 3.4 GiB`、冷池 `3509/10240 MiB n 9`、块占用 46%→23%，与这套语义逐条对上。
    面板的冷却行自 `24c6422c` 起在 `--kv-cooling` 开着时**常显**（零值也显示），暂停的路径
    读作暂停、而不是缺席。
+6. **同类错误的排查结论（2026-12-17，round 61）**：「汇总量与它总结的结构漂移」这一类
+   （`ColdPool::put` 替换键时 `used` 重复记账）逐处查过：`get` / 淘汰循环 / `peek` 的
+   账目闭合；`ColdSsd::write` 的替换同时清旧索引与旧文件；`preemptions` 的写者在
+   `preempt.rs:260`（子模块里，按文件名 grep 会漏）；CoolingState 全部计数器的 mutator
+   现在都有同步点（两条 sink 路尾 + `cold_entry_for` + `cool_promote` + 构造期）；
+   `generated_tokens` 扣减 rejoin。**留案不改的三条语义**（是保留/策略，不是漂移）：
+   `match_prefix` 是纯探针不打 recency（消费路径最终都走 `get`，账目正确）；
+   `cool_promote` 的早退路径（无树/块不够/unpack 失败/分配中途见底）把冷副本留在池里
+   等 LRU 淘；L3 写是同步路径（Strata 的 `BackgroundWriter` 未移植）。
 
 ## 5. 关键设计决策与约束
 
