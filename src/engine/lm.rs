@@ -86,7 +86,8 @@ use super::{
 };
 use crate::chat_template::ChatTemplate;
 use crate::engine::cooling::{
-    BlockHeat, BlockLayer, ColdEntry, ColdPool, ColdSsd, Snapshot, TAIL_NONE, pack,
+    BlockHeat, BlockLayer, ColdEntry, ColdPool, ColdSsd, SPILL_CAP_BYTES, Snapshot, SpillCost,
+    TAIL_NONE, Write, pack,
 };
 use crate::gguf::GgufFile;
 use crate::kv::BlockId;
@@ -1368,6 +1369,8 @@ pub struct LmConfig {
     /// `--kv-cool-idle`: leaves the idle window sinks proactively per idle window (P2, figure 6
     /// ②); 0 turns the pass off.
     pub kv_cool_idle: u32,
+    /// `--kv-cold-ssd-cap-mib`: the L3 directory's byte cap; 0: Strata's ceiling.
+    pub kv_cold_ssd_cap_mib: u64,
     /// `--kv-cold-mib`: the cold pool's budget in MiB (P2).
     pub kv_cold_mib: u64,
     /// `--kv-cold-ssd`: directory for the cold pool's L3 (P2): entries the cold pool evicts
@@ -2035,6 +2038,7 @@ impl LmConfig {
             session_dir: None,
             kv_cooling: false,
             kv_cool_idle: 4,
+            kv_cold_ssd_cap_mib: 0,
             kv_cold_mib: 1024,
             kv_cold_ssd: None,
             switches: Default::default(),
@@ -7002,7 +7006,15 @@ impl LmEngine {
             session: SessionCapture::open(&cfg)?,
             cooling: cfg.kv_cooling.then(|| {
                 let ssd = match &cfg.kv_cold_ssd {
-                    Some(dir) => match ColdSsd::open(dir, session_identity(&cfg)) {
+                    Some(dir) => match ColdSsd::open(
+                        dir,
+                        session_identity(&cfg),
+                        if cfg.kv_cold_ssd_cap_mib > 0 {
+                            (cfg.kv_cold_ssd_cap_mib as u64) << 20
+                        } else {
+                            SPILL_CAP_BYTES
+                        },
+                    ) {
                         Ok(s) => Some(s),
                         Err(e) => {
                             tracing::warn!("--kv-cold-ssd {}: {e}", dir.display());
@@ -7020,6 +7032,8 @@ impl LmEngine {
                     ssd_written: 0,
                     promoted_tokens: 0,
                     proactive: 0,
+                    ssd_skipped: 0,
+                    cost: SpillCost::default(),
                     idle_pass_logged: false,
                 }
             }),
@@ -7588,6 +7602,10 @@ struct CoolingState {
     promoted_tokens: u64,
     /// Leaves sunk proactively by the idle window (`--kv-cool-idle`) since the worker started.
     proactive: u64,
+    /// L3 writes the cap or the cost check refused since the worker started.
+    ssd_skipped: u64,
+    /// Strata's spill cost model, fed by this engine's own write/read timings.
+    cost: SpillCost,
     /// Whether the first idle pass already said why it sank nothing.
     idle_pass_logged: bool,
 }
@@ -10935,14 +10953,14 @@ impl Worker {
             .and_then(|s| s.match_prefix(prompt))?;
         let promoted = {
             let pool = self.cooling.as_mut()?;
+            let started = std::time::Instant::now();
             let entry = pool.ssd.as_mut()?.read(&prefix)?;
+            let held = entry.blob.len() as u64;
+            pool.cost
+                .saw_read(held, started.elapsed().as_secs_f64() * 1e3);
             if let Some(out) = pool.cold.put(entry) {
                 pool.cold_evicted += out.blob.len() as u64;
-                if let Some(ssd) = pool.ssd.as_mut() {
-                    if ssd.write(&out).is_ok() {
-                        pool.ssd_written += 1;
-                    }
-                }
+                Self::l3_handoff(pool, &out);
             }
             pool.cold.match_prefix(prompt).cloned()
         };
@@ -10966,6 +10984,33 @@ impl Worker {
             stats.cool_pool_budget_bytes = c.cold.budget();
             stats.cool_pool_entries = c.cold.len() as u64;
             stats.cool_proactive_leaves = c.proactive;
+            stats.cool_ssd_skipped = c.ssd_skipped;
+            stats.cool_ssd_used_bytes = c.ssd.as_ref().map_or(0, |s| s.used());
+        }
+    }
+
+    /// L3 handoff shared by both sink paths: the cost check decides whether a round trip is
+    /// worth it, the budget's reservation decides whether the cap has room; whichever refuses
+    /// counts as skipped, a landed write feeds the cost model with its own timing.
+    fn l3_handoff(c: &mut CoolingState, out: &ColdEntry) {
+        let Some(ssd) = c.ssd.as_mut() else {
+            return;
+        };
+        let tokens = out.prefix.len() as i64;
+        let bytes = out.blob.len() as u64;
+        if !c.cost.worth(tokens, bytes) {
+            c.ssd_skipped += 1;
+            return;
+        }
+        let started = std::time::Instant::now();
+        match ssd.write(out) {
+            Ok(Write::Written(written)) => {
+                c.ssd_written += 1;
+                c.cost
+                    .saw_write(written, started.elapsed().as_secs_f64() * 1e3);
+            }
+            Ok(Write::Skipped) => c.ssd_skipped += 1,
+            Err(e) => tracing::warn!("--kv-cold-ssd write: {e}"),
         }
     }
 
@@ -11100,12 +11145,7 @@ impl Worker {
             tail_cells: TAIL_NONE,
         }) {
             c.cold_evicted += out.blob.len() as u64;
-            if let Some(ssd) = c.ssd.as_mut() {
-                match ssd.write(&out) {
-                    Ok(()) => c.ssd_written += 1,
-                    Err(e) => tracing::warn!("--kv-cold-ssd write: {e}"),
-                }
-            }
+            Self::l3_handoff(c, &out);
         }
         true
     }

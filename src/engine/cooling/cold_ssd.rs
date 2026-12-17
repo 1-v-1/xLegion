@@ -14,24 +14,48 @@
 
 use std::path::PathBuf;
 
-use super::{ColdEntry, SessionEntry, SessionIdentity, SessionReadLimits, SessionStore, TAIL_NONE};
+use super::{
+    ColdEntry, SessionEntry, SessionIdentity, SessionReadLimits, SessionStore, SpillBudget,
+    TAIL_NONE,
+};
 
 /// A directory of cold entries on disk, indexed by prefix.
 #[derive(Debug)]
 pub struct ColdSsd {
     store: SessionStore,
     identity: SessionIdentity,
-    /// `(key, prefix, path)`, in directory order.
-    index: Vec<(u64, Vec<u32>, PathBuf)>,
+    /// `(key, prefix, path, bytes on disk)`, in directory order.
+    index: Vec<(u64, Vec<u32>, PathBuf, u64)>,
+    /// What the tier holds and has promised (Strata's spill budget): every write reserves its
+    /// estimate first and the reservation counts until the write ends.
+    budget: SpillBudget,
 }
+
+/// One `write`'s outcome: the bytes that landed, or a refusal the cap made before any I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Write {
+    Written(u64),
+    Skipped,
+}
+
+/// Fixed overhead of the session wrapper around a blob (header, identity, entry framing).
+const HEADER_SLACK: u64 = 4096;
 
 impl ColdSsd {
     /// Opens `dir` and indexes what is already there: every file of this identity, by its
     /// first entry's prefix. A file that does not fail-closed is skipped with the store's
     /// own error, not fatal to the directory.
-    pub fn open(dir: impl Into<PathBuf>, identity: SessionIdentity) -> std::io::Result<Self> {
+    pub fn open(
+        dir: impl Into<PathBuf>,
+        identity: SessionIdentity,
+        cap_bytes: u64,
+    ) -> std::io::Result<Self> {
         let store = SessionStore::open(dir)?;
         let mut index = Vec::new();
+        let mut budget = SpillBudget {
+            cap: cap_bytes,
+            ..Default::default()
+        };
         for path in store.adopt(identity)? {
             let Ok(session) = store.read(&path, identity, SessionReadLimits::default()) else {
                 continue;
@@ -39,22 +63,50 @@ impl ColdSsd {
             let Some(first) = session.entries.first() else {
                 continue;
             };
-            index.push((super::cold_key(&first.prefix), first.prefix.clone(), path));
+            let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            budget.used += bytes;
+            index.push((
+                super::cold_key(&first.prefix),
+                first.prefix.clone(),
+                path,
+                bytes,
+            ));
         }
         Ok(Self {
             store,
             identity,
             index,
+            budget,
         })
+    }
+
+    /// What the tier holds, and what it has promised.
+    pub fn used(&self) -> u64 {
+        self.budget.used
+    }
+
+    pub fn reserved(&self) -> u64 {
+        self.budget.reserved
+    }
+
+    pub fn cap(&self) -> u64 {
+        self.budget.cap
     }
 
     /// Writes one cold entry under its prefix's key, replacing any earlier file of the same
     /// key (the pool evicts and re-sinks the same prefix over a long run).
-    pub fn write(&mut self, entry: &ColdEntry) -> std::io::Result<()> {
+    pub fn write(&mut self, entry: &ColdEntry) -> std::io::Result<Write> {
         let key = super::cold_key(&entry.prefix);
-        if let Some(pos) = self.index.iter().position(|(k, _, _)| *k == key) {
-            let (_, _, old) = self.index.remove(pos);
+        // A replace gives the old bytes back first: the entry leaving and the new one arriving
+        // are one accounting event, not two.
+        if let Some(pos) = self.index.iter().position(|(k, _, _, _)| *k == key) {
+            let (_, _, old, old_len) = self.index.remove(pos);
             let _ = self.store.remove(&old);
+            self.budget.drop(old_len);
+        }
+        let reserve = entry.blob.len() as u64 + HEADER_SLACK;
+        if !self.budget.reserve(reserve) {
+            return Ok(Write::Skipped);
         }
         let name = format!("cold-{key:016x}");
         self.store.write(
@@ -71,8 +123,16 @@ impl ColdSsd {
             }],
         )?;
         let path = self.store.root().join(format!("{name}.sess"));
-        self.index.push((key, entry.prefix.clone(), path));
-        Ok(())
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(reserve);
+        self.budget.finish(reserve, bytes);
+        if self.budget.over() {
+            // A file larger than its reservation: take it back so `used` never passes the cap.
+            let _ = self.store.remove(&path);
+            self.budget.drop(bytes);
+            return Ok(Write::Skipped);
+        }
+        self.index.push((key, entry.prefix.clone(), path, bytes));
+        Ok(Write::Written(bytes))
     }
 
     /// The longest indexed prefix of `prompt` — what a placement resumes from when the cold
@@ -80,17 +140,17 @@ impl ColdSsd {
     pub fn match_prefix(&self, prompt: &[u32]) -> Option<Vec<u32>> {
         self.index
             .iter()
-            .filter(|(_, prefix, _)| {
+            .filter(|(_, prefix, _, _)| {
                 prefix.len() <= prompt.len() && prefix.iter().zip(prompt).all(|(a, b)| a == b)
             })
-            .max_by_key(|(_, prefix, _)| prefix.len())
-            .map(|(_, prefix, _)| prefix.clone())
+            .max_by_key(|(_, prefix, _, _)| prefix.len())
+            .map(|(_, prefix, _, _)| prefix.clone())
     }
 
     /// Reads one indexed prefix back as a cold entry (the caller puts it into the cold pool).
     pub fn read(&mut self, prefix: &[u32]) -> Option<ColdEntry> {
         let key = super::cold_key(prefix);
-        let (_, indexed, path) = self.index.iter().find(|(k, _, _)| *k == key)?.clone();
+        let (_, indexed, path, _) = self.index.iter().find(|(k, _, _, _)| *k == key)?.clone();
         let session = self
             .store
             .read(&path, self.identity, SessionReadLimits::default())
@@ -138,7 +198,7 @@ mod tests {
             model: 1,
             config: 2,
         };
-        let mut ssd = ColdSsd::open(&dir, id).unwrap();
+        let mut ssd = ColdSsd::open(&dir, id, 1 << 30).unwrap();
         assert_eq!(ssd.len(), 0);
         let e = entry(7, &[1, 2, 3, 4]);
         ssd.write(&e).unwrap();
@@ -153,7 +213,7 @@ mod tests {
         assert_eq!(got.blob, e.blob);
         assert_eq!(got.tail_cells, TAIL_NONE);
         // a reopened store re-indexes what is on disk
-        let again = ColdSsd::open(&dir, id).unwrap();
+        let again = ColdSsd::open(&dir, id, 1 << 30).unwrap();
         assert_eq!(again.len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -165,7 +225,7 @@ mod tests {
             model: 1,
             config: 2,
         };
-        let mut ssd = ColdSsd::open(&dir, id).unwrap();
+        let mut ssd = ColdSsd::open(&dir, id, 1 << 30).unwrap();
         ssd.write(&entry(1, &[1, 2])).unwrap();
         ssd.write(&entry(2, &[1, 2])).unwrap();
         assert_eq!(ssd.len(), 1, "the same prefix replaces, not stacks");
@@ -179,6 +239,42 @@ mod tests {
     }
 
     #[test]
+    fn the_cap_gates_writes_and_a_replace_returns_the_old_bytes() {
+        let dir = temp("cap");
+        let id = SessionIdentity {
+            model: 1,
+            config: 2,
+        };
+        let mut ssd = ColdSsd::open(&dir, id, 200_000).unwrap();
+        let mk = |n: u32, len: usize| ColdEntry {
+            prefix: vec![n],
+            blocks: vec![9],
+            blob: vec![n as u8; len],
+            tail_cells: TAIL_NONE,
+        };
+        assert!(matches!(
+            ssd.write(&mk(1, 100_000)).unwrap(),
+            Write::Written(_)
+        ));
+        let held = ssd.used();
+        assert!(held > 100_000, "the wrapper overhead counts: {held}");
+        // a second prefix that would pass the cap is refused before any I/O
+        assert_eq!(ssd.write(&mk(2, 150_000)).unwrap(), Write::Skipped);
+        assert_eq!(ssd.used(), held);
+        // a replace gives the old bytes back: only the new file is held afterwards
+        assert!(matches!(
+            ssd.write(&mk(1, 120_000)).unwrap(),
+            Write::Written(_)
+        ));
+        assert!(
+            ssd.used() >= 120_000 && ssd.used() <= 200_000,
+            "{}",
+            ssd.used()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_pool_eviction_reaches_the_ssd_and_comes_back() {
         let dir = temp("cross");
         let id = SessionIdentity {
@@ -187,7 +283,7 @@ mod tests {
         };
         // a two-entry cold pool: putting a third evicts the least recently used one
         let mut pool = super::super::ColdPool::new(2 * 32);
-        let mut ssd = ColdSsd::open(&dir, id).unwrap();
+        let mut ssd = ColdSsd::open(&dir, id, 1 << 30).unwrap();
         let mk = |n: u32, fill: u8| super::super::ColdEntry {
             prefix: vec![n],
             blocks: vec![9],
@@ -216,7 +312,7 @@ mod tests {
             model: 1,
             config: 2,
         };
-        let mut ssd = ColdSsd::open(&dir, id).unwrap();
+        let mut ssd = ColdSsd::open(&dir, id, 1 << 30).unwrap();
         ssd.write(&entry(1, &[1, 2])).unwrap();
         let other = ColdSsd::open(
             &dir,
@@ -224,6 +320,7 @@ mod tests {
                 model: 1,
                 config: 3,
             },
+            1 << 30,
         )
         .unwrap();
         assert_eq!(other.len(), 0);

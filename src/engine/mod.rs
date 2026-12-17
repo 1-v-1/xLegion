@@ -379,6 +379,10 @@ pub struct EngineStats {
     pub cool_pool_entries: u64,
     /// Leaves the idle window sank proactively (`--kv-cool-idle`).
     pub cool_proactive_leaves: u64,
+    /// L3 writes the cap or the cost check refused (`--kv-cold-ssd`).
+    pub cool_ssd_skipped: u64,
+    /// Bytes the L3 directory holds now (`--kv-cold-ssd`).
+    pub cool_ssd_used_bytes: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.

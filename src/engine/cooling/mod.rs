@@ -43,6 +43,7 @@ pub use boundary::message_checkpoint_boundary;
 pub use cold_pool::prefix_key as cold_key;
 pub use cold_pool::{ColdEntry, ColdPool};
 pub use cold_ssd::ColdSsd;
+pub use cold_ssd::Write;
 pub use grid::next_periodic_checkpoint;
 pub use heat::BlockHeat;
 pub use ram_gate::{
@@ -52,6 +53,7 @@ pub use session::{
     Session, SessionEntry, SessionIdentity, SessionReadLimits, SessionStore, TAIL_NONE, fingerprint,
 };
 pub use snapshot::{BlockLayer, LayerBytes, Snapshot, SnapshotLimits, StatePart, pack, unpack};
+pub use spill::SPILL_CAP_BYTES;
 pub use spill::{SpillBudget, SpillCost, spill_default_budget};
 pub use victims::{
     RESTORE_FIRST_USE_MIB, eviction_victim, restore_fits, rewind_keep, spread_victim,

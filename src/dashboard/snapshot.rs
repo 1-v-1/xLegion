@@ -100,6 +100,10 @@ pub struct EngineSnap {
     pub cool_pool_entries: u64,
     #[serde(default)]
     pub cool_proactive_leaves: u64,
+    #[serde(default)]
+    pub cool_ssd_skipped: u64,
+    #[serde(default)]
+    pub cool_ssd_used_bytes: u64,
     /// Sequences preempted for KV blocks since start.
     #[serde(default)]
     pub preemptions: u64,

@@ -393,6 +393,8 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         cool_pool_budget_bytes: s.cool_pool_budget_bytes,
         cool_pool_entries: s.cool_pool_entries,
         cool_proactive_leaves: s.cool_proactive_leaves,
+        cool_ssd_skipped: s.cool_ssd_skipped,
+        cool_ssd_used_bytes: s.cool_ssd_used_bytes,
         preemptions: s.preemptions,
         expert_cache_hits: s.expert_cache_hits,
         expert_cache_misses: s.expert_cache_misses,

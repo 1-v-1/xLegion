@@ -81,6 +81,8 @@ pub struct Metrics {
     cool_pool_bytes: Gauge,
     cool_pool_entries: Gauge,
     cool_proactive_leaves: Gauge,
+    cool_ssd_skipped: Gauge,
+    cool_ssd_used_bytes: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
@@ -226,6 +228,16 @@ impl Metrics {
             &mut registry,
             "legion_engine_cool_proactive_leaves",
             "Leaves the idle window sank proactively (--kv-cool-idle) since start",
+        );
+        let cool_ssd_skipped = gauge(
+            &mut registry,
+            "legion_engine_cool_ssd_skipped",
+            "L3 writes the cap or the cost check refused (--kv-cold-ssd) since start",
+        );
+        let cool_ssd_used_bytes = gauge(
+            &mut registry,
+            "legion_engine_cool_ssd_used_bytes",
+            "Bytes the L3 directory holds now (--kv-cold-ssd)",
         );
         let kv_preemptions = gauge(
             &mut registry,
@@ -376,6 +388,8 @@ impl Metrics {
             cool_pool_bytes,
             cool_pool_entries,
             cool_proactive_leaves,
+            cool_ssd_skipped,
+            cool_ssd_used_bytes,
             kv_preemptions,
             spec_draft_tokens,
             spec_accepted_tokens,
@@ -463,6 +477,9 @@ impl Metrics {
         self.cool_pool_entries.set(stats.cool_pool_entries as i64);
         self.cool_proactive_leaves
             .set(stats.cool_proactive_leaves as i64);
+        self.cool_ssd_skipped.set(stats.cool_ssd_skipped as i64);
+        self.cool_ssd_used_bytes
+            .set(stats.cool_ssd_used_bytes as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;
