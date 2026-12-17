@@ -11434,8 +11434,23 @@ impl Worker {
         }
         let mut sunk = 0u64;
         for (_, prefix, blocks) in ranked.into_iter().take(max_leaves as usize) {
-            if self.sink_leaf(prefix, blocks) {
+            if self.sink_leaf(prefix.clone(), blocks) {
                 sunk += 1;
+                // The copy exists as of this instant, so the tree edge may go with it: an idle
+                // box should converge to "only un-copied edges in the pool". This is Strata's
+                // park-time free applied at the idle window instead of at a save, which is what
+                // makes an idle pool fall without waiting for a next session's save.
+                let freed = {
+                    let Some(radix) = self.radix.as_mut() else {
+                        break;
+                    };
+                    radix.drop_prefix_leaf(&mut self.pool, &prefix)
+                };
+                if freed > 0
+                    && let Some(c) = self.cooling.as_mut()
+                {
+                    c.compact_dropped_blocks += freed as u64;
+                }
             }
         }
         if sunk > 0
