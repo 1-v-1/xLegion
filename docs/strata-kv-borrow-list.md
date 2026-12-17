@@ -233,6 +233,24 @@
 
 本轮通读了：`Strata/engine/include/strata/core/`（window_evict、kv_grow_rules、page_cache_drop、shared_kv_pool/plan、slot_kv_vmm、kv_lazy、spill_gate、park_pool_policy、auto_cache、uma_cache、resident_ram_copy、stream_watch、foresight_swap、pinned_ring、ssd_stream_scheduler、conversation_* 全部、conv_cache、session_save_reclaim、ink_kv_*）、`kernels/`（kv_stream、window_limits、window_start）、`prefill/`（kva、kva_floor、routed_stream、stream_floor_rule）、`program/`（draft_kv_plan）、`spec/window_rule.hpp`；`docs/`（DETAILS.md 的 Memory modes/KV cache/Low-RAM/file tier/Reading the tiers/Conversation cache/Session files/慢链路拷贝表/Inkling 会话目录各节、KVA.md、KV_PREFETCH.md、PROMPT_CACHE_TAIL.md、MESSAGE_BOUNDARY_CACHE.md、VRAM_ELASTIC.md、BATCHING.md 引用行）；`terminal/serve/`（prometheus.py 全部指标定义、server.py 的 RESUME/conversation_cache/metrics/cached_tokens 各点）。VRAM_ELASTIC.md 主体是专家 cache 分段弹性（`--vram-elastic`），与 KV 的交点只有「`--vram-elastic` 与 `--kv-grow` 互斥」一条（`VRAM_ELASTIC.md` 末节），已并入 A6 判断。未逐行读：`engine/metal/**`（Metal 后端）、`q4lite`/`ling32`/`inkling2` 的模型专用目录、`split/` 多卡工具链——判定依据是头部注释与文档，若其中藏有通用 KV 机制属漏检风险（标**存疑**级别）。
 
+## 状态板（2026-12-17，轮 1–10 收口时）
+
+| 项 | 状态 | 提交 | 余量 / 留案 |
+|---|---|---|---|
+| ① SpillCost/SpillBudget/L3 帽 | 全落地 | `ac253a18` `5027517a` | 无 |
+| ② 观测补齐 | 全落地 | `f7e07ea6` | 无 |
+| ③ P0 接线包 | 前半落地 | `9d994f8d` | 消息边界/saved-chain 级联/restore_fits 三条数据模型留案 |
+| ④ BackgroundWriter | 全落地 | `b44d6086` | 无 |
+| ⑤ 会话准入三小件 | 全落地 | `9a1a6249` | 无 |
+| ⑥ KV prefetch | 活半落地 | `1e26030e` | 跨层逐层重叠等 CUDA per-node hook（blind `.cu`） |
+| ⑦ 异步 capture 族 | 活半落地 | `1da47f77` | SavedStates 槽位异步化（`CKPT_POOL`/`PARK_ASYNC` 全形）未做 |
+| 自查修 | 三笔 | `dbd1ba96` `c5c205f4` + 轮 8 前一笔 | capture_fallback 语义、last_captured 有界 |
+
+**验收欠账（全在 6×V100 机上）**：`scripts/kv_cooling_evidence.sh` 四条（unit / parity /
+ab / session）+ bench 判据三条（cold 跨轮持平、`(pre)` 随真活爬、A/B 不劣于 99.58/3089）。
+Mac 侧口径每轮都在：整 crate 停 25 个 Linux-only 基线错且新/触文件零命中 + cooling 树
+standalone 全过 + `rustfmt --check` 干净。
+
 ## 接线状态（2026-12-17，目标 goal-ca67fc14 轮 1–3）
 
 - **① 完成**（`ac253a18` + `5027517a`）：`ColdSsd` 的 cap/预占/结算 + `Write::Skipped`；`l3_handoff`（成本判定 + 预算判定 + `saw_write`/`saw_read` 自喂速度）；`--kv-cold-ssd-cap-mib`；`cool_ssd_skipped`/`cool_ssd_used_bytes` 两个 gauge。
