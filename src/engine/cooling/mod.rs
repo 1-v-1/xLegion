@@ -33,6 +33,7 @@ pub mod cold_pool;
 pub mod cold_ssd;
 pub mod grid;
 pub mod heat;
+pub mod kv_prefetch;
 pub mod ram_gate;
 pub mod session;
 pub mod snapshot;
@@ -47,6 +48,7 @@ pub use cold_ssd::ColdSsd;
 pub use cold_ssd::Write;
 pub use grid::next_periodic_checkpoint;
 pub use heat::BlockHeat;
+pub use kv_prefetch::PrefetchQueue;
 pub use ram_gate::{
     EvictForRam, auto_conversation_cache_mib, conversation_memory_admit, evict_for_ram,
 };

@@ -93,6 +93,9 @@ pub struct Metrics {
     promote_rewind_dropped: Gauge,
     session_reclaim_tries: Gauge,
     session_reclaim_bytes: Gauge,
+    prefetch_issued: Gauge,
+    prefetch_joined: Gauge,
+    prefetch_refused: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
@@ -299,6 +302,21 @@ impl Metrics {
             "legion_engine_session_reclaim_bytes",
             "Bytes B10 reclaim freed (--session-dir)",
         );
+        let prefetch_issued = gauge(
+            &mut registry,
+            "legion_engine_prefetch_issued",
+            "Blocks the prefetch queue was offered (--kv-prefetch)",
+        );
+        let prefetch_joined = gauge(
+            &mut registry,
+            "legion_engine_prefetch_joined",
+            "Blocks the prefetch queue reader drained (--kv-prefetch)",
+        );
+        let prefetch_refused = gauge(
+            &mut registry,
+            "legion_engine_prefetch_refused",
+            "Placements the prefetch depth cap refused (--kv-prefetch)",
+        );
         let kv_preemptions = gauge(
             &mut registry,
             "legion_engine_kv_preemptions",
@@ -460,6 +478,9 @@ impl Metrics {
             promote_rewind_dropped,
             session_reclaim_tries,
             session_reclaim_bytes,
+            prefetch_issued,
+            prefetch_joined,
+            prefetch_refused,
             kv_preemptions,
             spec_draft_tokens,
             spec_accepted_tokens,
@@ -567,6 +588,9 @@ impl Metrics {
             .set(stats.session_reclaim_tries as i64);
         self.session_reclaim_bytes
             .set(stats.session_reclaim_bytes as i64);
+        self.prefetch_issued.set(stats.prefetch_issued as i64);
+        self.prefetch_joined.set(stats.prefetch_joined as i64);
+        self.prefetch_refused.set(stats.prefetch_refused as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;

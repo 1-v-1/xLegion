@@ -120,6 +120,12 @@ pub struct EngineSnap {
     pub session_reclaim_tries: u64,
     #[serde(default)]
     pub session_reclaim_bytes: u64,
+    #[serde(default)]
+    pub prefetch_issued: u64,
+    #[serde(default)]
+    pub prefetch_joined: u64,
+    #[serde(default)]
+    pub prefetch_refused: u64,
     /// Sequences preempted for KV blocks since start.
     #[serde(default)]
     pub preemptions: u64,

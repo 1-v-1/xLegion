@@ -417,6 +417,12 @@ pub struct EngineStats {
     pub session_reclaim_tries: u64,
     /// Bytes B10's reclaim freed.
     pub session_reclaim_bytes: u64,
+    /// Blocks the prefetch queue was offered (`--kv-prefetch`).
+    pub prefetch_issued: u64,
+    /// Blocks the prefetch queue's reader drained (`--kv-prefetch`).
+    pub prefetch_joined: u64,
+    /// Placements the depth cap refused (`--kv-prefetch`).
+    pub prefetch_refused: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.

@@ -1404,6 +1404,10 @@ pub struct LmConfig {
     pub session_park_gain: usize,
     /// `--session-phase-limit-ms`: B11's bounded write report; 0 = off.
     pub session_phase_limit_ms: u64,
+    /// `--kv-prefetch`: cold and session promotes hand their blocks through the prefetch queue
+    /// (borrow-list item ⑥'s live half); on by default, and a pass-through while the
+    /// cross-layer form waits for the CUDA hook.
+    pub kv_prefetch: bool,
     /// With prefix caching on a model with sliding-window rings (Gemma 4): copies of rings
     /// kept in pinned host memory for the warm sequences ([`RingCheckpoints`]); `None`:
     /// [`ring_checkpoint_slots`]'s default.
@@ -1961,6 +1965,7 @@ impl LmConfig {
             session_min_tokens: 0,
             session_park_gain: 0,
             session_phase_limit_ms: 0,
+            kv_prefetch: true,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
@@ -7070,6 +7075,7 @@ impl LmEngine {
                     ssd_async: 0,
                     ssd_fallback: 0,
                     ssd_queue: ssd_writer::Queue::default(),
+                    prefetch: crate::engine::cooling::PrefetchQueue::default(),
                     cost: SpillCost::default(),
                     idle_pass_logged: false,
                 }
@@ -7084,6 +7090,7 @@ impl LmEngine {
             promote_rewind_dropped: 0,
             session_reclaim_tries: 0,
             session_reclaim_bytes: 0,
+            kv_prefetch: cfg.kv_prefetch,
             match_logged: 0,
             diag_tree: false,
             cool_passes: 0,
@@ -7658,6 +7665,8 @@ struct CoolingState {
     ssd_tx: Option<std::sync::mpsc::SyncSender<ssd_writer::Pending>>,
     ssd_rx: Option<std::sync::mpsc::Receiver<ssd_writer::Ack>>,
     ssd_queue: ssd_writer::Queue,
+    /// The prefetch queue (item ⑥): promotes issue, the reader drains.
+    prefetch: crate::engine::cooling::PrefetchQueue,
     /// Strata's spill cost model, fed by this engine's own write/read timings.
     cost: SpillCost,
     /// Whether the first idle pass already said why it sank nothing.
@@ -7720,6 +7729,8 @@ struct Worker {
     promote_rewind_dropped: u64,
     session_reclaim_tries: u64,
     session_reclaim_bytes: u64,
+    /// [`LmConfig::kv_prefetch`].
+    kv_prefetch: bool,
     max_seqs: usize,
     /// [`LmConfig::prefill_slots`].
     prefill_slots: usize,
@@ -11115,6 +11126,9 @@ impl Worker {
             stats.promote_rewind_dropped = self.promote_rewind_dropped;
             stats.session_reclaim_tries = self.session_reclaim_tries;
             stats.session_reclaim_bytes = self.session_reclaim_bytes;
+            stats.prefetch_issued = c.prefetch.issued();
+            stats.prefetch_joined = c.prefetch.joined();
+            stats.prefetch_refused = c.prefetch.refused();
         }
     }
 
@@ -11204,18 +11218,38 @@ impl Worker {
             }
             return;
         }
-        for (i, bl) in snap.layers.iter().enumerate() {
-            // The L3 round trip does not carry the capture order (the packed layers do, in
-            // order); fall back to position when the entry arrived without block ids.
-            let pos = if entry.blocks.is_empty() {
-                i
-            } else {
-                let Some(p) = entry.blocks.iter().position(|&o| o == bl.block) else {
-                    continue;
+        // Item ⑥'s live half: the blocks go through the prefetch queue on their way in, so the
+        // counters move and the cross-layer form has a reader to hook once the CUDA side can
+        // issue ahead. Off, the same loop runs over the ids directly.
+        let batches: Vec<Vec<u32>> = if self.kv_prefetch {
+            match self.cooling.as_mut() {
+                Some(c) => {
+                    c.prefetch.issue(new_ids.iter().map(|b| b.0).collect());
+                    let mut v = Vec::new();
+                    while let Some(b) = c.prefetch.take() {
+                        v.push(b);
+                    }
+                    v
+                }
+                None => vec![new_ids.iter().map(|b| b.0).collect()],
+            }
+        } else {
+            vec![new_ids.iter().map(|b| b.0).collect()]
+        };
+        for blocks in batches {
+            for (i, bl) in snap.layers.iter().enumerate() {
+                // The L3 round trip does not carry the capture order (the packed layers do, in
+                // order); fall back to position when the entry arrived without block ids.
+                let pos = if entry.blocks.is_empty() {
+                    i
+                } else {
+                    let Some(p) = entry.blocks.iter().position(|&o| o == bl.block) else {
+                        continue;
+                    };
+                    p
                 };
-                p
-            };
-            self.exec.import_kv_block(new_ids[pos].0, &bl.parts);
+                self.exec.import_kv_block(blocks[pos], &bl.parts);
+            }
         }
         self.radix
             .as_mut()
