@@ -1464,8 +1464,9 @@ pub fn kv_lines(h: &Header, e: &EngineSnap) -> Vec<String> {
             e.cool_ssd_async
         ));
         lines.push(format!(
-            "promo {}  cold {}/{} MiB  n {}",
+            "promo {} drop {}  cold {}/{} MiB  n {}",
             tokens(e.cool_promoted_tokens),
+            e.promote_rewind_dropped,
             e.cool_pool_bytes >> 20,
             e.cool_pool_budget_bytes >> 20,
             e.cool_pool_entries

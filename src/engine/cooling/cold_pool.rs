@@ -127,6 +127,23 @@ impl ColdPool {
     /// The entry whose prefix is the longest prefix of `prompt` — what a placement resumes
     /// from after a prefix cooled out of the radix tree. Ties keep the first entry in key
     /// order, deterministically.
+    /// The longest token prefix shared by any held entry and `prompt` — the diagnostic's
+    /// "a cold copy could have served part of this prompt" measure. Bounded by the entry
+    /// count and the prompt length, and called only by the one-shot diagnostic.
+    pub fn longest_prefix_sharing(&self, prompt: &[u32]) -> usize {
+        self.entries
+            .values()
+            .map(|e| {
+                e.prefix
+                    .iter()
+                    .zip(prompt)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn match_prefix(&self, prompt: &[u32]) -> Option<&ColdEntry> {
         self.entries
             .values()

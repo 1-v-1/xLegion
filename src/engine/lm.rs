@@ -7111,6 +7111,7 @@ impl LmEngine {
             session_async: cfg.session_async,
             kv_compact_save: cfg.kv_compact_save,
             match_logged: 0,
+            cold_miss_logged: 0,
             diag_tree: false,
             cool_passes: 0,
             tokenizer: tokenizer.clone(),
@@ -7738,6 +7739,8 @@ struct Worker {
     /// One-shot diagnostics for the cooling path's three questions: does the tree ever get
     /// entries, does a match ever hit, does an evict-time pass ever find victims.
     match_logged: u32,
+    /// How many times the cold-miss diagnostic has fired.
+    cold_miss_logged: u32,
     diag_tree: bool,
     cool_passes: u32,
     /// Whether a finished sequence saves its state past its reply ([`Self::save_end`]): prefix
@@ -8537,6 +8540,24 @@ impl Worker {
                 );
             }
             matched = m.num_tokens as usize;
+            // One-shot diagnostic for the "hits but nothing promotes" reading: the tree's
+            // match stopped short while a cold copy shares the head — say so, with lengths,
+            // instead of leaving promo=0 unexplained.
+            if matched == 0 && self.cold_miss_logged < 3 {
+                let shares = self
+                    .cooling
+                    .as_ref()
+                    .map_or(0, |c| c.cold.longest_prefix_sharing(prompt));
+                if shares > 0 {
+                    self.cold_miss_logged += 1;
+                    tracing::info!(
+                        matched = 0,
+                        cold_shares = shares,
+                        prompt = len,
+                        "cooling diag: tree matched nothing while a cold copy shares the head —                          the copy is longer than the tree's match or the tree holds none of it"
+                    );
+                }
+            }
             let found = if stateless {
                 let n = matched.min(len - 1) / KV_BLOCK * KV_BLOCK;
                 (n > 0).then_some((None, n, None))
