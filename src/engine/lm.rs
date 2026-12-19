@@ -6209,7 +6209,11 @@ impl LmEngine {
                 // on the box — with every miss crossing the link and nothing resident.
                 let wanted = slot_give;
                 slot_give = wanted.min(hbm_blocks / 2);
-                if slot_give < wanted {
+                // With the region on the pool keeps no device span at all (the hbm=0 line
+                // above), so there is nothing to cap: the give-up is zero by construction and
+                // the cap line would describe a constraint that no longer binds (docs §12
+                // item 5: "no cap under hbm=0").
+                if slot_give < wanted && hbm_blocks > 0 {
                     tracing::info!(
                         slot_give,
                         wanted,
