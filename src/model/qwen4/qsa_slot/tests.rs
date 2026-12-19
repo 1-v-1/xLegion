@@ -445,9 +445,12 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
     );
     let (kd0, vd0) = pool_data(nb);
     let (kd1, vd1) = pool_data(nb);
-    for (k, v, sel, tab) in [(k0, v0, sel0, tab0), (k1, v1, sel1, tab1)] {
-        k.set_f32(&kd0);
-        v.set_f32(&vd0);
+    for (k, v, sel, tab, kd, vd) in [
+        (k0, v0, sel0, tab0, &kd0, &vd0),
+        (k1, v1, sel1, tab1, &kd1, &vd1),
+    ] {
+        k.set_f32(kd);
+        v.set_f32(vd);
         sel.set_i32(
             &if unsafe { (*tab.raw()).data as i64 == (*sel0.raw()).data as i64 } {
                 [1, 66, -1, -1, -1]
