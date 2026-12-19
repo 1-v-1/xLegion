@@ -161,7 +161,10 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
         // chain enters the body vectors intact (the body recomputes its chain head from
         // memory either way).
         if (threadIdx.x == 0) {
-            for (int i = 0; i < std::min(head, count); ++i) {
+            // No std::min in device code: nvcc rejects constexpr host functions there
+            // without --expt-relaxed-constexpr, and a ternary is the same three tokens.
+            const int lim = head < count ? head : count;
+            for (int i = 0; i < lim; ++i) {
                 const int raw = qi[i];
                 if (raw < 0) {
                     prev_b = -2;
