@@ -39,7 +39,6 @@ struct legion_qsa_slot_resolve {
     int32_t *ctl;           // [0] epoch [1] hand [2] misses [3] overflow; u64 misses/lookups/
                             // calls/stale/evicted at [4]/[6]/[8]/[10]/[12]
     int32_t *slot_of_block; // [n_blocks]  block -> slot + 1, 0 not resident, CLAIMED mid-resolve
-    int32_t *blk_dirty;     // [n_blocks]  the write-through dirty bit (docs §4.7-3)
     int32_t *slot_block;    // [n_slots]   slot -> block + 1, 0 free
     int32_t *slot_stamp;    // [n_slots]   the resolve epoch that last used the slot
     int32_t *slot_ref;      // [n_slots]   the clock's reference bit
@@ -98,7 +97,7 @@ __device__ int slot_block_scan(int v, int *warp_sums, int &total) {
 }
 
 __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
-    __shared__ int s_nmiss, s_lookups, s_cut, s_stale, s_evicted;
+    __shared__ int s_nmiss, s_lookups, s_cut, s_evicted;
     __shared__ int warp_sums[32];
     if (p.clear) {
         // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies nobody
@@ -112,7 +111,6 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
     if (threadIdx.x == 0) {
         s_nmiss = 0;
         s_lookups = 0;
-        s_stale = 0;
         s_evicted = 0;
     }
     __syncthreads();
@@ -134,7 +132,7 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
             const int sl_raw = p.slot_of_block[b];
             if (sl_raw >= 1 && sl_raw <= p.n_slots) {
                 const int sl = sl_raw - 1;
-                if (p.slot_block[sl] == b + 1 && p.blk_dirty[b] == 0) {
+                if (p.slot_block[sl] == b + 1) {
                     p.slot_stamp[sl] = epoch;
                     p.slot_ref[sl] = 1;
                 } else if (atomicCAS(&p.slot_of_block[b], sl_raw, 0) == sl_raw) {
@@ -144,7 +142,6 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
                     // every cell, so a reuse under the same number reads only this life's data.
                     // The CAS on the read value keeps two threads of one call (a verify step's
                     // rows sharing a block) from claiming it twice.
-                    atomicAdd(&s_stale, 1);
                     p.slot_block[sl] = 0;
                     if (atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
                         p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
@@ -206,7 +203,6 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
         p.slot_ref[sl] = 1;
         p.slot_gen[sl] += 1;
         p.slot_of_block[b] = sl + 1;
-        p.blk_dirty[b] = 0;  // the slot holds every cell of this load now
     }
     if (threadIdx.x == 0) {
         p.ctl[0] = epoch;
@@ -218,7 +214,6 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
         c[0] += (unsigned long long) placed;   // misses (loads)
         c[1] += (unsigned long long) s_lookups;
         c[2] += 1ull;                          // calls
-        c[3] += (unsigned long long) s_stale;  // the read-side heal's reloads
         c[4] += (unsigned long long) s_evicted; // the slots the loads took over
     }
 }
@@ -307,7 +302,6 @@ __device__ __forceinline__ legion_qsa_slot_resolve group_struct(
     legion_qsa_slot_resolve q{};
     q.ctl = map + 2 * nb + 4 * ns;
     q.slot_of_block = map;
-    q.blk_dirty = map + nb;
     q.slot_block = map + 2 * nb;
     q.slot_stamp = map + 2 * nb + ns;
     q.slot_ref = map + 2 * nb + 2 * ns;
@@ -452,6 +446,134 @@ int32_t legion_qsa_slot_mirror_launch(const legion_qsa_slot_mirror *p, cudaStrea
     return cudaGetLastError();
 }
 
+// The fused write-through (docs §10 item 5): one launch writes the step's rows to the pool
+// and, quantized once, to the resident blocks' slot rows — the writer knows the residency,
+// so the slots are fresh at write time and the map's dirty bit (and with it the read-side
+// heal) retires. Non-resident cells land in the pad row, as the mirror did.
+struct legion_qsa_slot_append {
+    const char *k; // the step's K rows
+    const char *v; // the step's V rows (== k when K-only)
+    const int32_t *cells; // [n] the step's cell ids
+    const int32_t *map;   // the layer's residency map base
+    char *pk;             // the pool's K tensor
+    char *pv;             // the pool's V tensor (== pk when K-only)
+    char *sk;             // the K slot tensor
+    char *sv;             // the V slot tensor (== sk when K-only)
+    int n_blocks;
+    int n_slots;
+    int row;       // values per cell row
+    int k_type;    // ggml type of the sources (F32 or F16)
+    int n;         // cells
+    int row_bytes; // bytes per row in the caches (pool and slots alike)
+};
+
+__global__ void append_kernel(legion_qsa_slot_append p) {
+    const int c = (int) blockIdx.x;
+    if (c >= p.n)
+        return;
+    const int cell = p.cells[c];
+    const int b = cell / BLK;
+    const int sl = p.map[b];
+    const int off = cell % BLK;
+    const int64_t slot_row =
+        (sl >= 1 && sl <= p.n_slots) ? (int64_t) (sl - 1) * BLK + off : (int64_t) p.n_slots * BLK;
+    const int vals = p.row;
+    const bool f32src = p.k_type == 30;
+    const int64_t src = (int64_t) c * vals * (f32src ? 4 : 2);
+    const char *pk = p.pk + (int64_t) cell * p.row_bytes;
+    const char *sk = p.sk + slot_row * p.row_bytes;
+    const bool q8 = p.row_bytes == (vals / 32) * 34;
+    if (q8) {
+        const int nq = vals / 32;
+        for (int g = (int) threadIdx.x >> 5; g < nq; g += (int) blockDim.x >> 5) {
+            const int lane = (int) threadIdx.x & 31;
+            const float kv = f32src
+                ? ((const float *) (p.k + src))[g * 32 + lane]
+                : __half2float(((const unsigned short *) (p.k + src))[g * 32 + lane]);
+            const float vv = p.v == p.k
+                ? kv
+                : (f32src
+                    ? ((const float *) (p.v + src))[g * 32 + lane]
+                    : __half2float(((const unsigned short *) (p.v + src))[g * 32 + lane]));
+            // K and V quantize separately, row for row — ggml's set_rows runs from_float
+            // once per row, and the parity test holds the fused writer to exactly that.
+            float amax_k = fabsf(kv);
+            for (int o = 16; o > 0; o >>= 1)
+                amax_k = fmaxf(amax_k, __shfl_xor_sync(0xffffffffu, amax_k, o));
+            const float d_k = amax_k / 127.0f;
+            const float id_k = d_k ? 1.0f / d_k : 0.0f;
+            const unsigned short h = __half_as_ushort(__float2half(d_k));
+            const char qs = (char) roundf(kv * id_k);
+            const float amax_v = p.v == p.k ? amax_k : fabsf(vv);
+            float amax_r = amax_v;
+            for (int o = 16; o > 0; o >>= 1)
+                amax_r = fmaxf(amax_r, __shfl_xor_sync(0xffffffffu, amax_r, o));
+            const float d_v = amax_r / 127.0f;
+            const float id_v = d_v ? 1.0f / d_v : 0.0f;
+            const unsigned short hv = p.v == p.k ? h : __half_as_ushort(__float2half(d_v));
+            const char vs = p.v == p.k ? qs : (char) roundf(vv * id_v);
+            pk[g * 34] = (char) (h & 0xff);
+            pk[g * 34 + 1] = (char) (h >> 8);
+            pk[g * 34 + 2 + lane] = qs;
+            sk[g * 34] = (char) (h & 0xff);
+            sk[g * 34 + 1] = (char) (h >> 8);
+            sk[g * 34 + 2 + lane] = qs;
+            if (p.sv != p.sk) {
+                p.pv[g * 34] = (char) (hv & 0xff);
+                p.pv[g * 34 + 1] = (char) (hv >> 8);
+                p.pv[g * 34 + 2 + lane] = vs;
+                p.sv[g * 34] = (char) (hv & 0xff);
+                p.sv[g * 34 + 1] = (char) (hv >> 8);
+                p.sv[g * 34 + 2 + lane] = vs;
+            }
+        }
+    } else if p.row_bytes == vals * 2 {
+        for (int i = (int) threadIdx.x; i < vals; i += (int) blockDim.x) {
+            const float kv = f32src
+                ? ((const float *) (p.k + src))[i]
+                : __half2float(((const unsigned short *) (p.k + src))[i]);
+            const unsigned short h = __half_as_ushort(__float2half(kv));
+            pk[i * 2] = (char) (h & 0xff);
+            pk[i * 2 + 1] = (char) (h >> 8);
+            sk[i * 2] = (char) (h & 0xff);
+            sk[i * 2 + 1] = (char) (h >> 8);
+            if (p.sv != p.sk) {
+                const float vv = f32src
+                    ? ((const float *) (p.v + src))[i]
+                    : __half2float(((const unsigned short *) (p.v + src))[i]);
+                const unsigned short hv = __half_as_ushort(__float2half(vv));
+                p.pv[i * 2] = (char) (hv & 0xff);
+                p.pv[i * 2 + 1] = (char) (hv >> 8);
+                p.sv[i * 2] = (char) (hv & 0xff);
+                p.sv[i * 2 + 1] = (char) (hv >> 8);
+            }
+        }
+    } else {
+        // An F32 destination: the source row copied through, as set_rows' from_float does.
+        for (int i = (int) threadIdx.x; i < vals; i += (int) blockDim.x) {
+            const float kv = f32src
+                ? ((const float *) (p.k + src))[i]
+                : __half2float(((const unsigned short *) (p.k + src))[i]);
+            ((float *) pk)[i] = kv;
+            ((float *) sk)[i] = kv;
+            if (p.sv != p.sk) {
+                const float vv = f32src
+                    ? ((const float *) (p.v + src))[i]
+                    : __half2float(((const unsigned short *) (p.v + src))[i]);
+                ((float *) p.pv)[i] = vv;
+                ((float *) p.sv)[i] = vv;
+            }
+        }
+    }
+}
+
+int32_t legion_qsa_slot_append_launch(const legion_qsa_slot_append *p, cudaStream_t stream) {
+    if (p->n <= 0)
+        return 0;
+    append_kernel<<<(unsigned) p->n, 256, 0, stream>>>(*p);
+    return cudaGetLastError();
+}
+
 int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStream_t stream) {
     // The clock sweep looks at RT consecutive slots per step: fewer slots than threads and two
     // threads would see the same one (Strata's guard; the engine's minimum is 1,024 slots).
@@ -465,45 +587,5 @@ int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStr
     return cudaGetLastError();
 }
 
-// The write-through's cell map (docs §4.4): each of the step's cells goes to its block's slot
-// cell when the block is resident, and to the slots' pad cell (n_slots × 64, one row past the
-// last) otherwise — a pad row ggml's set_rows may overwrite any number of times.
-struct legion_qsa_slot_cells {
-    const int32_t *cells;  // [n]: the step's cells
-    const int32_t *map;    // the layer's slot_map-{il} (slot_of_block at offset 0)
-    int32_t *dirty;        // the map's blk_dirty array (per block)
-    int32_t n_blocks;
-    int32_t n_slots;
-    int32_t n;  // the cells' count
-    int32_t *dst;  // [n]: the slot cells (the pad cell for a non-resident block)
-};
-
-__global__ void slot_cells_kernel(legion_qsa_slot_cells p) {
-    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t st = (int64_t) gridDim.x * blockDim.x;
-    for (int64_t i = i0; i < p.n; i += st) {
-        const int cell = p.cells[i];
-        const int b = cell / BLK;
-        const int sl = b < p.n_blocks ? p.map[b] : 0;
-        if (sl >= 1) {
-            // The write-through's mark (docs §4.7-3): this block's slot cells are being
-            // written, so the next resolve treats the block as stale and reloads it whole —
-            // a block number that came back reads only its new life's data. Every thread of
-            // a block writes the same 1.
-            p.dirty[b] = 1;
-            p.dst[i] = (sl - 1) * BLK + cell % BLK;
-        } else {
-            p.dst[i] = p.n_slots * BLK;
-        }
-    }
-}
-
-int32_t legion_qsa_slot_cells_launch(const legion_qsa_slot_cells *p, cudaStream_t stream) {
-    if (p->n <= 0)
-        return 0;
-    const int32_t block = 256;
-    slot_cells_kernel<<<(p->n + block - 1) / block, block, 0, stream>>>(*p);
-    return cudaGetLastError();
-}
 
 }  // extern "C"

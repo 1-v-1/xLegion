@@ -527,8 +527,11 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
    copy grid 按 SM 数定标（96 地板 / 256 上限 / 分组按 ng 分摊，逐 worker 线程缓存）；pow2 移位与
    编译期 run 数本已成立（BLK 是 constexpr、两 run 展开无运行时索引数组）。拷贝是纯字节搬移，
    0-ULP 自动成立，既有逐字节测试继续罩着。
-5. **mirror 并成单次 launch**（再往前一步是写者知驻留的融合 append，可退役 blk_dirty/stale 自愈）：
-   代价中→高；收益是 launch 税再砍一半。
+5. **mirror 并成单次 launch**——**已落（两半都落了）**：先并成单 launch（`SLOT_MIRROR`，parity 对
+   `set_rows` 逐字节），再由**融合写者**接管（`9a4a6e02` 之后的 `APPEND` op：一个 launch 同时写池子
+   与驻留槽、K/V 各自逐行量化、非驻留落 pad 行）——写者知驻留 ⇒ 槽在写时即新鲜 ⇒ **blk_dirty 与
+   stale 自愈整套退役**（map 的 `blk_dirty` 数组留作 reserved，布局不变；计数器 stale 恒 0）。
+   每层每步的写路径从 `set_rows + 3 节点` 变成 **1 次 launch**。
 6. **MTP ring**（静态表 + host 回填）——**已查、判为小赢**：head 的读是**滑窗**（`mtp_window` 的连续
    尾 span），不是散点；现有机制已覆盖大头——#352 的 staging slots 给 head 池（`exec.rs:1443` 的
    `mtp.stage_bytes`）、spill 时 `hot_first` 把 head 的环层排进 VRAM 优先（`exec.rs:1454-1457`，

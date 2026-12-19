@@ -188,132 +188,111 @@ fn resolve_stamps_hits_on_the_next_epoch() {
 }
 
 #[test]
-fn resolve_reloads_a_dirtied_block() {
+fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
+    // The fused writer (docs §10 item 5) refreshes the slot copies at write time, so a
+    // same-block rewrite is a hit with the generation untouched; an evicted block is
+    // re-claimed and reloaded like any miss — and nothing marks a dirty bit any more.
     let (nb, ns) = (8, 4);
-    let ctx = Context::new(32, 32);
+    let row = 2usize;
+    let ctx = Context::new(48, 48);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
-    let sk = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
-    let sv = input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]);
-    let k = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
-    let v = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
+    let sk = input(types::F32, &[row as i64, (ns * KV_BLOCK + 1) as i64]);
+    let sv = input(types::F32, &[row as i64, (ns * KV_BLOCK + 1) as i64]);
+    let k = input(types::F32, &[row as i64, (nb * KV_BLOCK) as i64]);
+    let v = input(types::F32, &[row as i64, (nb * KV_BLOCK) as i64]);
+    let pk = input(types::F32, &[row as i64, (nb * KV_BLOCK) as i64]);
+    let pv = input(types::F32, &[row as i64, (nb * KV_BLOCK) as i64]);
     let sel = input(types::I32, &[5, 1]);
     let table = input(types::I32, &[nb as i64, 1]);
-    let cells = [66i32, 70];
-    let cells_t = input(types::I32, &[cells.len() as i64]);
+    let cells_t = input(types::I32, &[2]);
+    let row_bytes = crate::ggml::row_size(types::F32, row) as i32;
 
-    // One graph of both ops: the resolve, then the write-through's cell map. The map node
-    // takes the resolve's output as an (unused) input so the graph runs them in that order —
-    // a step's mirror follows its write, and the next step's resolve follows that.
+    // The write, then the resolve that follows it (the resolve takes the write's output as
+    // an unread trailing src, the way prepare_kv orders them).
+    let append = ctx.external_with(
+        &APPEND,
+        types::I32,
+        [1, 1, 1, 1],
+        &[k, v, cells_t, map, pk, pv, sk, sv],
+        &[
+            nb as i32,
+            ns as i32,
+            row as i32,
+            ffi::ggml_type_GGML_TYPE_F32 as i32,
+            2,
+            row_bytes,
+        ],
+    );
     let resolve = ctx.external_with(
         &RESOLVE,
         types::I32,
         [1, 1, 1, 1],
-        &[map, sk, sv, k, v, sel, table],
-        &[nb as i32, ns as i32, 0],
-    );
-    let mark = ctx.external_with(
-        &SLOT_CELLS,
-        types::I32,
-        [cells.len() as i64, 1, 1, 1],
-        &[cells_t, map, resolve],
-        &[nb as i32, ns as i32],
+        &[map, sk, sv, k, v, sel, table, append],
+        &[nb as i32, ns as i32, 0, 0],
     );
     let mut graph = ctx.new_graph(8);
+    graph.expand(append.as_output());
     graph.expand(resolve.as_output());
-    graph.expand(mark.as_output());
     let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
 
-    // The first run loads block 1 (generation 1); the mark then dirties it, as a step's
-    // write-through does.
     let (kdat, vdat) = pool_data(nb);
     map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
     k.set_f32(&kdat);
     v.set_f32(&vdat);
+    pk.set_f32(&kdat);
+    pv.set_f32(&vdat);
     table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
-    cells_t.set_i32(&cells);
+    cells_t.set_i32(&[66, 70]);
     sel.set_i32(&[1, 66, -1, -1, -1]);
+
+    // A miss: block 1 is claimed and copied, generation one.
     backend.compute(&graph).unwrap();
     let first = map.to_i32();
     let sl = first[m.slot_of_block + 1];
     assert!((1..=ns as i32).contains(&sl), "block 1 placed: {sl}");
     assert_eq!(first[m.slot_gen + (sl - 1) as usize], 1);
-    assert_eq!(first[m.blk_dirty + 1], 1, "the mark dirtied the block");
 
-    // A new life writes different data under the same block number.
+    // A new life writes different data through the fused writer: the slot copies are
+    // refreshed at write time, so the resolve hits and the generation stands.
     let fresh: Vec<f32> = kdat.iter().map(|x| *x + 11.0).collect();
     k.set_f32(&fresh);
-
-    // The next run takes the block as a miss: the slot reloads every cell, so the block
-    // reads only its new life's data (docs §4.7-3).
+    pk.set_f32(&fresh);
     backend.compute(&graph).unwrap();
     let second = map.to_i32();
-    assert_eq!(second[m.blk_dirty + 1], 1, "the mark dirtied it again");
     assert_eq!(second[m.ctl], 2, "the epoch advanced");
     let sl2 = second[m.slot_of_block + 1];
     assert!(
         (1..=ns as i32).contains(&sl2),
-        "block 1 placed again: {sl2}"
+        "block 1 still placed: {sl2}"
     );
-    let c = counters(&map, &m);
     assert_eq!(
-        (c.stale, c.calls, c.misses, c.evicted),
-        (1, 2, 2, 0),
-        "the heal's reload counted; the freed slot was free, so nothing was evicted"
+        second[m.slot_gen + (sl2 - 1) as usize],
+        1,
+        "a rewrite is a hit, not a reload"
     );
     let sk2 = sk.to_f32();
-    for r in 0..ROW as usize {
-        for c in 0..KV_BLOCK {
-            let dst = ((sl2 - 1) as usize * KV_BLOCK + c) * ROW as usize + r;
-            // The slot holds block 1's cells: the source runs at `KV_BLOCK + c`, as the first
-            // test's byte-exact check does with its block's base.
-            assert_eq!(
-                sk2[dst],
-                fresh[((KV_BLOCK + c) as usize) * ROW as usize + r],
-                "the slot holds the new life's K"
-            );
-        }
+    for c in 0..KV_BLOCK {
+        assert_eq!(
+            sk2[(sl2 as usize - 1) * KV_BLOCK as usize + c],
+            fresh[(1 * KV_BLOCK as usize + c) * row],
+            "the slot holds the new life's K at cell {c}"
+        );
     }
-}
 
-#[test]
-fn slot_cells_map_residents_and_pad() {
-    let (nb, ns) = (8, 4);
-    let ctx = Context::new(32, 32);
-    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
-    let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
-    // Block 1 resident in slot 2; blocks 3 and 4 not.
-    let mut mapdat = vec![0i32; MapLayout::len_with(nb, ns)];
-    mapdat[1] = 3; // slot 2, +1-biased
-    let cells = [66i32, 70, 200, 260, 999];
-    let cells_t = input(types::I32, &[cells.len() as i64]);
-    let mut graph = ctx.new_graph(8);
-    let node = ctx.external_with(
-        &SLOT_CELLS,
-        types::I32,
-        [cells.len() as i64, 1, 1, 1],
-        &[cells_t, map],
-        &[nb as i32, ns as i32],
-    );
-    graph.expand(node.as_output());
-    let mut backend = cpu();
-    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
-        .unwrap();
-    map.set_i32(&mapdat);
-    cells_t.set_i32(&cells);
+    // An eviction (the map cleared from the host) makes the next resolve re-claim and
+    // reload — generation two, and no stale counter: nothing marks a dirty bit.
+    map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
     backend.compute(&graph).unwrap();
-    let pad = (ns * KV_BLOCK) as i32;
-    assert_eq!(
-        node.to_i32(),
-        vec![(3i32 - 1) * 64 + 2, (3 - 1) * 64 + 6, pad, pad, pad],
-        "residents to their slot cells (the stored 3 is slot 2, +1-biased), the rest to the pad"
-    );
-    // The write-through's mark: the resident block's dirty bit went up (docs §4.7-3).
-    let m = MapLayout::new(nb, ns);
-    assert_eq!(map.to_i32()[m.blk_dirty + 1], 1);
+    let third = map.to_i32();
+    let sl3 = third[m.slot_of_block + 1];
+    assert!((1..=ns as i32).contains(&sl3), "block 1 re-claimed: {sl3}");
+    assert_eq!(third[m.slot_gen + (sl3 - 1) as usize], 2);
+    let c = counters(&map, &m);
+    assert_eq!((c.misses, c.stale), (3, 0), "three loads, no heal");
 }
 
 #[test]
@@ -495,48 +474,58 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
 }
 
 #[test]
-fn mirror_matches_set_rows_byte_for_byte() {
-    // The single-launch write-through (docs §10 item 5) must land the same bytes ggml's
-    // set_rows would: the destination type's from_float, row for row (q8_0's per-32-block
-    // amax / d / id / roundf here, in both the CPU reference and the kernel).
+fn append_matches_set_rows_byte_for_byte() {
+    // The fused write-through (docs §10 item 5) must land the same bytes ggml's set_rows
+    // would, on the pool and on the slots alike: the destination type's from_float, row for
+    // row (q8_0's per-32-block amax / d / id / roundf, K and V separately).
     let (nb, ns) = (8, 4);
     let row = 32usize;
     let n = 5usize;
-    let ctx = Context::new(48, 48);
+    let ctx = Context::new(64, 64);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+    let m = MapLayout::new(nb, ns);
     let k = input(types::F32, &[row as i64, n as i64]);
     let v = input(types::F32, &[row as i64, n as i64]);
     let cells = input(types::I32, &[n as i64]);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
-    let m = MapLayout::new(nb, ns);
     let slot_ne = [row as i64, (ns * KV_BLOCK + 1) as i64];
+    let pool_ne = [row as i64, (nb * KV_BLOCK) as i64];
+    let pk_a = input(types::Q8_0, &pool_ne);
+    let pv_a = input(types::Q8_0, &pool_ne);
     let sk_a = input(types::Q8_0, &slot_ne);
     let sv_a = input(types::Q8_0, &slot_ne);
+    let pk_b = input(types::Q8_0, &pool_ne);
+    let pv_b = input(types::Q8_0, &pool_ne);
     let sk_b = input(types::Q8_0, &slot_ne);
     let sv_b = input(types::Q8_0, &slot_ne);
 
     let mut graph = ctx.new_graph(16);
-    // Path A: ggml's set_rows, the way the mirror used to run it.
+    // Path A: ggml's set_rows — the pool takes the cells as destination rows, the slots
+    // take the host-computed slot rows.
     let dest = input(types::I32, &[n as i64]);
     let k2 = ctx.reshape_2d(k, row as i64, n as i64);
     let v2 = ctx.reshape_2d(v, row as i64, n as i64);
-    let ka = ctx.set_rows(sk_a, k2, dest);
-    let va = ctx.set_rows(sv_a, v2, dest);
-    graph.expand(ka.as_output());
-    graph.expand(va.as_output());
-    // Path B: the single launch.
+    let w1 = ctx.set_rows(pk_a, k2, cells);
+    let w2 = ctx.set_rows(pv_a, v2, cells);
+    let w3 = ctx.set_rows(sk_a, k2, dest);
+    let w4 = ctx.set_rows(sv_a, v2, dest);
+    for w in [w1, w2, w3, w4] {
+        graph.expand(w.as_output());
+    }
+    // Path B: the fused write.
+    let row_bytes = crate::ggml::row_size(types::Q8_0, row) as i32;
     let node = ctx.external_with(
-        &SLOT_MIRROR,
+        &APPEND,
         types::I32,
         [1, 1, 1, 1],
-        &[cells, map, k, v, sk_b, sv_b],
+        &[k, v, cells, map, pk_b, pv_b, sk_b, sv_b],
         &[
             nb as i32,
             ns as i32,
             row as i32,
             ffi::ggml_type_GGML_TYPE_F32 as i32,
             n as i32,
-            crate::ggml::row_size(types::Q8_0, row) as i32,
+            row_bytes,
         ],
     );
     graph.expand(node.as_output());
@@ -568,15 +557,31 @@ fn mirror_matches_set_rows_byte_for_byte() {
     dest.set_i32(&dest_v);
 
     backend.compute(&graph).unwrap();
-    assert_eq!(sk_a.bytes(), sk_b.bytes(), "the K slot bytes are the same");
-    assert_eq!(sv_a.bytes(), sv_b.bytes(), "the V slot bytes are the same");
-    // The resident blocks' rows are the quantized source rows; the pad row got them too.
+    assert_eq!(
+        pk_a.bytes(),
+        pk_b.bytes(),
+        "the pool's K bytes are the same"
+    );
+    assert_eq!(
+        pv_a.bytes(),
+        pv_b.bytes(),
+        "the pool's V bytes are the same"
+    );
+    assert_eq!(
+        sk_a.bytes(),
+        sk_b.bytes(),
+        "the slots' K bytes are the same"
+    );
+    assert_eq!(
+        sv_a.bytes(),
+        sv_b.bytes(),
+        "the slots' V bytes are the same"
+    );
     let raw = sk_b.bytes();
-    let q8_row = crate::ggml::row_size(types::Q8_0, row);
     let pad = ns * KV_BLOCK as usize;
     assert_ne!(
-        &raw[pad * q8_row..pad * q8_row + q8_row],
-        &vec![0u8; q8_row][..],
+        &raw[pad * row_bytes as usize..pad * row_bytes as usize + row_bytes as usize],
+        &vec![0u8; row_bytes as usize][..],
         "the pad row holds the unresident cells"
     );
 }
