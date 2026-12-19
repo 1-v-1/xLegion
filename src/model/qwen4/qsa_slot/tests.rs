@@ -75,7 +75,6 @@ fn resolve_places_misses_and_copies() {
         &[nb as i32, ns as i32, 0],
     );
     graph.expand(node.as_output());
-    let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
     // Tensors the graph does not reach (the grouped node takes only its pointer table) are
@@ -526,10 +525,7 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
     }
 }
 
-#[test]
-fn append_matches_set_rows_byte_for_byte() {
-    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
+fn append_parity(backend: &mut Backend) {
     // The fused write-through (docs §10 item 5) must land the same bytes ggml's set_rows
     // would, on the pool and on the slots alike: the destination type's from_float, row for
     // row (q8_0's per-32-block amax / d / id / roundf, K and V separately).
@@ -642,4 +638,24 @@ fn append_matches_set_rows_byte_for_byte() {
         &vec![0u8; row_bytes as usize][..],
         "the pad row holds the unresident cells"
     );
+}
+
+#[test]
+fn append_matches_set_rows_byte_for_byte() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    append_parity(&mut cpu());
+}
+
+// The fused writer's bytes on the CUDA backend: the same rig the CPU test runs, on the
+// backend production uses, so the append kernel's quantization is held to ggml's
+// set_rows byte for byte where it actually ships.
+#[cfg(feature = "cuda")]
+#[test]
+fn append_matches_set_rows_byte_for_byte_on_cuda() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut backend = crate::ggml::device_by_kind(crate::ggml::DeviceKind::Gpu)
+        .expect("a cuda device")
+        .init()
+        .expect("the cuda backend");
+    append_parity(&mut backend);
 }
