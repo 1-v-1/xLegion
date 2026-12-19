@@ -506,9 +506,14 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
 
 ## 10. 对齐清单（Strata 为最佳实践，按这台机器的收益/代价排）
 
-1. **resolve/copy 分组 launch**（Strata `kv_stream_resolve_groups`）：一个 step 的全部 QSA 层 = 多张
-   互异驻留图 = 天然的 group。把每层每步 4–5 次 launch 摊成每步 2 次（resolve + copy 各一，grid = 层数）。
-   收益最大：机制税就是小上下文 on 臂慢于 off 的主因。代价中：分组核移植 + ggml 节点接线。
+1. **resolve/copy 分组 launch**（Strata `kv_stream_resolve_groups`）——**已动工并修正
+   （`b70a255b`/`fcb9c0b8`）**：分组核与 op 已落（指针表 `[ng][7]`、
+   `resolve_groups_kernel<<<ng,RT>>>` + `copy_groups_kernel<<<(64,ng),128>>>`、CPU/CUDA 两参考、
+   单测），但**跨层分组结构性不成立**：层是残差链，il+1 的输入要等 il 算完，第一个 attention 之前
+   拿不齐全层的 sel。重读 Strata 确认其 `kKvResolveMaxGroups = min(kWindowMaxT,16)` 分的是**窗口**
+   不是层，其逐层路径同样每层每步 resolve+copy 两次 launch（verify.cpp:3647/3674）。分组核保留
+   （已测、零风险）供窗口/多 map 用例；**每层 launch 差的对治因此落在第 5 件**（mirror 单 launch /
+   融合写者）——那是与 Strata 每层两次 launch 之外唯一的差。
 2. **prompt staging**（`kv_stage_from_host` / `kv_unstage_to_host`）：前缀 DMA 整段进 VRAM staging pool、
    attention 跑驻留副本、DMA 写回。NVLink ~50–68 GB/s 对 HBM ~894 GB/s（§9.1），staging 把每字节的
    链路 pass 压成一次。代价中高：per-stage staging pool + capture 路径改动。
