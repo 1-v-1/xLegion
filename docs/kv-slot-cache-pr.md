@@ -41,6 +41,12 @@ and reported at load, bypassed at runtime when it cannot win.
 - The per-layer, per-step launch arithmetic against Strata: five nodes
   (resolve, copy, cell map, two `set_rows`) become three (resolve, copy,
   append).
+- The acceptance surface matches the documents: the `ab` stage runs the
+  20K/120K × C=1/C=4 matrix (overridable, one serve per arm), the `test`
+  stage covers both test modules (8+7), the `greedy` stage's flag set is
+  determinism's, and every user-facing sentence — the design doc, the flag
+  page, the flag's help string — describes the cache as it is, including the
+  `--kv-vmm` warning and the runtime stand-down.
 
 # Testing
 
