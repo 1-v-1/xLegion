@@ -32,7 +32,7 @@ fn the_readers_derive_the_pool_size_from_the_tensors() {
     // side does the same arithmetic): the map's length carries two block-sized arrays, so
     // the derivation has to invert them exactly (a regression here mis-places every map
     // array but `slot_of_block`). No memory is touched: shapes only.
-    let ctx = Context::new(8, 8);
+    let ctx = Context::new(96, 96);
     let (nb, ns) = (8, 4);
     let map = ctx
         .new_tensor(types::I32, &[1, MapLayout::len_with(nb, ns) as i64])
@@ -46,7 +46,7 @@ fn the_readers_derive_the_pool_size_from_the_tensors() {
 #[test]
 fn resolve_places_misses_and_copies() {
     let (nb, ns) = (8, 4);
-    let ctx = Context::new(32, 32);
+    let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
@@ -140,7 +140,7 @@ fn resolve_places_misses_and_copies() {
 #[test]
 fn resolve_stamps_hits_on_the_next_epoch() {
     let (nb, ns) = (8, 4);
-    let ctx = Context::new(32, 32);
+    let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
@@ -194,7 +194,7 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
     // re-claimed and reloaded like any miss — and nothing marks a dirty bit any more.
     let (nb, ns) = (8, 4);
     let row = 2usize;
-    let ctx = Context::new(48, 48);
+    let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
@@ -298,7 +298,7 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
 #[test]
 fn resolve_clears_the_map_after_a_bypass() {
     let (nb, ns) = (8, 4);
-    let ctx = Context::new(32, 32);
+    let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
@@ -355,7 +355,7 @@ fn resolve_clears_the_map_after_a_bypass() {
 #[test]
 fn resolve_groups_places_each_layer_in_its_own_map() {
     let (nb, ns) = (8, 4);
-    let ctx = Context::new(64, 64);
+    let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let rig = || {
@@ -481,7 +481,7 @@ fn append_matches_set_rows_byte_for_byte() {
     let (nb, ns) = (8, 4);
     let row = 32usize;
     let n = 5usize;
-    let ctx = Context::new(64, 64);
+    let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let k = input(types::F32, &[row as i64, n as i64]);

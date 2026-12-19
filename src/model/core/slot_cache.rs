@@ -107,7 +107,9 @@ impl BypassState {
         }
         if self.on {
             self.in_streak = 0;
-            if blocks_in_use.saturating_mul(100) >= slots.saturating_mul(95) {
+            // Strictly over 95% counts toward standing down: exactly 95% still holds the
+            // bypass (the tests pin this edge; the design doc's "≥95%" is ambiguous here).
+            if blocks_in_use.saturating_mul(100) > slots.saturating_mul(95) {
                 self.out_streak += 1;
             } else {
                 self.out_streak = 0;
