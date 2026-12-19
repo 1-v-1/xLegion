@@ -97,6 +97,9 @@ fn case(backend: &mut Backend, op: Op, ours: bool, e: i64, n: i64) -> Vec<u8> {
     graph.expand(out);
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
+    // Allocate every tensor too: the uses tables below fill only some inputs, and a
+    // table/builder mismatch should cost memory, not a "no memory yet" panic.
+    ctx.alloc_tensors(backend.buffer_type()).unwrap();
     // Only the inputs `op` reads are in the graph and get memory.
     let (uses_a, uses_b, uses_c, uses_g) = match op {
         Op::LoAct => (false, true, false, false),
@@ -271,6 +274,9 @@ fn down_act_case(backend: &mut Backend, ours: bool, k: i64, m: i64, n: i64) -> V
     graph.expand(out);
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
+    // Allocate every tensor too: the uses tables below fill only some inputs, and a
+    // table/builder mismatch should cost memory, not a "no memory yet" panic.
+    ctx.alloc_tensors(backend.buffer_type()).unwrap();
     x.set_f32(
         &noise((k * n) as usize, 81)
             .iter()
@@ -365,6 +371,9 @@ fn inject_case(backend: &mut Backend, ours: bool, k: i64, n: i64) -> Vec<u8> {
     graph.expand(out);
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
+    // Allocate every tensor too: the uses tables below fill only some inputs, and a
+    // table/builder mismatch should cost memory, not a "no memory yet" panic.
+    ctx.alloc_tensors(backend.buffer_type()).unwrap();
     w.set_f32(&noise((k * 4) as usize, 91));
     x.set_f32(&noise((k * n) as usize, 92));
     backend.compute(&graph).unwrap();
@@ -436,6 +445,9 @@ fn q8_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 4] {
     }
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
+    // Allocate every tensor too: the uses tables below fill only some inputs, and a
+    // table/builder mismatch should cost memory, not a "no memory yet" panic.
+    ctx.alloc_tensors(backend.buffer_type()).unwrap();
     x.set_f32(&noise((e * 4 * n) as usize, 75));
     g.set_f32(&noise((e * 4) as usize, 76));
     backend.compute(&graph).unwrap();
@@ -504,6 +516,9 @@ fn combine_q8_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 6] {
     }
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
+    // Allocate every tensor too: the uses tables below fill only some inputs, and a
+    // table/builder mismatch should cost memory, not a "no memory yet" panic.
+    ctx.alloc_tensors(backend.buffer_type()).unwrap();
     res.set_f32(&noise((e * hc * n) as usize, 81));
     out.set_f32(
         &noise((e * n) as usize, 82)

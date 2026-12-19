@@ -91,11 +91,11 @@ fn parse_walks_the_format() {
 
 #[test]
 fn prepare_normalizes_and_clamps() {
-    // [3, 4] is 5 long; the zero layer can steer nothing.
+    // [3, 4, 0] is 3 long; the zero layer can steer nothing.
     let d = dirs(&[
-        (1, vec![3.0, 4.0]),
-        (2, vec![0.0, 0.0]),
-        (3, vec![0.0, 1.0]),
+        (1, vec![3.0, 4.0, 0.0]),
+        (2, vec![0.0, 0.0, 0.0]),
+        (3, vec![0.0, 0.0, 1.0]),
     ]);
     let p = parse(&control_gguf("controlvector", "qwen4exp", 32, &d), "t").unwrap();
     let l = prepare(&p, "t", (1, 9)).unwrap();

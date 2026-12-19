@@ -2980,9 +2980,13 @@ impl Model {
     }
 
     /// The indexer's `top_k` (cells per token), for the slot cache's sizing guard
-    /// (`slot_cache::guard_tokens`); 0 without sparse attention.
+    /// (`slot_cache::guard_tokens`); 0 without sparse attention. Safe on every model: the
+    /// load path asks this before knowing whether the model is qwen4exp at all, so a
+    /// non-qwen4exp model answers 0 instead of panicking in `qwen4()`.
     pub fn qsa_top_k(&self) -> usize {
-        self.qwen4().qsa.as_ref().map_or(0, |q| q.top_k)
+        params(&self.hp)
+            .and_then(|q| q.qsa.as_ref())
+            .map_or(0, |q| q.top_k)
     }
 }
 
