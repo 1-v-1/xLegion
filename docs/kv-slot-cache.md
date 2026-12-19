@@ -651,6 +651,12 @@ hot-set 超容时两边的不同代价。
    - cap 行（仅 region 关且让位被截）：`the give-up is capped at half the device segment's blocks`；
    - 被忽略行（仅违例）：`--kv-slot-cache N: ignored (…)`；
    serve 期间另有意外的跳变行 `stand-down toggled`（滞回翻面时）。
+6. **判读口径补（容器实测）**：默认引擎**按设计非确定**——融合 MoE 核的 scatter 用原子
+   cursor、波次调度性能优先：同旗标同 prompt 两跑字节不同，分歧点可以早到前几个 token。
+   所以**字节级对拍只在 `--deterministic` 下做**（本 greedy 档自带；手跑加
+   `--deterministic --prefix-cache-states 0 --spec-fixed`）。非确定性不是本功能的缺陷：
+   容器实测七份输出（六组开关变体 + 开臂）质量同级、开臂与关臂文本都好；宿主旧构建上
+   见过的「输出笨笨」在当前构建复现不出，宿主重 build 后复验才是闭环。
 
 任何一档红了：把该档全日志贴回即可；计数器读数在 `--bandwidth` 表的 `kv_slot_*` 列与 TUI
 的 `draw_kv` 四行里同源。
