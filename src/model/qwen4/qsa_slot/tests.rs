@@ -56,7 +56,7 @@ fn resolve_places_misses_and_copies() {
     let v = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
     let sel = input(types::I32, &[5, 1]);
     let table = input(types::I32, &[nb as i64, 1]);
-    let mut graph = ctx.new_graph(8);
+    let mut graph = ctx.new_graph(64);
     let node = ctx.external_with(
         &RESOLVE,
         types::I32,
@@ -150,7 +150,7 @@ fn resolve_stamps_hits_on_the_next_epoch() {
     let v = input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]);
     let sel = input(types::I32, &[5, 1]);
     let table = input(types::I32, &[nb as i64, 1]);
-    let mut graph = ctx.new_graph(8);
+    let mut graph = ctx.new_graph(64);
     let node = ctx.external_with(
         &RESOLVE,
         types::I32,
@@ -232,7 +232,7 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
         &[map, sk, sv, k, v, sel, table, append],
         &[nb as i32, ns as i32, 0, 0],
     );
-    let mut graph = ctx.new_graph(8);
+    let mut graph = ctx.new_graph(64);
     graph.expand(append.as_output());
     graph.expand(resolve.as_output());
     let mut backend = cpu();
@@ -317,7 +317,7 @@ fn resolve_clears_the_map_after_a_bypass() {
         &[map, sk, sv, k, v, sel, table],
         &[nb as i32, ns as i32, 0, 1],
     );
-    let mut graph = ctx.new_graph(8);
+    let mut graph = ctx.new_graph(64);
     graph.expand(resolve.as_output());
     let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
@@ -373,7 +373,7 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
     let (m1, sk1, sv1, k1, v1, sel1, tab1) = rig();
     let ptr = input(types::I64, &[2, 7]);
 
-    let mut graph = ctx.new_graph(8);
+    let mut graph = ctx.new_graph(64);
     let node = ctx.external_with(
         &RESOLVE_GROUPS,
         types::I32,
@@ -499,7 +499,7 @@ fn append_matches_set_rows_byte_for_byte() {
     let sk_b = input(types::Q8_0, &slot_ne);
     let sv_b = input(types::Q8_0, &slot_ne);
 
-    let mut graph = ctx.new_graph(16);
+    let mut graph = ctx.new_graph(64);
     // Path A: ggml's set_rows — the pool takes the cells as destination rows, the slots
     // take the host-computed slot rows.
     let dest = input(types::I32, &[n as i64]);
