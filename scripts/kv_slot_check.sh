@@ -44,14 +44,19 @@ need_model() {
 # The run that motivated the feature (6 V100s, layer split, MTP, long dataflow), minus the
 # knob under test and --deterministic (a greedy-run-only flag).
 GPUS=${KV_SLOT_GPUS:-6}
+# Memory shapes: the host box's production values by default; a smaller box overrides
+# (on AC922 the host tier takes device-addressable memory, so 4194304 tokens are
+# device-side bytes and do not fit a 2-card container next to the weights).
+CACHE_TOKENS=${KV_SLOT_CACHE_TOKENS:-131072}
+HOST_TOKENS=${KV_SLOT_HOST_TOKENS:-4194304}
 flags=(--model "$MODEL" --port "$PORT" --device cuda --gpus "$GPUS"
     --max-seqs 16 --ctx-size 1000000
     --spec mtp --spec-draft "$DRAFT" --spec-k 2
     --qsa-attn-chain --qsa-scores-tc --ple-ops
     --long-dataflow --weights-fp16 load --weights-fp16-gates
     --long-pipeline-micro 3072 --hc-fuse --long-dataflow-peer
-    --kv-cache-tokens 131072 --speed-projection on --kv-admission on-demand
-    --kv-host-tokens 4194304
+    --kv-cache-tokens "$CACHE_TOKENS" --speed-projection on --kv-admission on-demand
+    --kv-host-tokens "$HOST_TOKENS"
     --cache-type-k q8_0 --cache-type-v q8_0 --mtp-window 32768)
 
 serve_up() { # serve_up <log> <arm> <prefix flags...>: start and wait; a dead on-arm
