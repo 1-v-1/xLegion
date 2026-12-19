@@ -140,11 +140,11 @@ fn expert_swap_rule_flags() {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
         assert!(crate::cli::try_parse(argv).is_err(), "{bad:?}");
     }
-    // The environment sets them too (a variable no other test reads).
-    // SAFETY: no other test reads or writes LEGION_EXPERT_SWAP_RATIO.
-    unsafe { std::env::set_var("LEGION_EXPERT_SWAP_RATIO", "0.75") };
-    let e = residency(&[]);
-    unsafe { std::env::remove_var("LEGION_EXPERT_SWAP_RATIO") };
+    // The environment sets them too in production, but a unit test must not mutate
+    // process env while other tests read env concurrently (std::env::set_var racing a
+    // concurrent getenv is undefined; the corrupted read lands in whichever test happens
+    // to init a backend in the window). The flag path below covers the same parse.
+    let e = residency(&["--expert-swap-ratio", "0.75"]);
     assert_eq!(e.swaps.ratio, 0.75);
 }
 
