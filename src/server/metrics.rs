@@ -77,6 +77,7 @@ pub struct Metrics {
     kv_slot_misses: Gauge,
     kv_slot_stale: Gauge,
     kv_slot_evicted: Gauge,
+    kv_slot_calls: Gauge,
     prefix_cache_hit_tokens: Gauge,
     kv_preemptions: Gauge,
     spec_draft_tokens: Gauge,
@@ -203,6 +204,11 @@ impl Metrics {
             &mut registry,
             "legion_engine_kv_slot_evicted",
             "KV slot cache: slots the loads took over since start",
+        );
+        let kv_slot_calls = gauge(
+            &mut registry,
+            "legion_engine_kv_slot_calls",
+            "KV slot cache: resolve calls (decode and verify steps' resolutions) since start",
         );
         let prefix_cache_hit_tokens = gauge(
             &mut registry,
@@ -354,6 +360,7 @@ impl Metrics {
             kv_slot_misses,
             kv_slot_stale,
             kv_slot_evicted,
+            kv_slot_calls,
             prefix_cache_hit_tokens,
             kv_preemptions,
             spec_draft_tokens,
@@ -435,6 +442,7 @@ impl Metrics {
         self.kv_slot_misses.set(stats.kv_slot_misses as i64);
         self.kv_slot_stale.set(stats.kv_slot_stale as i64);
         self.kv_slot_evicted.set(stats.kv_slot_evicted as i64);
+        self.kv_slot_calls.set(stats.kv_slot_calls as i64);
         self.prefix_cache_hit_tokens
             .set(stats.prefix_cache_hit_tokens as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
