@@ -133,8 +133,13 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
             if (sl_raw >= 1 && sl_raw <= p.n_slots) {
                 const int sl = sl_raw - 1;
                 if (p.slot_block[sl] == b + 1) {
-                    p.slot_stamp[sl] = epoch;
-                    p.slot_ref[sl] = 1;
+                    // A block named by two queries' selections is looked up once per row and
+                    // once more across rows: the second lookup finds this call's stamp already
+                    // in place and skips the rewrite (Strata's probe_block_fast, same value).
+                    if (p.slot_stamp[sl] != epoch) {
+                        p.slot_stamp[sl] = epoch;
+                        p.slot_ref[sl] = 1;
+                    }
                 } else if (atomicCAS(&p.slot_of_block[b], sl_raw, 0) == sl_raw) {
                     // Stale (docs §4.7-3): the slot holds cells of an earlier life under this
                     // block number (the write-through dirtied it), or another block's number is
@@ -238,12 +243,25 @@ __device__ __forceinline__ void copy_body(
     const int64_t vbytes = (int64_t) BLK * p.v_nb1;
     const int nk = (int) (kbytes / 16);
     const int nv = p.k_only ? 0 : (int) (vbytes / 16);
+    // Strata's two-path copy (kv_stream.cu copy_flat_body): when both runs fit one wave the
+    // whole block's loads go into registers before the first store — every link round-trip of
+    // a missed block in flight at once; otherwise the paired unrolled loop below.
+    const bool one_wave = nk <= (int) blockDim.x && nv <= (int) blockDim.x;
     for (int k = x; k < need; k += gx) {
         const int64_t b = p.miss_block[k], sl = p.miss_slot[k];
         const uint4 *ks = reinterpret_cast<const uint4 *>(p.k + b * kbytes);
         uint4 *kd = reinterpret_cast<uint4 *>(p.ks + sl * kbytes);
         const uint4 *vs = reinterpret_cast<const uint4 *>(p.v + b * vbytes);
         uint4 *vd = reinterpret_cast<uint4 *>(p.vs + sl * vbytes);
+        if (one_wave) {
+            const uint4 ka = threadIdx.x < (unsigned) nk ? __ldcs(ks + threadIdx.x) : make_uint4(0, 0, 0, 0);
+            const uint4 va = threadIdx.x < (unsigned) nv ? __ldcs(vs + threadIdx.x) : make_uint4(0, 0, 0, 0);
+            if (threadIdx.x < (unsigned) nk)
+                __stcs(kd + threadIdx.x, ka);
+            if (threadIdx.x < (unsigned) nv)
+                __stcs(vd + threadIdx.x, va);
+            continue;
+        }
         for (int i = (int) threadIdx.x; i < nk; i += blockDim.x) {
             const uint4 ka = __ldcs(ks + i);
             const uint4 va = i < nv ? __ldcs(vs + i) : make_uint4(0, 0, 0, 0);
@@ -258,6 +276,14 @@ __device__ __forceinline__ void copy_body(
 // historical grid on a small device, 256 the cap; a grouped copy splits it per group the
 // way Strata does. Cached per calling thread: each stage has its own worker thread and its
 // own device.
+// The copy block follows the widest run, as Strata's launch_copy_fast does: 128 while a run
+// is at most 128 uint4s, 256 above (k_len is bytes per block; / BLK gives bytes per cell, / 16
+// gives the run's uint4 count — the same quantity here, since both runs share the row width).
+static unsigned copy_block(int64_t k_len, int64_t v_len) {
+    const int64_t n16 = std::max(k_len, v_len) / 16;
+    return n16 <= 128 ? 128u : 256u;
+}
+
 static int copy_grid_x(unsigned ng) {
     static thread_local int sms = 0;
     if (sms == 0) {
@@ -349,7 +375,8 @@ int32_t legion_qsa_slot_resolve_groups_launch(const legion_qsa_slot_resolve_grou
     resolve_groups_kernel<<<(unsigned) p->ng, RT, 0, stream>>>(*p);
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
-    copy_groups_kernel<<<dim3((unsigned) copy_grid_x((unsigned) p->ng), (unsigned) p->ng), 128, 0, stream>>>(*p);
+    const unsigned blk = copy_block(p->k_len / BLK, p->k_len / BLK);
+    copy_groups_kernel<<<dim3((unsigned) copy_grid_x((unsigned) p->ng), (unsigned) p->ng), blk, 0, stream>>>(*p);
     return cudaGetLastError();
 }
 
@@ -495,7 +522,8 @@ int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStr
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
     // The copy reads ctl[2] on the device: no miss, no work (a launch is cheaper than a sync).
-    copy_kernel<<<(unsigned) copy_grid_x(1), 128, 0, stream>>>(*p);
+    const unsigned blk = copy_block(p->k_len / BLK, p->k_len / BLK);
+    copy_kernel<<<(unsigned) copy_grid_x(1), blk, 0, stream>>>(*p);
     return cudaGetLastError();
 }
 
