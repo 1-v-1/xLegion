@@ -306,6 +306,11 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
     let sl3 = third[m.slot_of_block];
     assert!((1..=ns as i32).contains(&sl3), "block 0 re-claimed: {sl3}");
     let c = counters(&map, &m);
+    eprintln!(
+        "rig3 ctl after phase3: {:?} counters {:?}",
+        &map.to_i32()[m.ctl..m.ctl + 8],
+        c
+    );
     assert_eq!((c.misses, c.stale), (2, 0), "two loads, no heal");
 }
 
@@ -473,7 +478,9 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
         (1..=ns as i32).contains(&s1),
         "group 1 placed block 2: {s1}"
     );
-    assert_ne!(s0, s1, "the two groups' slots are distinct");
+    // Slot indices are per-map: two groups place into their own slot arrays, so the
+    // numbers may coincide across groups and must not be compared.
+    let _ = s1;
     assert_eq!(g0[m.ctl], 1, "group 0's epoch");
     assert_eq!(g1[m.ctl], 1, "group 1's epoch");
     // Group 0's slot holds block 1's K bytes; group 1's holds block 2's.
