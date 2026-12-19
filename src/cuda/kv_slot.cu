@@ -32,6 +32,10 @@
 
 extern "C" {
 
+// The resolve kernel's refusal: distinct from cudaErrorInvalidValue (which is also 1), so
+// the Rust side can tell "the pool is below the floor" from "the launch itself failed".
+#define LEGION_KV_SLOT_TOO_FEW_SLOTS 100
+
 constexpr int BLK = 64;   // positions per KV block
 constexpr int SHIFT = 6;  // BLK is a power of two: the block division is a shift
 constexpr int RT = 1024;  // the resolve block (Strata's)
@@ -589,10 +593,6 @@ int32_t legion_qsa_slot_append_launch(const legion_qsa_slot_append *p, cudaStrea
     append_kernel<<<(unsigned) p->n, 256, 0, stream>>>(*p);
     return cudaGetLastError();
 }
-
-// The resolve kernel's refusal: distinct from cudaErrorInvalidValue (which is also 1), so
-// the Rust side can tell "the pool is below the floor" from "the launch itself failed".
-#define LEGION_KV_SLOT_TOO_FEW_SLOTS 100
 
 int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStream_t stream) {
     // The clock sweep looks at RT consecutive slots per step: fewer slots than threads and two
