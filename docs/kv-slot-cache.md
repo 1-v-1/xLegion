@@ -440,3 +440,33 @@ Legion（本仓库）：
 - `src/kv/blocks.rs` — `BlockPool::decref`（:235）、`BlockTable::truncate/release`（失效钩子挂点）；
 - `src/engine/lm.rs` — `fit_tp_cache`（:2196 起）、`TpTier`（:2653）、`pool.decref` 调用点（:8275/:8296/:8699…）、`free_ring_and_slot` / `trim_kv_slot`（:8489 起）；
 - `src/engine/lm/preempt.rs`、`src/engine/lm/kv_vmm.rs`、`src/engine/lm/slot_backing.rs` — 抢占、lend、懒 backing 的边界。
+## 9. 细读对照：Strata kv_stream vs 本分支实现（file:line）
+
+Strata @ `strata-src`（`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_stream.cu`、
+`src/kernels/cuda/qsa.cu`、`src/kernels/cuda/kv_q8.cu`、`src/kernels/cuda/qsa_decode_attn.cu`、
+`src/core/layer.cpp`、`src/core/verify.cpp`、`src/prefill/prefill.cpp`、`src/core/mtp.cpp`）；
+本分支 @ `ad816b8a`（`src/cuda/kv_slot.cu`、`src/model/qwen4/qsa_slot.rs`、`src/model/core/slot_cache.rs`、
+`src/model/core/state.rs`、`src/model/qwen4/qsa_attn.rs`、`src/model/core.rs`、`src/engine/lm.rs`）。
+
+| 维度 | Strata | 本分支 | 要紧吗 |
+|---|---|---|---|
+| 权威副本 | 钉住的 host（UVA 设备映射），reader 只读 slot（hpp:4-12） | 池子（设备段 + host 段）是权威，slot 是副本 | 形态差异，两边 reader 都不读 host 副本的例外见下两行 |
+| reader 的回落 | `page_table[b] < 0`（overflow）→ 该 cell **mask 掉**（score −FLT_MAX、weight 0），`qsa_decode_attn.cu:116-121` | `stamp != epoch` → **回读池子**（qsa_attn 两核的 cbase），字节不丢、付链路 | **要紧**：overflow 时 Strata 丢精度换速度，我们丢速度保精度 |
+| 写路径 | append 单核：host 恒写 + 驻留才写 slot（`kv_q8.cu:62-72`、`qsa.cu:125-140`；调用点 `layer.cpp:1095-1106` 带 `&st.host`） | ggml `set_rows` 写池子（residency 盲）+ `slot_cells` op + 2×`set_rows` 写 slot（`qsa_slot::mirror`）= 每层每步 3 节点 | **要紧**：机制税的 launch 部分大半在这；Strata 的融合写还顺手消灭了失效问题 |
+| 新鲜度/失效 | 不需要：写者知驻留，slot 恒新（hpp:14-16） | 写者不知驻留 → `blk_dirty` + 身份检查 + 双 CAS stale 分支（`kv_slot.cu` resolve phase 1）补 | 上一条的代价 |
+| 驻留图编码 | −1 空 / −2 认领 / ≥0 slot；`reset_kernel` 写 −1（`kv_stream.cu:178-187`） | +1 偏置（0 空、CLAIMED = n_slots+1），分配零初始化即正确初态；旁路切换走 `clear` 参数清图 | 等价；我们的免 init 核、他们的有 reset 核 |
+| resolve 核 | 1×1024、epoch stamp、CAS −1→−2、clock 扫 + block_scan 前缀和、前一 id 去重（`kv_stream.cu:82-160`） | 同构移植（`kv_slot.cu` resolve_kernel），去重用 prev 块号 | 等价（移植） |
+| copy 核 | 96×128 grid-stride uint4；`Runs` 按格式最多 4 段字节游程（fp16/int8/q4/k8v4） | 同构移植；K+V 两段游程按 `kv_cell_bytes` | 等价；格式面 Strata 更宽 |
+| 计数 | ctl u64 [4]/[6]/[8] = misses/lookups/calls，[3] overflow（`kv_stream.cu:155-160`） | 同位 + [10] stale、[12] evicted | 我们多两个，因为写路径要记账 |
+| prompt 路径 | 前缀 DMA 整段 stage 进 VRAM staging pool（`prefill.cpp:2238/2654` `kv_stage_from_host`），attention 跑在驻留 staging 上，再 `kv_unstage_to_host` DMA 写回（#579 #613） | hbm=0 时每 chunk resolve/copy；hbm>0 时直读池子；mirror 每 chunk 跑；无 staging pool、无 unstage | **要紧**：coherent NVLink 上带宽同源差不多；PCIe 机器上 Strata 的 DMA 批量赢 |
+| MTP / ring | 静态表 `block → block % n_slots`、不 resolve、resume 时 host 回填（`layer.cpp:862`、`mtp.cpp:1204`、`conversation_snapshot.cpp:219`） | MTP head 池子**没有** slot 区（`state.rs` `new_tiered(..., None)`），head 读自己的池子 | **要紧**：Strata 的 MTP 读 VRAM slot，我们读 host 段 |
+| 定容守卫 | 引擎保证 `n_slots ≥ n_q × (cap/page_size + 2)`（hpp:104-106）；`n_slots < RT(1024)` 直接 `exit(1)`（`kv_stream.cu:218-222`） | 加载期下限 65536 token/层（`slot_cache::KV_SLOT_CACHE_MIN_TOKENS`）+ 运行期 overflow 旗标 | 策略差异：他们硬拒、我们旗标 |
+| 会话/重置 | `kv_stream_reset` 全清（会话切换）；ring restore 回填 | 分配零初始化；旁路切换 clear；无会话切换重置（本分支无 KV 会话恢复） | 缺口，等会话持久化再补 |
+| 模式/旁路 | `kv_mode` 0/1/2 启动期定（`qsa_kv_resolve` 非 mode 1 早退，`layer.cpp:910-913`）；逐上下文「≤N 不流式」降级；`--kv-grow` 弹性（单卡） | 单模式（region 开/关于加载期）+ 运行期旁路 90/95 滞回（`BypassState`）+ 切换清图 | 形态差异：他们启动期选模式，我们运行期翻旁路 |
+| 多卡 | 一卡一 state | per-stage 池子（6 stage），region 让位取各 stage 最大（`lm.rs` `slot_give`），region 开时逐 stage hbm=0 | 我们的账是 per-stage 的 |
+| 图集成 | 直接 kernel launch 进他们的图构建器（capturable） | ggml external op；顺序靠依赖闭包（resolve 的 dst 作 attention 尾 src；mirror 的 set_rows 手工 expand） | 等价；我们交过孤儿节点的学费 |
+
+**结论**：kernel 层两边同构（移植关系）；真正的差在四个政策选择——overflow 拿什么换什么
+（mask vs 回读）、prompt 怎么跑（DMA staging vs 逐 chunk/直读）、MTP 给不给缓存（ring vs 无）、
+写者知不知道驻留（融合单核 vs 三节点 + 自愈）。20K 全 host 那组数是 hbm 定容的问题，不是
+reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set 超容时两边的不同代价。
