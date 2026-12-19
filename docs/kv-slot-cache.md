@@ -623,7 +623,8 @@ hot-set 超容时两边的不同代价。
 
 前提：`git checkout kv-slot-cache && git pull`；模型路径与生产旗标照旧
 （`--gpus 6 --ctx-size 1000000 --kv-cache-tokens … --kv-host-tokens 4194304 --cache-type-k/v q8_0 --spec mtp --spec-k 2 --qsa-attn-chain --qsa-scores-tc --speed-projection on`）。
-入口一律 `scripts/kv_slot_check.sh <档>`。
+入口一律 `scripts/kv_slot_check.sh <档>`；on 臂的驻留 token 数用 `KV_SLOT_TOKENS`
+覆盖（缺省 98304，高于地板 65536 与常见形态的守卫值，缺省不触发抬升行）。
 
 1. **test**（CPU 单测）：`./scripts/kv_slot_check.sh test` → 期望 8+7 全过
    （slot_cache 8：无 plan/取层/地板抬升/布局连续/长度反演/字节覆盖/旁路滞回/守卫；
