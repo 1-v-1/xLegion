@@ -532,7 +532,15 @@ fn append_parity(backend: &mut Backend) {
     // row (q8_0's per-32-block amax / d / id / roundf, K and V separately).
     let (nb, ns) = (8, 4);
     let row = 32usize;
-    let n = 5usize;
+    let cells_v: Vec<i32> = std::env::var("LEGION_PARITY_CELLS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(|x| x.trim().parse().expect("a cell"))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![66, 70, 200, 322, 9]);
+    let n = cells_v.len();
     let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
@@ -587,14 +595,6 @@ fn append_parity(backend: &mut Backend) {
     // invisible to alloc_graph; give them memory before the host fills them. No-op elsewhere.
     ctx.alloc_tensors(backend.buffer_type()).unwrap();
 
-    let cells_v: Vec<i32> = std::env::var("LEGION_PARITY_CELLS")
-        .ok()
-        .map(|v| {
-            v.split(',')
-                .map(|x| x.trim().parse().expect("a cell"))
-                .collect()
-        })
-        .unwrap_or_else(|| vec![66, 70, 200, 322, 9]);
     let mut map_v = vec![0i32; MapLayout::len_with(nb, ns)];
     map_v[m.slot_of_block + 1] = 1; // block 1 resident in slot 0
     map_v[m.slot_of_block + 3] = 2; // block 3 resident in slot 1
