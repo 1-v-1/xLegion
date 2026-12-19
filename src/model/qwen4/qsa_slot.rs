@@ -352,7 +352,12 @@ pub fn append<'a>(
 fn launched(name: &str, code: i32) -> Result<(), String> {
     match code {
         0 => Ok(()),
-        1 => Err(format!("{name}: unsupported shape")),
+        // The kernel's own refusal for a pool below the resolve floor; the number also went
+        // to stderr with the counts, so the log says which pool and how small.
+        100 => Err(format!(
+            "{name}: unsupported shape (pool below the 1024-slot resolve floor)"
+        )),
+        1 => Err(format!("{name}: CUDA launch failed with an invalid value")),
         e => Err(format!("{name}: CUDA launch failed ({e})")),
     }
 }

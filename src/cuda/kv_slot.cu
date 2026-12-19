@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 
 extern "C" {
 
@@ -442,8 +443,12 @@ __global__ void __launch_bounds__(128) copy_groups_kernel(legion_qsa_slot_resolv
 
 int32_t legion_qsa_slot_resolve_groups_launch(const legion_qsa_slot_resolve_groups *p,
                                               cudaStream_t stream) {
-    if (p->n_slots < RT || p->ng <= 0 || p->ng > 16)
-        return 1;
+    if (p->n_slots < RT || p->ng <= 0 || p->ng > 16) {
+        std::fprintf(stderr,
+                     "kv_slot: resolve groups refused: n_slots %d, ng %d (floor %d, max 16)\n",
+                     p->n_slots, p->ng, RT);
+        return LEGION_KV_SLOT_TOO_FEW_SLOTS;
+    }
     resolve_groups_kernel<<<(unsigned) p->ng, RT, 0, stream>>>(*p);
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
@@ -585,11 +590,20 @@ int32_t legion_qsa_slot_append_launch(const legion_qsa_slot_append *p, cudaStrea
     return cudaGetLastError();
 }
 
+// The resolve kernel's refusal: distinct from cudaErrorInvalidValue (which is also 1), so
+// the Rust side can tell "the pool is below the floor" from "the launch itself failed".
+#define LEGION_KV_SLOT_TOO_FEW_SLOTS 100
+
 int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStream_t stream) {
     // The clock sweep looks at RT consecutive slots per step: fewer slots than threads and two
     // threads would see the same one (Strata's guard; the engine's minimum is 1,024 slots).
-    if (p->n_slots < RT)
-        return 1;
+    if (p->n_slots < RT) {
+        std::fprintf(stderr,
+                     "kv_slot: resolve refused: n_slots %d below the %d-slot floor "
+                     "(n_blocks %d, tokens %d)\n",
+                     p->n_slots, RT, p->n_blocks, p->tokens);
+        return LEGION_KV_SLOT_TOO_FEW_SLOTS;
+    }
     resolve_kernel<<<1, RT, 0, stream>>>(*p);
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
