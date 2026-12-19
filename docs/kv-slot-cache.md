@@ -547,13 +547,14 @@ hot-set 超容时两边的不同代价。
    不是机制。
 2. **FAST copy 是两路结构**（`copy_flat_body`，:566-613）：`fits_one_wave`（每 run ≤ BLOCK×16B）时
    **全部 load 进寄存器再全部 store**；否则 2× unroll 的成对 load/store 循环；BLOCK 按 max16 选
-   128/256 两档。我们的 copy 是单循环、每迭代 K/V 两路 load 先于 store、block 固定 128——
-   同方向但少两路：整块寄存器路径与 256 档是候选补件。
+   128/256 两档。**已落（`ebafb1e0`）**：`copy_body` 的 `one_wave` 路径 + `copy_block` 按最宽 run
+   选 128/256。
 3. **FAST resolve 的三笔微优化**（:339-470）：`probe_block_fast` 跳过冗余 stamp 写（同 epoch 不重写）；
    128-bit int4 向量化页查找带逐行对齐 peel（任意 cap 可用，生产 cap=2051 也走）；lookups 走 warp
-   归约免 shared atomic；`need == 0` 早退连 sweep 与 phase 3 一起跳。我们的 resolve 是标量查找
-   （BLK constexpr 移位，pow2 本已成立）、每次命中重写 stamp、shared atomic、循环级早退——
-   前三笔是候选微优化，早退等价。
+   归约免 shared atomic；`need == 0` 早退连 sweep 与 phase 3 一起跳。**已落（`ebafb1e0`/`21f68f2b`）**：
+   stamp 跳写 + `probe_block` 抽取、int4 向量化 walk（head 单线程、body 每向量重算链头、tail 同、
+   pad 哨兵）、warp 归约 lookups + block_scan 前的 fence；早退两边等价（他们的核级早退 = 我们的
+   循环级早退加同值尾写）。CPU 参考保持标量形式——去重语义逐条同构，计数恒等。
 4. **分组 copy 的 grid**：非 FAST 是 ng 定的固定 96/48/32（:779）；FAST 才 SM 定标（:766-769）。
    我们的分组 copy 恒 SM 定标（`copy_grid_x`）——比他们简单且宽卡上不劣。
 5. **reset 清计数**（`reset_kernel` :237-246 把 ctl 清零）；我们的 clear 保计数（since start）。
