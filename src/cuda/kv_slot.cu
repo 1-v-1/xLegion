@@ -26,6 +26,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
 
 extern "C" {
@@ -229,22 +230,51 @@ __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) 
 // One block per missed block (grid-stride): copy the block's K and V runs from the
 // authoritative pools into the slot. A block is 64 cells, so each run's length is a multiple
 // of 16 and both ends are 16 B aligned (the tensors' bases are): uint4 throughout.
+// Strata's FAST path (docs §10 item 4), in the shapes that apply to a fixed two-run copy:
+// both runs' loads are in flight before the first store (one wave), and the loads and the
+// stores are cache-streaming — the pools' bytes are read once per load, and a GiB of slot
+// rows outlive the L2 anyway. Strata's two other entries are already ours: the run count is
+// compile-time (two unrolled runs, no runtime-indexed array to spill), and BLK is a
+// constexpr, so the block division compiles to shifts.
 __device__ __forceinline__ void copy_body(
     const legion_qsa_slot_resolve &p, unsigned x, unsigned gx) {
     const int need = p.ctl[2];
     const int64_t kbytes = (int64_t) BLK * p.k_nb1;
     const int64_t vbytes = (int64_t) BLK * p.v_nb1;
+    const int nk = (int) (kbytes / 16);
+    const int nv = p.k_only ? 0 : (int) (vbytes / 16);
     for (int k = x; k < need; k += gx) {
         const int64_t b = p.miss_block[k], sl = p.miss_slot[k];
         const uint4 *ks = reinterpret_cast<const uint4 *>(p.k + b * kbytes);
         uint4 *kd = reinterpret_cast<uint4 *>(p.ks + sl * kbytes);
-        for (int64_t i = threadIdx.x; i < kbytes / 16; i += blockDim.x) kd[i] = ks[i];
-        if (!p.k_only) {
-            const uint4 *vs = reinterpret_cast<const uint4 *>(p.v + b * vbytes);
-            uint4 *vd = reinterpret_cast<uint4 *>(p.vs + sl * vbytes);
-            for (int64_t i = threadIdx.x; i < vbytes / 16; i += blockDim.x) vd[i] = vs[i];
+        const uint4 *vs = reinterpret_cast<const uint4 *>(p.v + b * vbytes);
+        uint4 *vd = reinterpret_cast<uint4 *>(p.vs + sl * vbytes);
+        for (int i = (int) threadIdx.x; i < nk; i += blockDim.x) {
+            const uint4 ka = __ldcs(ks + i);
+            const uint4 va = i < nv ? __ldcs(vs + i) : make_uint4(0, 0, 0, 0);
+            __stcs(kd + i, ka);
+            if (i < nv)
+                __stcs(vd + i, va);
         }
     }
+}
+
+// The copy grid scales with the device's SM count (Strata's FAST path): 96 the floor, the
+// historical grid on a small device, 256 the cap; a grouped copy splits it per group the
+// way Strata does. Cached per calling thread: each stage has its own worker thread and its
+// own device.
+static int copy_grid_x(unsigned ng) {
+    static thread_local int sms = 0;
+    if (sms == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (sms <= 0)
+            sms = 96;
+    }
+    if (ng <= 1)
+        return std::min(std::max(sms, 96), 256);
+    return std::min(std::max(64, sms / (int) ng), 128);
 }
 
 __global__ void __launch_bounds__(128) copy_kernel(legion_qsa_slot_resolve p) {
@@ -325,7 +355,7 @@ int32_t legion_qsa_slot_resolve_groups_launch(const legion_qsa_slot_resolve_grou
     resolve_groups_kernel<<<(unsigned) p->ng, RT, 0, stream>>>(*p);
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
-    copy_groups_kernel<<<dim3(64, (unsigned) p->ng), 128, 0, stream>>>(*p);
+    copy_groups_kernel<<<dim3((unsigned) copy_grid_x((unsigned) p->ng), (unsigned) p->ng), 128, 0, stream>>>(*p);
     return cudaGetLastError();
 }
 
@@ -431,7 +461,7 @@ int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStr
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
     // The copy reads ctl[2] on the device: no miss, no work (a launch is cheaper than a sync).
-    copy_kernel<<<96, 128, 0, stream>>>(*p);
+    copy_kernel<<<(unsigned) copy_grid_x(1), 128, 0, stream>>>(*p);
     return cudaGetLastError();
 }
 

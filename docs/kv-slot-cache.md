@@ -522,8 +522,11 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
    形状）；`hbm > 0` 时旁路照旧（池子有显存段可直读，税纯亏）。
 3. **定容守卫**（`n_slots ≥ n_q × (cap/page_size + 2)`；`n_slots < RT` 硬 exit）：让 overflow（我们回读
    池子的那条路）在 120K+ 也几乎不触发。代价低：加载期算一次、不满足即 warn/拒。
-4. **copy 核的 FAST 手法**（并发 run load、cache-streaming、pow2 移位、SM 定标 grid、编译期 run 数）：
-   0-ULP 精确的纯赢面，逐条搬。代价低。
+4. **copy 核的 FAST 手法**（并发 run load、cache-streaming、pow2 移位、SM 定标 grid、编译期 run 数）——
+   **已落**：两 run 的 load 同波在飞（一次 store 前全部发出）、load/store 均 cache-streaming、
+   copy grid 按 SM 数定标（96 地板 / 256 上限 / 分组按 ng 分摊，逐 worker 线程缓存）；pow2 移位与
+   编译期 run 数本已成立（BLK 是 constexpr、两 run 展开无运行时索引数组）。拷贝是纯字节搬移，
+   0-ULP 自动成立，既有逐字节测试继续罩着。
 5. **mirror 并成单次 launch**（再往前一步是写者知驻留的融合 append，可退役 blk_dirty/stale 自愈）：
    代价中→高；收益是 launch 税再砍一半。
 6. **MTP ring**（静态表 + host 回填）：MTP head 的 KV 读从 host 段回 VRAM。代价中。
