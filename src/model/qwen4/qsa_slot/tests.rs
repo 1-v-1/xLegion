@@ -545,7 +545,14 @@ fn append_parity(backend: &mut Backend) {
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
     let m = MapLayout::new(nb, ns);
     let k = input(types::F32, &[row as i64, n as i64]);
-    let v = input(types::F32, &[row as i64, n as i64]);
+    // LEGION_PARITY_VK=1 passes v == k so the kernel's V stores are skipped: tells a
+    // V-store aliasing bug from a K-store bug in one run.
+    let v_shared = std::env::var("LEGION_PARITY_VK").is_ok();
+    let v = if v_shared {
+        k.clone()
+    } else {
+        input(types::F32, &[row as i64, n as i64])
+    };
     let cells = input(types::I32, &[n as i64]);
     let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
     let slot_ne = [row as i64, (ns * KV_BLOCK + 1) as i64];
