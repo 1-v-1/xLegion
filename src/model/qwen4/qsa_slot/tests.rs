@@ -252,28 +252,30 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
     pk.set_f32(&kdat);
     pv.set_f32(&vdat);
     table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
-    cells_t.set_i32(&[66, 70]);
-    sel.set_i32(&[1, 66, -1, -1, -1]);
+    cells_t.set_i32(&[2, 6]);
+    sel.set_i32(&[1, 2, -1, -1, -1]);
 
-    // A miss: block 1 is claimed and copied, generation one.
+    // A miss: block 0 is claimed and copied, generation one.
     backend.compute(&graph).unwrap();
     let first = map.to_i32();
-    let sl = first[m.slot_of_block + 1];
-    assert!((1..=ns as i32).contains(&sl), "block 1 placed: {sl}");
+    let sl = first[m.slot_of_block];
+    assert!((1..=ns as i32).contains(&sl), "block 0 placed: {sl}");
     assert_eq!(first[m.slot_gen + (sl - 1) as usize], 1);
 
-    // A new life writes different data through the fused writer: the slot copies are
-    // refreshed at write time, so the resolve hits and the generation stands.
+    // A new life writes different data through the fused writer. The op's contract: source
+    // rows follow the write order (row i feeds cells[i]), so cells [2, 6] take rows 0 and 1;
+    // the slot copies are refreshed at write time, so the resolve hits and the generation
+    // stands.
     let fresh: Vec<f32> = kdat.iter().map(|x| *x + 11.0).collect();
     k.set_f32(&fresh);
     pk.set_f32(&fresh);
     backend.compute(&graph).unwrap();
     let second = map.to_i32();
     assert_eq!(second[m.ctl], 2, "the epoch advanced");
-    let sl2 = second[m.slot_of_block + 1];
+    let sl2 = second[m.slot_of_block];
     assert!(
         (1..=ns as i32).contains(&sl2),
-        "block 1 still placed: {sl2}"
+        "block 0 still placed: {sl2}"
     );
     assert_eq!(
         second[m.slot_gen + (sl2 - 1) as usize],
@@ -281,15 +283,18 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
         "a rewrite is a hit, not a reload"
     );
     let sk2 = sk.to_f32();
-    // The fused writer mirrors exactly the cells the writer touched (cells 66 and 70 of
-    // block 1, i.e. offsets 2 and 6): untouched cells of the slot row keep their
-    // generation-one bytes by design, so only the written offsets are asserted.
-    for c in [2usize, 6] {
-        assert_eq!(
-            sk2[(sl2 as usize - 1) * KV_BLOCK as usize + c],
-            fresh[(1 * KV_BLOCK as usize + c) * row],
-            "the slot holds the new life's K at cell {c}"
-        );
+    // The fused writer mirrors exactly the cells the writer touched (2 and 6): untouched
+    // cells of the slot row keep their generation-one bytes by design. Flat index of
+    // (row r, column j) in a [row, cols] tensor is r + j * row.
+    for (c, srcrow) in [(2usize, 0usize), (6, 1)] {
+        for r in [0usize, 1] {
+            let j = (sl2 as usize - 1) * KV_BLOCK as usize + c;
+            assert_eq!(
+                sk2[r + j * row],
+                fresh[srcrow * row + r],
+                "the slot holds the new life's K at cell {c} row {r}"
+            );
+        }
     }
 
     // An eviction (the map cleared from the host) makes the next resolve re-claim and
@@ -297,11 +302,11 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
     map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
     backend.compute(&graph).unwrap();
     let third = map.to_i32();
-    let sl3 = third[m.slot_of_block + 1];
+    let sl3 = third[m.slot_of_block];
     assert!((1..=ns as i32).contains(&sl3), "block 1 re-claimed: {sl3}");
     assert_eq!(third[m.slot_gen + (sl3 - 1) as usize], 2);
     let c = counters(&map, &m);
-    assert_eq!((c.misses, c.stale), (3, 0), "three loads, no heal");
+    assert_eq!((c.misses, c.stale), (2, 0), "two loads, no heal");
 }
 
 #[test]
@@ -334,6 +339,7 @@ fn resolve_clears_the_map_after_a_bypass() {
 
     // A map as the bypass left it: block 2 claimed in slot 1, an old epoch on it, and the
     // slot's pre-bypass bytes never refreshed.
+    table.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
     let mut pre = vec![0i32; MapLayout::len_with(nb, ns)];
     pre[m.slot_of_block + 2] = 2;
     pre[m.slot_block + 1] = 3;
@@ -402,7 +408,7 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
             nb as i32,
             1,
             1,
-            (ROW * 4 * KV_BLOCK as i64) as i32,
+            (ROW * 4) as i32,
         ],
     );
     graph.expand(node.as_output());
