@@ -137,8 +137,14 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
     if (p.clear) {
         // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies nobody
         // refreshed — unclaim every block and free every slot before this step resolves.
+        // Freeing a slot clears its whole per-slot bookkeeping, so no slot keeps a
+        // pre-bypass epoch or reference bit.
         for (int i = threadIdx.x; i < p.n_blocks; i += blockDim.x) p.slot_of_block[i] = 0;
-        for (int i = threadIdx.x; i < p.n_slots; i += blockDim.x) p.slot_block[i] = 0;
+        for (int i = threadIdx.x; i < p.n_slots; i += blockDim.x) {
+            p.slot_block[i] = 0;
+            p.slot_stamp[i] = 0;
+            p.slot_ref[i] = 0;
+        }
         __syncthreads();
     }
     const int epoch = p.ctl[0] + 1;

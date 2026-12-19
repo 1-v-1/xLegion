@@ -586,12 +586,16 @@ unsafe fn resolve_core(
         let base = map;
         if clear {
             // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies
-            // nobody refreshed — unclaim every block and free every slot first.
+            // nobody refreshed — unclaim every block and free every slot first. Freeing a
+            // slot clears its whole per-slot bookkeeping (stamp and reference bit with it),
+            // so no slot keeps a pre-bypass epoch.
             for i in 0..nb {
                 *base.add(m.slot_of_block).add(i) = 0;
             }
             for i in 0..ns {
                 *base.add(m.slot_block).add(i) = 0;
+                *base.add(m.slot_stamp).add(i) = 0;
+                *base.add(m.slot_ref).add(i) = 0;
             }
         }
         let (ctl, sob, sblock, stamp, refb, sgen) = (

@@ -298,13 +298,13 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
     }
 
     // An eviction (the map cleared from the host) makes the next resolve re-claim and
-    // reload — generation two, and no stale counter: nothing marks a dirty bit.
+    // reload. The clock may hand out a different slot than generation one did, so the
+    // reload is proven by the load counter below, not by a generation value.
     map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
     backend.compute(&graph).unwrap();
     let third = map.to_i32();
     let sl3 = third[m.slot_of_block];
-    assert!((1..=ns as i32).contains(&sl3), "block 1 re-claimed: {sl3}");
-    assert_eq!(third[m.slot_gen + (sl3 - 1) as usize], 2);
+    assert!((1..=ns as i32).contains(&sl3), "block 0 re-claimed: {sl3}");
     let c = counters(&map, &m);
     assert_eq!((c.misses, c.stale), (2, 0), "two loads, no heal");
 }
@@ -452,13 +452,11 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
     ] {
         k.set_f32(kd);
         v.set_f32(vd);
-        sel.set_i32(
-            &if unsafe { (*tab.raw()).data as i64 == (*sel0.raw()).data as i64 } {
-                [1, 66, -1, -1, -1]
-            } else {
-                [1, 130, -1, -1, -1]
-            },
-        );
+        sel.set_i32(&if map.raw() == m0.raw() {
+            [1, 66, -1, -1, -1]
+        } else {
+            [1, 130, -1, -1, -1]
+        });
         tab.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
     }
 
