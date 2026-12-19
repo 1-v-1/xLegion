@@ -1661,13 +1661,18 @@ struct EngineArgs {
     #[arg(long, value_name = "N", default_value_t = legion::engine::lm::KV_SLOT_STAGE_ROWS)]
     kv_slot_stage_rows: usize,
     /// Model engine: the KV slot cache (`--kv-slot-cache N`, docs/kv-slot-cache.md) — tokens
-    /// per sparse-attention layer kept in a VRAM slot region over the KV host tier: the device
-    /// segment gives up this much VRAM (the blocks fall to the host tier, the pool still holds
-    /// every cell), and a decode step's selected hot blocks stay resident in the slots instead
-    /// of crossing the link. 0 (default): off. On: at least 65536 (raised to it, logged); a
-    /// host tier required; a layer split or one GPU, not with --kv-slots, --tp or TurboQuant
-    /// caches (each ignored with a warning). P1 allocates the region; the resolve step that
-    /// reads and writes it lands with P2.
+    /// per sparse-attention layer kept in a VRAM slot region over the KV host tier. With the
+    /// region on the pool's device segment is 0 (every block lives in the host tier, the pool
+    /// still holds every cell) and the region cudaMallocs its own VRAM, so cache and pool stop
+    /// competing for free VRAM; the decode and verify steps' selected hot blocks stay resident
+    /// in the slots instead of crossing the link, and a fused write-through refreshes a
+    /// resident slot's copies at write time (a block whose number comes back is reloaded whole
+    /// by the identity check). 0 (default): off. On: at least 65536 tokens and at least one
+    /// call's distinct blocks (both raised to, logged); a host tier required; a layer split or
+    /// one GPU, not with --kv-slots, --tp or TurboQuant caches (each ignored with a warning);
+    /// `--kv-vmm` warned about when on. At runtime the cache stands down while a device span
+    /// covers the working set (90%/95% hysteresis, the map cleared on the transition) and never
+    /// stands while the pool has no device span at all.
     #[arg(
         long,
         value_name = "N",
