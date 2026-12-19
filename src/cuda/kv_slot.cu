@@ -32,6 +32,7 @@
 extern "C" {
 
 constexpr int BLK = 64;   // positions per KV block
+constexpr int SHIFT = 6;  // BLK is a power of two: the block division is a shift
 constexpr int RT = 1024;  // the resolve block (Strata's)
 
 struct legion_qsa_slot_resolve {
@@ -96,8 +97,37 @@ __device__ int slot_block_scan(int v, int *warp_sums, int &total) {
     return excl;
 }
 
+// One selected block: stamp and reference a resident hit (skipping the rewrite when this
+// call's stamp is already in place — a block named by two queries' selections), claim a
+// missing one exactly once into the miss list.
+__device__ __forceinline__ void probe_block(
+    const legion_qsa_slot_resolve &p, const int32_t *tab, int b, int epoch, int claimed, int &s_nmiss) {
+    const int sl_raw = p.slot_of_block[b];
+    if (sl_raw >= 1 && sl_raw <= p.n_slots) {
+        const int sl = sl_raw - 1;
+        if (p.slot_block[sl] == b + 1) {
+            if (p.slot_stamp[sl] != epoch) {
+                p.slot_stamp[sl] = epoch;
+                p.slot_ref[sl] = 1;
+            }
+        } else if (atomicCAS(&p.slot_of_block[b], sl_raw, 0) == sl_raw) {
+            // Stale (docs §4.7-3): the slot holds cells of an earlier life under this block
+            // number, or another block's number is in it. Give the slot back and take the
+            // block as a miss — the copy refills every cell. The CAS on the read value keeps
+            // two threads of one call (a verify step's rows sharing a block) from claiming
+            // it twice.
+            p.slot_block[sl] = 0;
+            if (atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
+                p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+            }
+        }
+    } else if (sl_raw == 0 && atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
+        p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+    }
+}
+
 __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
-    __shared__ int s_nmiss, s_lookups, s_cut, s_evicted;
+    __shared__ int s_nmiss, s_cut, s_evicted;
     __shared__ int warp_sums[32];
     if (p.clear) {
         // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies nobody
@@ -110,55 +140,94 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
     const int claimed = p.n_slots + 1;
     if (threadIdx.x == 0) {
         s_nmiss = 0;
-        s_lookups = 0;
         s_evicted = 0;
     }
     __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once.
+    // The positions load 128 bits at a time with per-row alignment peeling (Strata's
+    // resolve_body_fast): one load per four positions, the head and tail scalar, the dedup
+    // chain carried across vectors by `prev_b`. A negative position is a pad: it never looks
+    // up and arms the chain with a sentinel, exactly as the scalar form's `continue` did.
     int lookups = 0;
     for (int tt = 0; tt < p.tokens; ++tt) {
         const int32_t *row = p.sel + (int64_t) tt * p.sel_row;
         const int count = row[0];
         const int32_t *tab = p.table + (int64_t) (tt / p.n_tok) * p.table_width;
-        for (int i = threadIdx.x; i < count; i += RT) {
-            const int pos = row[1 + i];
-            if (pos < 0)
-                continue;
-            const int b_cell = pos / BLK;
-            if (i > 0 && row[i] / BLK == b_cell)
-                continue;  // positions ascending: one lookup per block
-            ++lookups;
-            const int b = tab[b_cell];
-            const int sl_raw = p.slot_of_block[b];
-            if (sl_raw >= 1 && sl_raw <= p.n_slots) {
-                const int sl = sl_raw - 1;
-                if (p.slot_block[sl] == b + 1) {
-                    // A block named by two queries' selections is looked up once per row and
-                    // once more across rows: the second lookup finds this call's stamp already
-                    // in place and skips the rewrite (Strata's probe_block_fast, same value).
-                    if (p.slot_stamp[sl] != epoch) {
-                        p.slot_stamp[sl] = epoch;
-                        p.slot_ref[sl] = 1;
-                    }
-                } else if (atomicCAS(&p.slot_of_block[b], sl_raw, 0) == sl_raw) {
-                    // Stale (docs §4.7-3): the slot holds cells of an earlier life under this
-                    // block number (the write-through dirtied it), or another block's number is
-                    // in it. Give the slot back and take the block as a miss — the copy refills
-                    // every cell, so a reuse under the same number reads only this life's data.
-                    // The CAS on the read value keeps two threads of one call (a verify step's
-                    // rows sharing a block) from claiming it twice.
-                    p.slot_block[sl] = 0;
-                    if (atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
-                        p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
-                    }
+        const int32_t *qi = row + 1;
+        const int head = (int) ((-(reinterpret_cast<uintptr_t>(qi) >> 2)) & 3u);
+        const int stride4 = (count + 3) >> 2;
+        int prev_b = -1;
+        // The head peel is fewer than four elements: one thread walks it in order, so the
+        // chain enters the body vectors intact (the body recomputes its chain head from
+        // memory either way).
+        if (threadIdx.x == 0) {
+            for (int i = 0; i < std::min(head, count); ++i) {
+                const int raw = qi[i];
+                if (raw < 0) {
+                    prev_b = -2;
+                    continue;
                 }
-            } else if (sl_raw == 0 && atomicCAS(&p.slot_of_block[b], 0, claimed) == 0) {
-                p.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                const int b = raw >> SHIFT;
+                if (b != prev_b) {
+                    ++lookups;
+                    probe_block(p, tab, b, epoch, claimed, s_nmiss);
+                }
+                prev_b = b;
+            }
+        }
+        for (int j = threadIdx.x; j < stride4; j += RT) {
+            const int base = head + (j << 2);
+            if (base + 3 < count) {
+                const int4 v = *reinterpret_cast<const int4 *>(qi + base);
+                const int raw[4] = {v.x, v.y, v.z, v.w};
+                int pb = (base > 0) ? (qi[base - 1] >> SHIFT) : -1;
+                for (int k = 0; k < 4; ++k) {
+                    if (raw[k] < 0) {
+                        pb = -2;
+                        continue;
+                    }
+                    const int b = raw[k] >> SHIFT;
+                    if (b != pb) {
+                        ++lookups;
+                        probe_block(p, tab, b, epoch, claimed, s_nmiss);
+                    }
+                    pb = b;
+                }
+                prev_b = pb;
+            } else {
+                int pb = (base > 0) ? (qi[base - 1] >> SHIFT) : -1;
+                for (int i = base; i < count; ++i) {
+                    const int raw = qi[i];
+                    if (raw < 0) {
+                        pb = -2;
+                        continue;
+                    }
+                    const int b = raw >> SHIFT;
+                    if (b != pb) {
+                        ++lookups;
+                        probe_block(p, tab, b, epoch, claimed, s_nmiss);
+                    }
+                    pb = b;
+                }
+                prev_b = pb;
             }
         }
     }
-    if (lookups > 0)
-        atomicAdd(&s_lookups, lookups);  // most threads see none: skip the shared atomic
+    // The lookups sum goes through warp reductions, no shared atomic (Strata's fast path):
+    // every thread's count is exact, and the total is the same number either way.
+    for (int o = 16; o > 0; o >>= 1)
+        lookups += __shfl_down_sync(0xffffffffu, lookups, o);
+    if ((threadIdx.x & 31) == 0)
+        warp_sums[threadIdx.x >> 5] = lookups;
+    __syncthreads();
+    int total_lookups = 0;
+    if (threadIdx.x < 32) {
+        int v = warp_sums[threadIdx.x];
+        for (int o = 16; o > 0; o >>= 1)
+            v += __shfl_down_sync(0xffffffffu, v, o);
+        total_lookups = v;
+    }
+    // block_scan reuses warp_sums below: fence the read above before it is overwritten.
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp ==
     // epoch) is never taken; a referenced one loses its bit as the hand passes it and is taken
@@ -217,7 +286,7 @@ __device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
             p.ctl[3] = 1;
         unsigned long long *c = reinterpret_cast<unsigned long long *>(p.ctl + 4);
         c[0] += (unsigned long long) placed;   // misses (loads)
-        c[1] += (unsigned long long) s_lookups;
+        c[1] += (unsigned long long) total_lookups;
         c[2] += 1ull;                          // calls
         c[4] += (unsigned long long) s_evicted; // the slots the loads took over
     }
