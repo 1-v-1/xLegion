@@ -450,6 +450,7 @@ mod cuda {
             stream: *mut c_void,
         ) -> i32;
         pub fn legion_qsa_slot_append_launch(p: *const SlotAppend, stream: *mut c_void) -> i32;
+        pub fn cudaMemsetAsync(p: *mut c_void, v: i32, n: usize, stream: *mut c_void) -> i32;
     }
 }
 
@@ -474,12 +475,15 @@ unsafe fn cuda_resolve(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         let base = map.data as *mut i32;
         if params[3] != 0 {
             // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies
-            // nobody refreshed — unclaim every block and free every slot first.
-            for i in 0..nb {
-                *base.add(m.slot_of_block).add(i) = 0;
-            }
-            for i in 0..ns {
-                *base.add(m.slot_block).add(i) = 0;
+            // nobody refreshed — unclaim every block and free every slot first. On the
+            // device: the map lives in VRAM, and a host loop over `base` would dereference
+            // a device pointer — the SIGSEGV the box hit on the step after the first
+            // stand-down toggle.
+            for (off, count) in [(m.slot_of_block, nb), (m.slot_block, ns)] {
+                let e = cuda::cudaMemsetAsync(base.add(off).cast(), 0, count * 4, stream);
+                if e != 0 {
+                    return Err(format!("qsa_slot_resolve: the clear failed ({e})"));
+                }
             }
         }
         let tokens = sel.ne[1] as usize;
