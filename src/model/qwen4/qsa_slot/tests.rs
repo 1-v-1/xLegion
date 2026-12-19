@@ -26,8 +26,16 @@ fn cpu() -> Backend {
     b
 }
 
+/// The full suite runs its tests in parallel threads; these rigs' tensors live in the
+/// process-wide meta-buffer pool, and parallel Contexts were observed corrupting them
+/// (garbage slot indices and misaligned pool bytes only under parallel runs; green in
+/// isolation). Serialize the rigs until the pool's lifetime is proven sound.
+static RIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn the_readers_derive_the_pool_size_from_the_tensors() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     // `pool_and_slots` is how the ops learn the pool's block count at graph time (the CUDA
     // side does the same arithmetic): the map's length carries two block-sized arrays, so
     // the derivation has to invert them exactly (a regression here mis-places every map
@@ -45,6 +53,8 @@ fn the_readers_derive_the_pool_size_from_the_tensors() {
 
 #[test]
 fn resolve_places_misses_and_copies() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let (nb, ns) = (8, 4);
     let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
@@ -142,6 +152,8 @@ fn resolve_places_misses_and_copies() {
 
 #[test]
 fn resolve_stamps_hits_on_the_next_epoch() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let (nb, ns) = (8, 4);
     let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
@@ -195,6 +207,8 @@ fn resolve_stamps_hits_on_the_next_epoch() {
 
 #[test]
 fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     // The fused writer (docs §10 item 5) refreshes the slot copies at write time, so a
     // same-block rewrite is a hit with the generation untouched; an evicted block is
     // re-claimed and reloaded like any miss — and nothing marks a dirty bit any more.
@@ -324,6 +338,8 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
 
 #[test]
 fn resolve_clears_the_map_after_a_bypass() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let (nb, ns) = (8, 4);
     let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
@@ -386,6 +402,8 @@ fn resolve_clears_the_map_after_a_bypass() {
 
 #[test]
 fn resolve_groups_places_each_layer_in_its_own_map() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let (nb, ns) = (8, 4);
     let ctx = Context::new(96, 96);
     let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
@@ -510,6 +528,8 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
 
 #[test]
 fn append_matches_set_rows_byte_for_byte() {
+    let _rig = RIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     // The fused write-through (docs §10 item 5) must land the same bytes ggml's set_rows
     // would, on the pool and on the slots alike: the destination type's from_float, row for
     // row (q8_0's per-32-block amax / d / id / roundf, K and V separately).

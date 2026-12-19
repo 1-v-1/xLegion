@@ -251,7 +251,14 @@ fn gather_waits_for_late_arrivals_within_the_window() {
 }
 
 #[test]
+
+/// Parallel full-suite runs corrupt this test's tensors through the process-wide
+/// meta-buffer pool (garbage only under parallelism); serialize it like the qsa_slot rigs.
+static WAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn gather_stops_at_the_cap() {
+    let _wave = WAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let (tx, rx) = channel();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let s = stop.clone();
