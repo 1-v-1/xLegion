@@ -357,6 +357,17 @@ fn launched(name: &str, code: i32) -> Result<(), String> {
         100 => Err(format!(
             "{name}: unsupported shape (pool below the 1024-slot resolve floor)"
         )),
+        // The launchers attribute their own failures and print the counts to stderr; the
+        // code bands say which launch failed.
+        200..=299 => Err(format!(
+            "{name}: resolve launch failed (stderr has the counts)"
+        )),
+        300..=399 => Err(format!(
+            "{name}: copy launch failed (stderr has the counts)"
+        )),
+        400..=499 => Err(format!(
+            "{name}: append launch failed (stderr has the counts)"
+        )),
         1 => Err(format!("{name}: CUDA launch failed with an invalid value")),
         e => Err(format!("{name}: CUDA launch failed ({e})")),
     }

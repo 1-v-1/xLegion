@@ -590,8 +590,21 @@ __global__ void append_kernel(legion_qsa_slot_append p) {
 int32_t legion_qsa_slot_append_launch(const legion_qsa_slot_append *p, cudaStream_t stream) {
     if (p->n <= 0)
         return 0;
+    // Clear any stale async error first: cudaGetLastError reports the last error of any
+    // earlier op on this thread, and without the clear a failing launch here would be
+    // blamed on whichever op polls next.
+    cudaGetLastError();
     append_kernel<<<(unsigned) p->n, 256, 0, stream>>>(*p);
-    return cudaGetLastError();
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr,
+                     "kv_slot: append launch failed: %s (n %d row %d k_type %d row_bytes %d "
+                     "n_blocks %d n_slots %d)\n",
+                     cudaGetErrorString(e), p->n, p->row, p->k_type, p->row_bytes, p->n_blocks,
+                     p->n_slots);
+        return 400 + (int) e;
+    }
+    return 0;
 }
 
 int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStream_t stream) {
@@ -604,13 +617,27 @@ int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStr
                      p->n_slots, RT, p->n_blocks, p->tokens);
         return LEGION_KV_SLOT_TOO_FEW_SLOTS;
     }
+    cudaGetLastError();
     resolve_kernel<<<1, RT, 0, stream>>>(*p);
-    if (cudaGetLastError() != cudaSuccess)
-        return cudaGetLastError();
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr,
+                     "kv_slot: resolve launch failed: %s (nb %d ns %d tokens %d n_tok %d "
+                     "clear %d k_only %d sel_row %d table_width %d)\n",
+                     cudaGetErrorString(e), p->n_blocks, p->n_slots, p->tokens, p->n_tok,
+                     p->clear, p->k_only, p->sel_row, p->table_width);
+        return 200 + (int) e;
+    }
     // The copy reads ctl[2] on the device: no miss, no work (a launch is cheaper than a sync).
     const unsigned blk = copy_block(p->k_nb1 * BLK, p->v_nb1 * BLK);
     copy_kernel<<<(unsigned) copy_grid_x(1), blk, 0, stream>>>(*p);
-    return cudaGetLastError();
+    e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "kv_slot: copy launch failed: %s (grid %u blk %u ns %d)\n",
+                     cudaGetErrorString(e), (unsigned) copy_grid_x(1), blk, p->n_slots);
+        return 300 + (int) e;
+    }
+    return 0;
 }
 
 
