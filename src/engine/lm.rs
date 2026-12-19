@@ -6101,6 +6101,14 @@ impl LmEngine {
             hp.arch.indexed(il)
         });
         if let Some(p) = &slot_plan {
+            if cfg.switches.kv_vmm.is_some() {
+                // The doc's §4.2 promised this warn; the code never had it. Both take free
+                // VRAM — the region cudaMallocs at load, the vmm tail maps after it — and
+                // neither yields to the other in code.
+                tracing::warn!(
+                    "--kv-vmm and --kv-slot-cache both take free VRAM: the slot region                      cudaMallocs at load and the vmm tail maps after it; whichever loses                      finds less room (docs/kv-slot-cache.md §4.2)"
+                );
+            }
             let why = if cfg.tp > 1 {
                 Some("--tp keeps its own KV pools")
             } else if exec.kv_slot_blocks() > 0 {
