@@ -529,7 +529,13 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
    0-ULP 自动成立，既有逐字节测试继续罩着。
 5. **mirror 并成单次 launch**（再往前一步是写者知驻留的融合 append，可退役 blk_dirty/stale 自愈）：
    代价中→高；收益是 launch 税再砍一半。
-6. **MTP ring**（静态表 + host 回填）：MTP head 的 KV 读从 host 段回 VRAM。代价中。
+6. **MTP ring**（静态表 + host 回填）——**已查、判为小赢**：head 的读是**滑窗**（`mtp_window` 的连续
+   尾 span），不是散点；现有机制已覆盖大头——#352 的 staging slots 给 head 池（`exec.rs:1443` 的
+   `mtp.stage_bytes`）、spill 时 `hot_first` 把 head 的环层排进 VRAM 优先（`exec.rs:1454-1457`，
+   「first into a spilled pool, so in VRAM rather than in the host memory past it」）。Strata 的静态表
+   ring 多给的只有「窗口块永久驻留 VRAM、不进 staging 循环」这一档：窗口 ~64 块 × ~70 KB ≈ 4.5 MB/
+   草稿步，链路 ~90 µs/步，占步长 ~1%。做 ring = head 池 slot 区 + 静态表 + resume 回填，代价中、
+   赢面 ~1% → 排在验证欠账后面，等真机数据再定。
 7. **会话重置/回填**（`kv_stream_reset`、ring restore）：等会话持久化再补。代价低但无前置收益。
 
 顺序 1 > 2 > 3 > 4 > 5 > 6 > 7；1–4 都不动正确性面（parity 判据不变），5–6 动写/读路径各加一组对拍。
