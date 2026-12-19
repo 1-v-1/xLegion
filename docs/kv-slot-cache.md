@@ -606,7 +606,8 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
 3. **greedy**（逐字节对拍）：`./scripts/kv_slot_check.sh greedy` → 期望
    on 与 off 的输出**逐字节相同**（`--deterministic --prefix-cache-states 0 --spec-fixed`）。
    这一档现在罩着融合写者与 copy FAST 两笔写路径改动。
-4. **ab**（20K 与 120K、并发 1 与 4）：`./scripts/kv_slot_check.sh ab` → 期望
+4. **ab**（20K 与 120K × 并发 1 与 4，`KV_SLOT_AB_CTX` / `KV_SLOT_AB_CONC` 可覆盖；
+   每臂一次 serve 跑完整个矩阵——prompt 与并发是 bench 参数）：`./scripts/kv_slot_check.sh ab` → 期望
    - 20K：on ≈ off（旁路在 hbm=0 自退、流式接上后 on 不再吃 8.14s 的形状；
      对照 off 3.47s，on 应在 ±15% 内）；
    - 120K 与 C=4：on **优于** off（工作集超显存段时流式+守卫的赢面窗口）；

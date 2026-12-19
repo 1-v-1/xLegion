@@ -8,7 +8,9 @@
 #   scripts/kv_slot_check.sh log      serve with the cache on; print the startup log's
 #                                     slot-cache / host-tier lines (the VRAM accounting)
 #   scripts/kv_slot_check.sh greedy   determinism.py runs, cache off vs on, byte-compared
-#   scripts/kv_slot_check.sh ab       one 200K-prompt bandwidth run per arm: decode tok/s and
+#   scripts/kv_slot_check.sh ab       the acceptance matrix per arm (docs §12 item 4):
+#                                     20K and 120K prompts at C=1 and C=4 (override with
+#                                     KV_SLOT_AB_CTX / KV_SLOT_AB_CONC), decode tok/s and
 #                                     the server's kv_slot counters, off vs on
 #
 # Environment: KV_SLOT_MODEL / KV_SLOT_DRAFT (the GGUFs; defaulted to the unsloth snapshot
@@ -138,9 +140,17 @@ ab)
         log=/tmp/kv_slot_ab_$arm.log
         pid=$(serve_bg "$log" "$armflag")
         wait_port "$pid" "$log"
-        echo "== $arm =="
-        "$BIN" bench --workload bandwidth --prompt-tokens 200000 --concurrency 4 \
-            --gen-tokens 256 --url "http://127.0.0.1:$PORT"
+        # The acceptance matrix (docs §12 item 4): the 20K arm is the post-gate parity
+        # check, the 120K arm the streaming+guard winning window; C=1 and C=4 because
+        # the decode low-utilisation story is per-concurrency. Prompt tokens and
+        # concurrency are bench parameters — one serve per arm carries the whole grid.
+        for ctx in ${KV_SLOT_AB_CTX:-20000 120000}; do
+            for conc in ${KV_SLOT_AB_CONC:-1 4}; do
+                echo "== $arm ctx=$ctx conc=$conc =="
+                "$BIN" bench --workload bandwidth --prompt-tokens "$ctx" --concurrency "$conc" \
+                    --gen-tokens 256 --url "http://127.0.0.1:$PORT"
+            done
+        done
         # The server stats line carries the counters (docs §4.9).
         grep -o "kv_slot_[a-z]*=[0-9]*" "$log" | tail -8 || true
         stop "$pid"
