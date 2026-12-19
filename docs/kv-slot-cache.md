@@ -625,6 +625,12 @@ hot-set 超容时两边的不同代价。
 （`--gpus 6 --ctx-size 1000000 --kv-cache-tokens … --kv-host-tokens 4194304 --cache-type-k/v q8_0 --spec mtp --spec-k 2 --qsa-attn-chain --qsa-scores-tc --speed-projection on`）。
 入口一律 `scripts/kv_slot_check.sh <档>`；on 臂的驻留 token 数用 `KV_SLOT_TOKENS`
 覆盖（缺省 98304，高于地板 65536 与常见形态的守卫值，缺省不触发抬升行）。
+小机器/异形状另三个杠杆：`KV_SLOT_GPUS`（缺省 6）、`KV_SLOT_CACHE_TOKENS` 与
+`KV_SLOT_HOST_TOKENS`（缺省 131072 / 4194304，宿主生产值）。注意 AC922 类机器上
+host tier 走设备可寻址内存：`KV_SLOT_HOST_TOKENS` 是设备侧字节，2 卡容器装不下
+4194304（=13.8 GiB 设备侧），off 臂会启动 OOM——容器跑档用 1048576。
+on 臂服务若死在启动期（region 与 weight staging 抢显存），脚本自动减半 SLOTS 重试
+（下限 65536）并打印落到的值；那是 harness 兜底，不是错误。
 
 1. **test**（CPU 单测）：`./scripts/kv_slot_check.sh test` → 期望 8+7 全过
    （slot_cache 8：无 plan/取层/地板抬升/布局连续/长度反演/字节覆盖/旁路滞回/守卫；
@@ -654,3 +660,19 @@ hot-set 超容时两边的不同代价。
 
 任何一档红了：把该档全日志贴回即可；计数器读数在 `--bandwidth` 表的 `kv_slot_*` 列与 TUI
 的 `draw_kv` 四行里同源。
+
+### 12.1 已知问题（2026-12-19 容器与宿主实测归档）
+
+- **长提示的逐请求实例噪声**：26K token 提示下同服三请求第 0 字符即分叉（off 臂、
+  确定性三件套、容器形状实测）；短提示（~200 token）同服重复全同。sanitizer 五跑
+  （initcheck 热核/全仪表、memcheck、synccheck、racecheck）全清、九维旗标 bisect 清、
+  cuBLAS 工作区清、tie-break 清、KV 放置判别清 ⇒ 非内存 bug、非旗标、非放置、非 tie、
+  非 cuBLAS；机制候选指向物理块布局/实例状态相关的归约序（未证）。后果：**greedy 档的
+  字节级 parity 在长提示上任何机器不可测**；chat 短步的跨臂逐字节 same 留作回归金丝雀
+  （stage5 容器实测 same）。parity 线处置（改判四件线／产品修 gather 归约序／搁置）
+  待决定，决定前不得把 greedy 档的 EXIT=1 读成 slot 路径缺陷（off 臂自比也分叉已证）。
+- **全量 `cargo test --lib` 的四例顺序依赖 flaky**（qsa_slot 两 rig、cvec 投影、waves
+  gather）：毒源定位到 resolve_groups 单测（skip 它则模块全绿；独跑绿、全量红），机制
+  （哪一笔越界写）未审计完；filtered 验收线（test 档）不受影响。
+- **on 臂启动 OOM（region 与 weight staging 抢显存）**：产品 fit 修正（shrink-to-fit 或
+  硬拒+建议）开放未做；脚本 serve_up 减半重试是 harness 兜底。
