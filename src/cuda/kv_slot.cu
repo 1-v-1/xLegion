@@ -519,7 +519,10 @@ __global__ void append_kernel(legion_qsa_slot_append p) {
     const int64_t slot_row =
         (sl >= 1 && sl <= p.n_slots) ? (int64_t) (sl - 1) * BLK + off : (int64_t) p.n_slots * BLK;
     const int vals = p.row;
-    const bool f32src = p.k_type == 30;
+    // ggml's GGML_TYPE_F32 is 0 (30 is BF16); the CPU reference compares against the
+    // enum constant, and the kernel must agree byte for byte or it reads an f32 source
+    // as f16 and quantizes garbage.
+    const bool f32src = p.k_type == 0;
     const int64_t src = (int64_t) c * vals * (f32src ? 4 : 2);
     char *pk = p.pk + (int64_t) cell * p.row_bytes;
     char *sk = p.sk + slot_row * p.row_bytes;
