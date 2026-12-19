@@ -641,9 +641,15 @@ hot-set 超容时两边的不同代价。
    - 120K 与 C=4：on **优于** off（工作集超显存段时流式+守卫的赢面窗口）；
    - `kv_slot_*` 计数：120K 档 `overflow` 应≈0（守卫 `n_slots ≥ n_q×(cap/64+2)` 已生效）、
      `stale` 恒 0（融合写者退役了脏位）、`hits/misses` 比例随并发上升。
-5. **log**（启动日志）：`./scripts/kv_slot_check.sh log` → 期望三行：
-   `KV slot cache: … raised to …`（若守卫抬高了 token 数会写明）、cap 行（hbm=0 下无 cap）、
-   旁路状态行（hbm=0 ⇒ 旁路不站）。
+5. **log**（启动日志）：`./scripts/kv_slot_check.sh log` → 按形态期望这些行
+   （`560c8bc8`/`38d0d56b` 起逐条条件发射）：
+   - plan 行 `KV slot cache: a VRAM hot-slot region over the host tier`（region 开即有）；
+   - 抬升行（仅当 token 数被抬）：措辞分**地板**（clock-sweep floor）与**守卫**
+     （one call's distinct blocks）两种；
+   - 无设备段行（仅 hbm=0）：`the bypass never stands and the streaming resolve/copy serves every step`；
+   - cap 行（仅 region 关且让位被截）：`the give-up is capped at half the device segment's blocks`；
+   - 被忽略行（仅违例）：`--kv-slot-cache N: ignored (…)`；
+   serve 期间另有意外的跳变行 `stand-down toggled`（滞回翻面时）。
 
 任何一档红了：把该档全日志贴回即可；计数器读数在 `--bandwidth` 表的 `kv_slot_*` 列与 TUI
 的 `draw_kv` 四行里同源。
