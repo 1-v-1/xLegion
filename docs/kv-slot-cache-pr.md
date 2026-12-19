@@ -47,6 +47,19 @@ and reported at load, bypassed at runtime when it cannot win.
   determinism's, and every user-facing sentence — the design doc, the flag
   page, the flag's help string — describes the cache as it is, including the
   `--kv-vmm` warning and the runtime stand-down.
+- A second close-read pass over Strata's 835-line kernel file landed its
+  micro-structures the first pass never reached: the copy's two-path shape
+  (whole-block loads into registers when both runs fit one wave, the paired
+  loop otherwise) with the 128/256 block pick by widest run, the resolve's
+  stamp-write skip, the 128-bit vectorised selection walk with per-row
+  alignment peeling, and the warp-reduced lookups sum — all bit-identical
+  transformations, all covered by the byte-exact tests on the CPU side and by
+  the box's build and parity runs on the CUDA side.
+- The startup log now states what an operator needs before misreading a slow
+  start: which raise bound moved their number (floor or guard), that a
+  region-on pool keeps no device span and so never stands down, and a line
+  per stand-down toggle; the cap line stays silent where there is no device
+  segment to cap.
 
 # Testing
 
