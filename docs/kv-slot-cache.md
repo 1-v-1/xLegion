@@ -514,9 +514,12 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
    不是层，其逐层路径同样每层每步 resolve+copy 两次 launch（verify.cpp:3647/3674）。分组核保留
    （已测、零风险）供窗口/多 map 用例；**每层 launch 差的对治因此落在第 5 件**（mirror 单 launch /
    融合写者）——那是与 Strata 每层两次 launch 之外唯一的差。
-2. **prompt staging**（`kv_stage_from_host` / `kv_unstage_to_host`）：前缀 DMA 整段进 VRAM staging pool、
-   attention 跑驻留副本、DMA 写回。NVLink ~50–68 GB/s 对 HBM ~894 GB/s（§9.1），staging 把每字节的
-   链路 pass 压成一次。代价中高：per-stage staging pool + capture 路径改动。
+2. **prompt staging**（`kv_stage_from_host` / `kv_unstage_to_host`）——**已查并改判**：staging 服务的是
+   **连续前缀 span**（dense 路径 `paged::Tier`，#352，逐 chunk copy→read）；QSA 的选择是**散点 top_k**，
+   连续 span 的 staging 对不上散点读的访问形状。散点读的同效胜者就是**流式本身**（resolve/copy = 把选中
+   块搬进 VRAM），其税已被 item 1/5 砍到每层每步 3 次 launch。连带修正：**旁路加 `hbm > 0` 闸**——
+   `hbm = 0` 时账本整本在 host，散点直读就是慢路径，流式才是快路径（20K on-arm 8.14s 即旁路误开的
+   形状）；`hbm > 0` 时旁路照旧（池子有显存段可直读，税纯亏）。
 3. **定容守卫**（`n_slots ≥ n_q × (cap/page_size + 2)`；`n_slots < RT` 硬 exit）：让 overflow（我们回读
    池子的那条路）在 120K+ 也几乎不触发。代价低：加载期算一次、不满足即 warn/拒。
 4. **copy 核的 FAST 手法**（并发 run load、cache-streaming、pow2 移位、SM 定标 grid、编译期 run 数）：

@@ -670,9 +670,11 @@ impl KvPool {
     }
 
     /// Whether the runtime bypass stands (docs §4.6): the cache machinery is down, the
-    /// attention reads the pools.
+    /// attention reads the pools. Only while the pool has a device span to read from: with
+    /// every block in the host tier the pools *are* the slow path, and the streaming
+    /// resolve/copy is the fast one — the bypass would stand down on its own there.
     pub fn slot_bypass(&self) -> bool {
-        self.slot_bypass.load(std::sync::atomic::Ordering::Relaxed)
+        self.slot_bypass.load(std::sync::atomic::Ordering::Relaxed) && self.hbm_blocks > 0
     }
 
     /// The controller's drive: whether the bypass stands now.
