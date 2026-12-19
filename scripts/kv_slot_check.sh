@@ -43,15 +43,34 @@ need_model() {
 
 # The run that motivated the feature (6 V100s, layer split, MTP, long dataflow), minus the
 # knob under test and --deterministic (a greedy-run-only flag).
-flags=(--model "$MODEL" --port "$PORT" --device cuda --gpus 6
+GPUS=${KV_SLOT_GPUS:-6}
+flags=(--model "$MODEL" --port "$PORT" --device cuda --gpus "$GPUS"
     --max-seqs 16 --ctx-size 1000000
-    --prefix-cache-states 16 --spec mtp --spec-draft "$DRAFT" --spec-k 2
+    --spec mtp --spec-draft "$DRAFT" --spec-k 2
     --qsa-attn-chain --qsa-scores-tc --ple-ops
     --long-dataflow --weights-fp16 load --weights-fp16-gates
     --long-pipeline-micro 3072 --hc-fuse --long-dataflow-peer
     --kv-cache-tokens 131072 --speed-projection on --kv-admission on-demand
     --kv-host-tokens 4194304
     --cache-type-k q8_0 --cache-type-v q8_0 --mtp-window 32768)
+
+serve_up() { # serve_up <log> <arm> <prefix flags...>: start and wait; a dead on-arm
+             # server retries at half the slots (the region competes with weight staging
+             # for VRAM on tight boxes; the floor is the slot cache's own 65536 minimum)
+    local log=$1 arm=$2; shift 2
+    local slots=$SLOTS pid attempt=0
+    while :; do
+        local flags=("$@")
+        if [ "$arm" = on ]; then flags+=(--kv-slot-cache="$slots"); else flags+=(--kv-slot-cache=0); fi
+        pid=$(serve_bg "$log" "${flags[@]}")
+        wait_port "$pid" "$log" && { echo "$pid"; return 0; }
+        [ "$arm" = on ] && [ $attempt -lt 2 ] || return 1
+        attempt=$((attempt + 1))
+        slots=$((slots / 2))
+        [ "$slots" -ge 65536 ] || return 1
+        echo "on-arm server died at startup; retrying with --kv-slot-cache=$slots" >&2
+    done
+}
 
 wait_port() { # wait_port <pid> <log>: the port comes up, the server dies, or thirty minutes pass
     local pid=$1 log=$2 waited=0 state
@@ -118,13 +137,10 @@ log)
 greedy)
     need_model
     for arm in off on; do
-        if [ "$arm" = on ]; then armflag="--kv-slot-cache=$SLOTS"; else armflag="--kv-slot-cache=0"; fi
         log=/tmp/kv_slot_greedy_$arm.log
         # `--deterministic` requires prefix caching off (and the draft temperature at 0, which
-        # is the default); `--spec-fixed` per determinism.py's note for runs with drafts. The
-        # later `--prefix-cache-states 0` overrides the base 16 (clap: last wins).
-        pid=$(serve_bg "$log" --deterministic --prefix-cache-states 0 --spec-fixed "$armflag")
-        wait_port "$pid" "$log"
+        # is the default); `--spec-fixed` per determinism.py's note for runs with drafts.
+        pid=$(serve_up "$log" "$arm" --deterministic --prefix-cache-states 0 --spec-fixed)
         # shellcheck disable=SC2086  # the steps are words on purpose
         python3 scripts/determinism.py run "http://127.0.0.1:$PORT" \
             /tmp/kv_slot_greedy_$arm.json $GREEDY
@@ -136,10 +152,8 @@ greedy)
 ab)
     need_model
     for arm in off on; do
-        if [ "$arm" = on ]; then armflag="--kv-slot-cache=$SLOTS"; else armflag="--kv-slot-cache=0"; fi
         log=/tmp/kv_slot_ab_$arm.log
-        pid=$(serve_bg "$log" "$armflag")
-        wait_port "$pid" "$log"
+        pid=$(serve_up "$log" "$arm")
         # The acceptance matrix (docs §12 item 4): the 20K arm is the post-gate parity
         # check, the 120K arm the streaming+guard winning window; C=1 and C=4 because
         # the decode low-utilisation story is per-concurrency. Prompt tokens and
