@@ -300,17 +300,25 @@ fn resolve_hits_after_a_rewrite_and_reloads_after_eviction() {
     // An eviction (the map cleared from the host) makes the next resolve re-claim and
     // reload. The clock may hand out a different slot than generation one did, so the
     // reload is proven by the load counter below, not by a generation value.
-    map.set_i32(&vec![0; MapLayout::len_with(nb, ns)]);
+    // Eviction stand-in: clear the claim state only. The ctl words (epoch, hand, placed
+    // and the u64 counters) live in the same tensor and must survive — a wholesale zero
+    // would reset the counters the assertions below read.
+    let mut cleared = second.clone();
+    for i in 0..nb {
+        cleared[m.slot_of_block + i] = 0;
+        cleared[m.blk_dirty + i] = 0;
+    }
+    for i in 0..ns {
+        cleared[m.slot_block + i] = 0;
+        cleared[m.slot_stamp + i] = 0;
+        cleared[m.slot_ref + i] = 0;
+    }
+    map.set_i32(&cleared);
     backend.compute(&graph).unwrap();
     let third = map.to_i32();
     let sl3 = third[m.slot_of_block];
     assert!((1..=ns as i32).contains(&sl3), "block 0 re-claimed: {sl3}");
     let c = counters(&map, &m);
-    eprintln!(
-        "rig3 ctl after phase3: {:?} counters {:?}",
-        &map.to_i32()[m.ctl..m.ctl + 8],
-        c
-    );
     assert_eq!((c.misses, c.stale), (2, 0), "two loads, no heal");
 }
 
