@@ -676,3 +676,10 @@ on 臂服务若死在启动期（region 与 weight staging 抢显存），脚本
   （哪一笔越界写）未审计完；filtered 验收线（test 档）不受影响。
 - **on 臂启动 OOM（region 与 weight staging 抢显存）**：产品 fit 修正（shrink-to-fit 或
   硬拒+建议）开放未做；脚本 serve_up 减半重试是 harness 兜底。
+- **融合写者核（append_kernel）在 CUDA 上缺量化字节**：cuda 门控 parity 测试实测——同一
+  输入下 ggml set_rows 与 ggml 参考公式逐字节相同，append 核的行标度（d）正确而部分
+  cell 的量化字节（qs）全零，且错哪些 cell 随 cell 集变（单 cell 跑也错）；已排除 V
+  store 别名（v==k 变体仍错）、错位写（全池扫描无多余非零行）、旧产物（时间戳新）。
+  **默认路径不受影响**：`APPEND_ON` 缺省关（`--kv-append` 才开），生产与验收脚本的形状
+  都走 ggml 节点；该 bug 只踩显式开 `--kv-append` 的用户。测试以 `#[ignore]` 留作修好前
+  的闸门（修好前 `--kv-append` 不得宣称为可用）。
