@@ -2978,6 +2978,12 @@ impl Model {
     fn qwen4(&self) -> &Qwen4Params {
         params(&self.hp).expect("a qwen4exp model")
     }
+
+    /// The indexer's `top_k` (cells per token), for the slot cache's sizing guard
+    /// (`slot_cache::guard_tokens`); 0 without sparse attention.
+    pub fn qsa_top_k(&self) -> usize {
+        self.qwen4().qsa.as_ref().map_or(0, |q| q.top_k)
+    }
 }
 
 impl Qwen4Params {

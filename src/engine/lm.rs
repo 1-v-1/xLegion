@@ -6090,8 +6090,16 @@ impl LmEngine {
         // segment gives up blocks' worth of VRAM to the slots and those blocks fall to the
         // host tier, so the pool still holds every cell. P1 sizes, allocates and reports;
         // the resolve step (P2) reads and writes the slots.
-        let mut slot_plan =
-            slot_cache::plan(cfg.kv_slot_cache, hp.n_layer, |il| hp.arch.indexed(il));
+        // Strata's guard (docs §10 item 3): the region must hold the distinct blocks of one
+        // call — a verify step's tokens over the sequences, each selecting up to `top_k`
+        // cells — or the clock sweep overflows and the readers fall through to the pools.
+        let guard = slot_cache::guard_tokens(
+            (cfg.spec.k + 1).max(1) * cfg.max_seqs.max(1),
+            exec.model().qsa_top_k(),
+        );
+        let mut slot_plan = slot_cache::plan(cfg.kv_slot_cache.max(guard), hp.n_layer, |il| {
+            hp.arch.indexed(il)
+        });
         if let Some(p) = &slot_plan {
             let why = if cfg.tp > 1 {
                 Some("--tp keeps its own KV pools")

@@ -176,6 +176,22 @@ pub fn plan(
 
 /// Bytes the plan's slot region takes over `hp`'s layers: one block of K and V per slot (no
 /// indexer keys — those stay in VRAM with the pool, as Strata's indexer rows do), per layer.
+/// Strata's sizing guard (kv_stream.hpp:86-87): `n_slots` must hold the distinct blocks of
+/// one call, `n_q × (cap / page_size + 2)` — a call that cannot fit would overflow (the
+/// claim goes back, the readers fall through to the pools). Our widest call is a verify
+/// step: `spec_k + 1` tokens per sequence over `max_seqs` sequences, each selecting up to
+/// `top_k` cells, so at most `tokens × (top_k / block + 2)` blocks. `top_k = 0`: no sparse
+/// attention, no guard.
+pub fn guard_tokens(tokens_per_step: usize, top_k: usize) -> usize {
+    if top_k == 0 {
+        return 0;
+    }
+    let blocks_per_token = top_k.div_ceil(KV_BLOCK) + 2;
+    tokens_per_step
+        .saturating_mul(blocks_per_token)
+        .saturating_mul(KV_BLOCK)
+}
+
 pub fn slot_bytes(hp: &Hparams, types: KvTypes, plan: &SlotCachePlan) -> usize {
     // One block's bytes per layer — times the layers' slot count: every layer holds
     // `n_slots` blocks of the region, not one (the 696320 that read as 0.0 GiB was a

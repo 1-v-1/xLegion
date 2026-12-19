@@ -112,3 +112,15 @@ fn the_bypass_hysteresis_flaps_only_at_the_edges() {
     let mut empty = BypassState::default();
     assert!(!empty.step(0, 0));
 }
+
+#[test]
+fn the_guard_covers_one_call_distinct_blocks() {
+    // Strata's bound: n_q × (cap / page + 2) blocks. A verify step of 3 tokens over 4
+    // sequences selecting 2048 cells: 12 × (32 + 2) blocks = 408 blocks = 26112 tokens.
+    assert_eq!(guard_tokens(12, 2048), 12 * 34 * 64);
+    assert_eq!(guard_tokens(12, 2048), 26_112);
+    // No sparse attention: no guard.
+    assert_eq!(guard_tokens(12, 0), 0);
+    // A single-token decode step is guarded too, at one token's worth.
+    assert_eq!(guard_tokens(1, 2048), 34 * 64);
+}
