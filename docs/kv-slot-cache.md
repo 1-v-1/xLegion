@@ -1,9 +1,10 @@
 # 冷热 KV slot cache（`--kv-slot-cache`）设计
 
 分支：`kv-slot-cache`（自 `feat/speed-projection` 切出）。
-参照实现：Strata（`/Users/xx/Documents/DSH-WorkDir/strata-src`）的 KV streaming
-（`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_stream.cu`、
-`src/core/layer.cpp`）。本文只读作废分支之外的代码；作废分支（`dropped/kv-slot-cache*`）
+参照实现：Strata 的 KV streaming（`include/strata/kernels/kv_stream.hpp`、
+`src/kernels/cuda/kv_stream.cu`、`src/core/layer.cpp`）。§2 的行号取自旧的外部拷贝
+（`/Users/xx/Documents/DSH-WorkDir/strata-src`）；**权威是仓内 clone `Strata/` @ 16d6fc8**
+（`engine/` 子树），§9 的对表按它重核过。本文只读作废分支之外的代码；作废分支（`dropped/kv-slot-cache*`）
 的结论仅取自灵枢记忆条目，作历史教训参考（§7）。
 
 ## 1. 目标与范围
@@ -27,8 +28,9 @@
 - per-sequence `--kv-slots`（Gemma 4 的序列槽机制）：那是**分区**（每序列独占一段
   地址），本功能是**共享缓存**，两者正交，互不改语义；
 - prompt 步：长 prompt 读连续大 span，已有 staging 机制
-  （`--kv-stage-tokens`，`paged::Tier` 的 `stage_k`/`stage_v`）覆盖，slot cache
-  对 prompt 步缺省旁路（§4.6）。
+  （`--kv-stage-tokens`，`paged::Tier` 的 `stage_k`/`stage_v`）覆盖；region 开着
+  时（池子无设备段可退）prompt 步照跑 resolve/copy，为随后的 decode 步预热驻留
+  （§4.6）。
 
 ## 2. Strata 的做法（参照实现拆解）
 
@@ -141,7 +143,7 @@ host 副本。
 | `kv_stream_resolve`（选择后、注意力前，图内） | **新增** resolve 节点，插在 `qsa_select` 与 `attention` 之间 | §4.5 |
 | clock second-chance 清退 | 同算法照搬 | §4.7 |
 | `kv_stream_reset`（新序列/resume） | 同语义：序列块全释放即整层清空 | §4.7 |
-| prompt staging（`kv_stage_from_host`） | 已有 `--kv-stage-tokens` staging | prompt 步旁路 slot cache |
+| prompt staging（`kv_stage_from_host`） | 已有 `--kv-stage-tokens` staging | prompt 步：hbm=0 时流式预热，否则 staging 覆盖（§4.6） |
 | `ctl` 计数 | 新增 counters → engine stats → statusline / Prometheus | §4.9 |
 
 ### 4.1 参数
@@ -160,7 +162,9 @@ host 副本。
   resolve 核要求 `n_slots ≥ 1024`（一轮扫掠 1024 个线程各看一个相邻 slot，少于此数
   两个线程会看到同一个 slot），Strata 一页是 4 cell 而 Legion 一块是 64 位置，
   守卫随页大小放大 16 倍；它同时盖过 Strata 的 `qsa_kv_resident_min`（20480 cell）。
-  不足按 65536 抬并打 info；
+  不足按 65536 抬并打 info。另有**定容守卫**（§10-3）：`n_slots` 须盖住一次调用的
+  互异块数（`(spec_k+1) × max_seqs` 个 token、每 token 至多 `top_k` 个 cell ⇒
+  `tokens × (top_k/64 + 2)` 块），不足按它抬并打 info；
 - 需要 host tier（`--kv-host-tokens` > 0 或 auto 命中）：slot 区的字节从设备段出，
   让出的块落 host tier（§4.2），没有 tier 就无处可落 → warn + 忽略；
 - `auto` 缺省（按 free VRAM 定量）不在 P1：P1 只有显式 token 数与 0，auto 留到 P4
@@ -176,7 +180,8 @@ slot_bytes = n_slots × KV_BLOCK × Σ_qsa层 layer_block_bytes(il)   （每 GPU
 ```
 
 - `--kv-slot-cache N` 显式给：从 free 里划给 slot 区，池的 VRAM 段
-  （`hbm_blocks`）相应让位；**块总数 `n_blocks` 不变**——让位的块落进 host tier
+  （`hbm_blocks`）相应让位（让位/半帽只在 region 关的形态有意义，region 开时
+  `hbm = 0`、见下段）；**块总数 `n_blocks` 不变**——让位的块落进 host tier
   （没有 tier 则 warn + 忽略，因为"块存所有 kv"是不变量）。让位量按 **每 stage 各自
   的 slot 字节 / 该 stage 一块的字节** 取最大者（layer split 下各 GPU 的层不同，
   绑定的是最紧的那张卡）；
@@ -230,6 +235,9 @@ page table，块号永不易主），Legion 的块号是**池级循环使用**�
 - **新增 write-through**：同一层的图里，`write` 之后接一个小的 copy 节点：本步写入
   的块中**已驻留**的那些，把同样的 K/V 行再落进 slot 池对应 slot 行（判驻留读
   `slot_of_block`，图内 data-dependent，核内分支即可，不改图形状）。
+  **落定为融合写者**（`APPEND` op，§10-5）：一个 launch 同时写池子与驻留槽、
+  K/V 各自逐行量化（对 `set_rows` 逐字节 parity），非驻留落 pad 行；写者知驻留 ⇒
+  槽在写时即新鲜。
 
 不变量（照搬 Strata §2.2）：**驻留 ⇔ 两份同新**，于是 resolve 拷入的永远是权威
 副本，draft 被拒、verify 回退都不需要失效 slot。
@@ -239,13 +247,18 @@ page table，块号永不易主），Legion 的块号是**池级循环使用**�
 过期才补拷）——本期先做直写穿（不变量简单、可对拍），懒写穿留作 P5 的优化选项
 （§7）。
 
-**实现定案（P3）**：写穿的标记是每块一位的 `blk_dirty`（`qsa_slot_cells` 置位、resolve
+**实现定案（P3，后被取代）**：写穿的标记是每块一位的 `blk_dirty`（`qsa_slot_cells` 置位、resolve
 载入清位），resolve 的命中路径验 `slot_block[sl] == b + 1 && blk_dirty[b] == 0`（§4.7-3）。
 由此，任何在上次载入之后被写过的块，下一次 resolve 整块重灌——**正在 append 的块
 每步都被写，于是每步被重灌**（每序列每层一块，量级等于读它一次）。P5「懒写穿」暂缓
 的理由：任何「载入后写过」判据对 append 块都每步触发，真正区分「同世 append」与
 「同号复用」的是**所有权世代**（宿主侧的分配事件才知道）；这份重灌要不要消、用什么
 消（分配侧记世代，还是别的），等 A/B 的 `stale` / `misses` 计数说话。
+
+**取代（融合写者，§10-5）**：上面整段的前提是「mirror 与写者对同一行走两遍」。
+写者知驻留之后，槽在写时即新鲜，「载入后写过 ⇒ 每步重灌」的循环不存在了——
+`blk_dirty` 退役（数组留作 reserved）、stale 自愈退役、计数恒 0；重灌只发生在
+真驱逐后（身份检查 + 重 claim），由单测「同世重写命中、驱逐后重认领」钉住。
 
 ### 4.5 什么时候读（resolve：选择之后、注意力之前，图内）
 
@@ -268,8 +281,10 @@ resolve 核照搬 Strata 三步（§2.3）：打 epoch/参考位 → CAS 认领 
 时正确性不受影响，只是多走几次链路。这是对 Strata 的一处有意偏离——Legion 的块池
 跨序列共享、还有前缀共享和抢占，让读者容错比让全图保严格驻留便宜。
 
-MTP head 共享 target 的池（`mtp_shares_kv`）：同一份驻留图，draft pass 的
-`qsa_select` 后同样过 resolve（读自己选中的块）。ring 层不进。
+MTP head：qwen4exp 的 head 有**自己的池**（`mtp_kv`，无 slot 区）——head 的读是
+滑窗连续尾 span，#352 的 staging 与 spill 下的 `hot_first` 已覆盖（§10-6 的判词）；
+`mtp_shares_kv` 为真的形态才共享驻留图，draft pass 的 `qsa_select` 后同样过 resolve。
+ring 层不进。
 
 ### 4.6 prompt 步
 
