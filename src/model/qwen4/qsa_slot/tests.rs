@@ -75,6 +75,7 @@ fn resolve_places_misses_and_copies() {
         &[nb as i32, ns as i32, 0],
     );
     graph.expand(node.as_output());
+    let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
     // Tensors the graph does not reach (the grouped node takes only its pointer table) are
@@ -580,7 +581,6 @@ fn append_parity(backend: &mut Backend) {
         ],
     );
     graph.expand(node.as_output());
-    let mut backend = cpu();
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .unwrap();
     // Tensors the graph does not reach (the grouped node takes only its pointer table) are
