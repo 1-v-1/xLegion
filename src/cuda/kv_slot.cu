@@ -375,7 +375,12 @@ static int copy_grid_x(unsigned ng) {
     return std::min(std::max(64, sms / (int) ng), 128);
 }
 
-__global__ void __launch_bounds__(128) copy_kernel(legion_qsa_slot_resolve p) {
+// The block is templated, not fixed: the launcher picks 128 or 256 by the widest run
+// (Strata's copy_fast_kernel shape), and __launch_bounds__ must match the launched block
+// or the launch is an invalid configuration — the box's "copy launch failed: invalid
+// argument (grid 96 blk 256)" was exactly that mismatch.
+template <int BLOCK>
+__global__ void __launch_bounds__(BLOCK) copy_kernel(legion_qsa_slot_resolve p) {
     copy_body(p, blockIdx.x, gridDim.x);
 }
 
@@ -438,7 +443,8 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(legion_qsa_slot_reso
     resolve_body(group_struct(p, (int) blockIdx.x));
 }
 
-__global__ void __launch_bounds__(128) copy_groups_kernel(legion_qsa_slot_resolve_groups p) {
+template <int BLOCK>
+__global__ void __launch_bounds__(BLOCK) copy_groups_kernel(legion_qsa_slot_resolve_groups p) {
     const int g = (int) blockIdx.y;
     if (g >= p.ng)
         return;
@@ -457,7 +463,15 @@ int32_t legion_qsa_slot_resolve_groups_launch(const legion_qsa_slot_resolve_grou
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
     const unsigned blk = copy_block(p->k_len, p->k_len);
-    copy_groups_kernel<<<dim3((unsigned) copy_grid_x((unsigned) p->ng), (unsigned) p->ng), blk, 0, stream>>>(*p);
+    if (blk <= 128) {
+        copy_groups_kernel<128>
+            <<<dim3((unsigned) copy_grid_x((unsigned) p->ng), (unsigned) p->ng), 128, 0, stream>>>(
+                *p);
+    } else {
+        copy_groups_kernel<256>
+            <<<dim3((unsigned) copy_grid_x((unsigned) p->ng), (unsigned) p->ng), 256, 0, stream>>>(
+                *p);
+    }
     return cudaGetLastError();
 }
 
@@ -630,7 +644,11 @@ int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStr
     }
     // The copy reads ctl[2] on the device: no miss, no work (a launch is cheaper than a sync).
     const unsigned blk = copy_block(p->k_nb1 * BLK, p->v_nb1 * BLK);
-    copy_kernel<<<(unsigned) copy_grid_x(1), blk, 0, stream>>>(*p);
+    if (blk <= 128) {
+        copy_kernel<128><<<(unsigned) copy_grid_x(1), 128, 0, stream>>>(*p);
+    } else {
+        copy_kernel<256><<<(unsigned) copy_grid_x(1), 256, 0, stream>>>(*p);
+    }
     e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "kv_slot: copy launch failed: %s (grid %u blk %u ns %d)\n",
