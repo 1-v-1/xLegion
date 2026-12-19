@@ -330,6 +330,11 @@ resolve 带 `clear` 参数先清驻留图（旁路期间没人刷新过 slot 副
    slot（命中率问题，非正确性问题）。注意力核的 `stamp == epoch` 检查不变：resolve
    之后的新鲜度由它兜底，resolve 溢出时回落主池。
 
+   **取代（融合写者，§10-5）**：脏位与 stale 分支的触发源（mirror 与写者两遍）已
+   消失——写者知驻留、槽在写时即新鲜，「append 块每步重灌」的循环不存在；身份检查
+   与双 CAS 留作安全网（同号复用的降 miss、verify 两行同块的单次入表），计数
+   `stale` 恒 0。重灌只发生在真驱逐之后，由单测钉住。
+
 ### 4.8 与既有机制的相互位置
 
 - `--kv-slots`（per-sequence slot，Gemma 4）：分区制，读的是 `slot_span` 连续段，
@@ -348,9 +353,11 @@ resolve 带 `clear` 参数先清驻留图（旁路期间没人刷新过 slot 副
 `lookups`（选中块去重后的查表数）、`calls`、`stale`（读侧自愈的重灌次数，§4.7-3——**融合写者落地后恒 0**：写者知驻留、槽在写时即新鲜，字段留作管道占位）、
 `evicted`（载入接管的已占 slot 数）、`overflow`。链路（已实现）：`Executor::
 kv_slot_counters()`（每 stage 每计划层同步读回，按层求和）→ worker 的 stats 轮询填
-`EngineStats.kv_slot_{lookups,misses,stale,evicted}` → replicas 合并 → `EngineSnap`
-（API JSON，`#[serde(default)]`）→ Prometheus `legion_engine_kv_slot_*` 四个 gauge。
-statusline 一行未接（P5 候选）。判读口径：`misses / lookups` 是 miss 率；decode 稳态
+`EngineStats.kv_slot_{lookups,misses,stale,calls,evicted}` → replicas 合并 →
+`EngineSnap`（API JSON，`#[serde(default)]`）→ Prometheus `legion_engine_kv_slot_*`
+五个 gauge。
+statusline 已接（`draw_kv` 四行：slots/region+hit+loads/misses+lookups+calls/
+evicted+overflow；`legion_engine_kv_slot_calls` 与其余四个 gauge 同源）。判读口径：`misses / lookups` 是 miss 率；decode 稳态
 下它应随上下文增长而**不**线性涨（热点有界），涨了说明 `n_slots` 小于工作集；
 `stale` 持续大于 0 说明块号复用频繁（长会话 churn）——融合写者后恒 0，此判词留作历史；`evicted` 接近 `misses` 说明
 容量在硬顶。
@@ -364,26 +371,28 @@ statusline 一行未接（P5 候选）。判读口径：`misses / lookups` 是 m
 |---|---|---|
 | resolve 核（扫选择、打 stamp） | 1 次 launch | 100% 命中也要扫一遍才知道命中 |
 | copy 核 launch（无 miss 时核内早退，launch 照付） | 1 次 launch | — |
-| mirror：`slot_cells` + 2×`set_rows` | 3 次 launch | 写穿每步跑 |
-| append 块整块重灌（每步被 dirty） | 1 次 host→VRAM 拷贝 | `loads ≈ 层数 × 步/s`（实测 400.2/s = 10 层 × 40 步/s） |
+| ~~mirror：`slot_cells` + 2×`set_rows`~~ → 融合写者 `append` | ~~3 次~~ **1 次 launch** | 写穿每步跑（`877e37d0` 起） |
+| ~~append 块整块重灌（每步被 dirty）~~ | ~~1 次拷贝/步~~ **已退役** | 写者知驻留；重灌只在真驱逐后 |
 | attention 的 `cbase` 间接寻址 | 每位置几条指令 | 可忽略 |
 
-合计 ~50 次额外 launch/步 ≈ 0.2–0.5 ms，对 ~10 ms 的步长即 **2–5%**——「全命中
-却不到模式 0」的缺口量级。模式 0 一个这些节点都没有；Strata 的 mode 1 也付同样的
+合计（原表）~50 次额外 launch/步 ≈ 0.2–0.5 ms，对 ~10 ms 的步长即 **2–5%**；
+融合写者后现行为**每层每步 3 次**（resolve + copy + append），10 层的 stage 每步
+30 次 ≈ 原账的六成弱——「全命中却不到模式 0」的缺口量级随之收窄。模式 0 一个这些节点都没有；Strata 的 mode 1 也付同样的
 税（resolve+copy 同在它的图里），故这是设计固有税，不是实现的缺陷。模式 0 在
 host 段机器上本就不存在（全 VRAM 池装不下 4.2M token 加权重），全命中时 on-arm
 ≈ 模式 0 减机制税。
 
-砍税顺序（P5，均有实测签名）：① resolve+copy 并成一次 launch（−10 launch/步）；
-② 钉尾块 / 懒写穿——append 块不再每步 dirty→重灌（−10 拷贝/步、−20 launch/步）；
-③ `need=0` 时连 copy 的 launch 都省（① 的变体，需设备侧预判）。
+砍税顺序（P5）：① resolve+copy 并成一次 launch（−10 launch/步）——**跨层分组结构性
+不成立**（残差链，§7.1），层内合族留作候选；② 钉尾块 / 懒写穿——**已由融合写者以
+更便宜的方式解决**（写者知驻留 ⇒ 无每步重灌，§4.7-3 取代段）；③ `need=0` 时连
+copy 的 launch 都省（① 的变体，需设备侧预判），未做。
 
 **prefill 侧的税（归因待验证）**：小上下文全 VRAM 的 prefill 实测 3K tok/s，
-关窗同工况 7K。本分支代码里 prefill 期间与关窗不同的项有三：① 设备段被封顶到
-一半（让位封顶，与 `--kv-slot-cache` 大小无关）→ 池的设备段更小 → prefill 的
-KV 写更早落 host（链路写进 prefill 的 critical path）；② prompt 步旁路 resolve
-但 mirror 照跑（§4.6），每 chunk 每层 3 节点 + 散写；③ 多出的图节点。哪笔主导
-**未验**——旧废弃分支（窗口 carve-out 一代）的 1263/3089 与懒写穿/自动旁路是
+关窗同工况 7K。本分支代码里 prefill 期间与关窗不同的项有三（按现行为重述）：① ~~设备段封顶~~
+**已失效**——region 开时 `hbm = 0`，让位/半帽整段不在（§4.2）；② ~~prompt 旁路
+resolve 但 mirror 照跑~~ → prompt 步流式跑 resolve/copy 预热 + 融合 append
+（§4.6），每 chunk 每层 3 次 launch；③ 多出的图节点。20K 的 on-arm 8.14s 已判读为
+旁路误开 + 全 host 直读的形状（`hbm > 0` 闸修掉，§4.6 后到旁路），重跑待验——旧废弃分支（窗口 carve-out 一代）的 1263/3089 与懒写穿/自动旁路是
 另一代机制的产物，只作假设不作假据。判别器在本机：`legion bench --workload
 bandwidth` 打 link 字节列——同一个小上下文 prefill 开/关各跑一次比 link GB：
 开 ≫ 关 → ① 主导（修法是定容/让位，不是写穿）；相当 → ②/③ 主导（修法是懒写穿：
@@ -397,12 +406,18 @@ on > off（省的链路读主导）；两档都带 `kv_slot_*` 计数与显存�
 | 期 | 内容 | 验收 |
 |---|---|---|
 | P1 ✅ 代码已落（分支 `kv-slot-cache`） | 参数 + fit 接线 + slot 区/驻留图分配（不读不写，计数全零）：`--kv-slot-cache`（serve.rs）、`slot_cache::plan/slot_bytes/slot_blocks/MapLayout`（新模块 + 单测）、`KvPool::new_tiered` 的 slot 张量、`Executor::set_kv_slot_cache`、加载路径的设备段让位 + 启动日志 | Mac `cargo check --lib` 与基线逐条相同（25 个 Linux-only 错误恒定）、test cfg 下新文件零错误；**待 Linux 机**：`cargo test --lib slot_cache`、整机构建、`--kv-slot-cache 0` 同图、开起来看日志与显存账 |
-| P2 ✅ 代码已落（分支 `kv-slot-cache`） | resolve/copy 核（`src/cuda/kv_slot.cu`，Strata 移植 + +1 偏置）+ write-through（`qsa_slot::mirror`：`qsa_slot_cells` 核 + 同一 `set_rows`）+ `qsa_attn` 的 `attention_resolved`（slot 三输入、节点参数 0 标记、decode 两核按 stamp==epoch 选 base、CPU 参考同步）+ decode/verify 接线（`sparse_paged`）与写钩子（`KvPool::write` 旁） | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、`qsa_slot` 三个 CPU 单测（落位/拷贝逐字节/代际 stamp/pad 映射）；**待 Linux 机**：`cargo test --lib qsa_slot`、整机构建、greedy 开/关对拍、C=1 长上下文 decode 提速 |
-| P3 ✅ 代码已落（分支 `kv-slot-cache`） | 块易主失效，实现为读侧自愈（§4.7-3）：身份检查 + 每块 `blk_dirty` 位（write-through 置位、resolve 载入清位）+ stale 分支双 CAS；prompt 旁路 P2 已接 | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、4 个 CPU 单测（含同号复用自愈与脏位置/清）；**待 Linux 机**：`cargo test --lib qsa_slot`、多序列混跑 + 抢占压测无错读、radix 命中路径输出不变 |
-| P4 ✅ 代码已落（分支 `kv-slot-cache`；statusline 与 serving.md 条目留 P5） | resolve 核 stale/evicted 计数 + `SlotCounters` 读回 + `EngineStats`/replicas/`EngineSnap`/Prometheus 四 gauge 全链路 | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、计数断言进单测；**待 Linux 机**：`cargo test --lib qsa_slot`、`--kv-host-tokens` 单独 vs +slot cache 的 decode tok/s、miss 率、显存占用三件套 A/B |
+| P2 ✅ 代码已落（分支 `kv-slot-cache`） | resolve/copy 核（`src/cuda/kv_slot.cu`，Strata 移植 + +1 偏置）+ write-through（原 `qsa_slot::mirror`，**后由融合 `append` 取代**，§10-5）+ `qsa_attn` 的 `attention_resolved`（slot 三输入、节点参数 0 标记、decode 两核按 stamp==epoch 选 base、CPU 参考同步）+ decode/verify 接线（`sparse_paged`）与写钩子（`KvPool::write` 旁） | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、`qsa_slot` 三个 CPU 单测（落位/拷贝逐字节/代际 stamp/pad 映射）；**待 Linux 机**：`cargo test --lib qsa_slot`、整机构建、greedy 开/关对拍、C=1 长上下文 decode 提速 |
+| P3 ✅ 代码已落（分支 `kv-slot-cache`） | 块易主失效，实现为读侧自愈（§4.7-3）：身份检查 + （原）`blk_dirty` 位 + stale 分支双 CAS——脏位与自愈**后随融合写者退役**；prompt 旁路 P2 已接、**后改为流式预热 + 运行期滞回**（§4.6） | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、4 个 CPU 单测（含同号复用自愈与脏位置/清）；**待 Linux 机**：`cargo test --lib qsa_slot`、多序列混跑 + 抢占压测无错读、radix 命中路径输出不变 |
+| P4 ✅ 代码已落（分支 `kv-slot-cache`；statusline 与 serving.md 条目**已接**） | resolve 核计数 + `SlotCounters` 读回 + `EngineStats`/replicas/`EngineSnap`/Prometheus 五 gauge 全链路 | Mac `cargo check --lib` == 基线、test cfg 新文件零错误、计数断言进单测；**待 Linux 机**：`cargo test --lib qsa_slot`、`--kv-host-tokens` 单独 vs +slot cache 的 decode tok/s、miss 率、显存占用三件套 A/B |
 | P5（可选） | 懒写穿（读时校验代际、免 write-through）、钉尾块、auto 定容调优 | 以 P4 的 A/B 为基线逐项量 |
 
-Linux 机的一键验收：`scripts/kv_slot_check.sh <test|build|log|greedy|ab>`——
+**分期后的对齐（已落，§10）**：缓存与账本分家（`hbm = 0`）、运行期旁路（滞回 +
+清图 + `hbm > 0` 闸）、分组 resolve/copy 核（跨层接线不成立，核留作窗口/多 map
+用例）、prompt staging 判词（span 形态对散点 top_k，流式即同效）、定容守卫、
+copy FAST 手法、融合写者（脏位/自愈退役）、MTP ring 判词（滑窗读已被 staging +
+`hot_first` 覆盖）。逐条见 §10 与 §7.1。
+
+Linux 机的一键验收：`scripts/kv_slot_check.sh <test|build|log|greedy|ab>`（§12 runbook）——
 test/build 对应上两行，log 打启动日志的显存账，greedy 用 `determinism.py`
 开/关逐字节对拍，ab 每臂一次 200K-prompt bandwidth 跑并抓服务端
 `kv_slot_*` 计数（模型与端口可用 `KV_SLOT_MODEL` / `KV_SLOT_PORT` 等覆盖）。
@@ -417,8 +432,9 @@ test/build 对应上两行，log 打启动日志的显存账，greedy 用 `deter
    Strata）；graph 捕获要求所有定址固定（驻留图张量常驻分配，`--deterministic` 语义
    不受影响——resolve 只搬数不改算序，attention 的求和顺序仍由 `sel` 决定）；
 4. **块号易主**：快路径清表 + 慢路径代际校验，两条都失效才可能错读（§4.7-3）；
-5. **容量下界**：`n_slots ≥ 1024`（核前提）且 ≥ 5120/KV_BLOCK slot（引擎下限），
-   一次调用的 distinct 块数上界 `n_q × (cap/KV_BLOCK + 2)` 进 overflow 保险。
+5. **容量下界**：`n_slots ≥ 1024`（核前提）且 ≥ 65536/KV_BLOCK slot（引擎下限）
+   且 ≥ 一次调用的 distinct 块数 `n_q × (cap/KV_BLOCK + 2)`（定容守卫，§4.1/§10-3）；
+   三者之外才进 overflow 保险。
 
 ## 7. 历史教训（取自灵枢记忆，未读作废分支代码）
 
@@ -450,7 +466,8 @@ test/build 对应上两行，log 打启动日志的显存账，greedy 用 `deter
 
 ## 8. 源码索引
 
-Strata（`/Users/xx/Documents/DSH-WorkDir/strata-src`）：
+Strata：权威为仓内 clone `Strata/` @ 16d6fc8（`engine/` 子树）；下列行号取自旧的外部
+拷贝（`/Users/xx/Documents/DSH-WorkDir/strata-src`），按 clone 重核过（§9）：
 
 - `include/strata/kernels/kv_stream.hpp` — 结构与不变量的权威注释（写/读/清退语义全在头注释里）；
 - `src/kernels/cuda/kv_stream.cu` — `resolve_kernel`（认领 + clock + 重指表）、`copy_kernel`、`reset_kernel`、`ring_kernel`、`kv_stage_from_host` / `kv_unstage_to_host`；
