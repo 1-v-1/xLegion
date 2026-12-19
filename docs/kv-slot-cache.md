@@ -442,9 +442,12 @@ Legion（本仓库）：
 - `src/engine/lm/preempt.rs`、`src/engine/lm/kv_vmm.rs`、`src/engine/lm/slot_backing.rs` — 抢占、lend、懒 backing 的边界。
 ## 9. 细读对照：Strata kv_stream vs 本分支实现（file:line）
 
-Strata @ `strata-src`（`include/strata/kernels/kv_stream.hpp`、`src/kernels/cuda/kv_stream.cu`、
-`src/kernels/cuda/qsa.cu`、`src/kernels/cuda/kv_q8.cu`、`src/kernels/cuda/qsa_decode_attn.cu`、
-`src/core/layer.cpp`、`src/core/verify.cpp`、`src/prefill/prefill.cpp`、`src/core/mtp.cpp`）；
+Strata @ **仓库内 `Strata/`（16d6fc8，2026-12-15）的 `engine/` 子树**——`engine/include/strata/kernels/kv_stream.hpp`、
+`engine/src/kernels/cuda/kv_stream.cu`、`engine/src/kernels/cuda/qsa.cu`、`engine/src/kernels/cuda/kv_q8.cu`、
+`engine/src/kernels/cuda/qsa_decode_attn.cu`、`engine/src/core/layer.cpp`、`engine/src/core/verify.cpp`、
+`engine/src/prefill/prefill.cpp`、`engine/src/core/mtp.cpp`（16d6fc8 比早先用的 strata-src @ bcc6571f 新一个
+半月；两树的九个关键文件全部 DIFF，本节行号以 16d6fc8 重读为准，call-site 语义两树一致：reader mask −1、
+append 双写、prefill DMA staging、resolve 过 decode+verify 且 mode 1 门控）；
 本分支 @ `ad816b8a`（`src/cuda/kv_slot.cu`、`src/model/qwen4/qsa_slot.rs`、`src/model/core/slot_cache.rs`、
 `src/model/core/state.rs`、`src/model/qwen4/qsa_attn.rs`、`src/model/core.rs`、`src/engine/lm.rs`）。
 
@@ -471,6 +474,20 @@ Strata @ `strata-src`（`include/strata/kernels/kv_stream.hpp`、`src/kernels/cu
 写者知不知道驻留（融合单核 vs 三节点 + 自愈）。20K 全 host 那组数是 hbm 定容的问题，不是
 reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set 超容时两边的不同代价。
 
+**16d6fc8 新树相对旧树的三笔增量**（`engine/src/kernels/cuda/kv_stream.cu` / `kv_stream.hpp`）：
+
+1. **分组 resolve**（`kv_stream_resolve_groups`、`KvResolveGroups`、`kKvResolveMaxGroups = 16`，
+   kv_stream.hpp:96-113、kv_stream.cu:722-780）：最多 16 张互不相同的驻留图在**一次 resolve launch
+   （grid = ng）+ 一次分组 copy launch（grid = (copy_x, ng)）**里解析；硬不变量 = 组间图必须物理互异
+   （重复即 exit），每组的 `ntok` 行同 epoch。launch 摊销的直接手段——正是我们每层每步 4–5 次 launch
+   那笔税的对治方向。
+2. **FAST 路径**（`STRATA_KV_STREAM_FAST=1`，opt-in、0-ULP 逐位精确，kv_stream.cu:254-262、339-679）：
+   编译期 `FlatRuns<N_RUNS>` 消 local-memory spill；一个波次内把 N_RUNS 路 load 全部先发（`vals[a]`
+   进寄存器再 store）→ 每块的链路往返**并发**而非串行；`ld_cs/st_cs` cache-streaming 提示；pow2 页移
+   代运行时除法；copy grid 按 SM 数定标（`min(max(sms, 96), 256)`，分组时 `64..128` 分摊）。
+3. **overflow 改计数**（`ctl[3] += 1`、`overflow_count`，kv_stream.cu:158、826-834）：粘滞旗标变可
+   累计的计数。
+
 ### 9.1 带宽认知（改正）：NVLink 远低于 HBM
 
 这台机器的两个速率：设备 roofline ~894 GB/s（HBM2，bandwidth 表的 device 列）；host 零拷贝
@@ -486,3 +503,22 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
 4. 「链路读藏在计算下面」只在每步链路字节 ≪ 步长 × 链路速率时成立（22 MB/步 ≈ 0.37 ms
    对 10–25 ms 步长 ✓）；工作集把批量 host 流量顶上来时（大上下文 prefill），藏不住，
    NVLink 速率就是天花板。
+
+## 10. 对齐清单（Strata 为最佳实践，按这台机器的收益/代价排）
+
+1. **resolve/copy 分组 launch**（Strata `kv_stream_resolve_groups`）：一个 step 的全部 QSA 层 = 多张
+   互异驻留图 = 天然的 group。把每层每步 4–5 次 launch 摊成每步 2 次（resolve + copy 各一，grid = 层数）。
+   收益最大：机制税就是小上下文 on 臂慢于 off 的主因。代价中：分组核移植 + ggml 节点接线。
+2. **prompt staging**（`kv_stage_from_host` / `kv_unstage_to_host`）：前缀 DMA 整段进 VRAM staging pool、
+   attention 跑驻留副本、DMA 写回。NVLink ~50–68 GB/s 对 HBM ~894 GB/s（§9.1），staging 把每字节的
+   链路 pass 压成一次。代价中高：per-stage staging pool + capture 路径改动。
+3. **定容守卫**（`n_slots ≥ n_q × (cap/page_size + 2)`；`n_slots < RT` 硬 exit）：让 overflow（我们回读
+   池子的那条路）在 120K+ 也几乎不触发。代价低：加载期算一次、不满足即 warn/拒。
+4. **copy 核的 FAST 手法**（并发 run load、cache-streaming、pow2 移位、SM 定标 grid、编译期 run 数）：
+   0-ULP 精确的纯赢面，逐条搬。代价低。
+5. **mirror 并成单次 launch**（再往前一步是写者知驻留的融合 append，可退役 blk_dirty/stale 自愈）：
+   代价中→高；收益是 launch 税再砍一半。
+6. **MTP ring**（静态表 + host 回填）：MTP head 的 KV 读从 host 段回 VRAM。代价中。
+7. **会话重置/回填**（`kv_stream_reset`、ring restore）：等会话持久化再补。代价低但无前置收益。
+
+顺序 1 > 2 > 3 > 4 > 5 > 6 > 7；1–4 都不动正确性面（parity 判据不变），5–6 动写/读路径各加一组对拍。
