@@ -363,8 +363,130 @@ fn resolve_clears_the_map_after_a_bypass() {
     assert_eq!(got[m.slot_block + (sl - 1) as usize], 3);
     assert_eq!(got[m.slot_stamp + (sl - 1) as usize], 1, "the fresh epoch");
     for j in 0..ns {
-        assert_ne!(got[m.slot_stamp + j], 7, "slot {j} keeps the pre-bypass stamp");
+        assert_ne!(
+            got[m.slot_stamp + j],
+            7,
+            "slot {j} keeps the pre-bypass stamp"
+        );
     }
     let c = crate::model::qwen4::qsa_slot::counters(&map, &m);
     assert_eq!((c.misses, c.lookups), (1, 1));
+}
+
+#[test]
+fn resolve_groups_places_each_layer_in_its_own_map() {
+    let (nb, ns) = (8, 4);
+    let ctx = Context::new(64, 64);
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+    let m = MapLayout::new(nb, ns);
+    let rig = || {
+        (
+            input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]),
+            input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]),
+            input(types::F32, &[ROW, (ns * KV_BLOCK + 1) as i64]),
+            input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]),
+            input(types::F32, &[ROW, (nb * KV_BLOCK) as i64]),
+            input(types::I32, &[5, 1]),
+            input(types::I32, &[nb as i64, 1]),
+        )
+    };
+    let (m0, sk0, sv0, k0, v0, sel0, tab0) = rig();
+    let (m1, sk1, sv1, k1, v1, sel1, tab1) = rig();
+    let ptr = input(types::I64, &[2, 7]);
+
+    let mut graph = ctx.new_graph(8);
+    let node = ctx.external_with(
+        &RESOLVE_GROUPS,
+        types::I32,
+        [1, 1, 1, 1],
+        &[ptr],
+        &[
+            2,
+            nb as i32,
+            ns as i32,
+            0,
+            0,
+            5,
+            nb as i32,
+            1,
+            1,
+            (ROW * 4 * KV_BLOCK as i64) as i32,
+        ],
+    );
+    graph.expand(node.as_output());
+    let mut backend = cpu();
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+
+    // The pointer table: one row per group, seven tensors each — filled from the host once
+    // per step, exactly as the wiring does it.
+    let mut rows: Vec<i64> = Vec::new();
+    for (map, sk, sv, k, v, sel, tab) in [
+        (m0, sk0, sv0, k0, v0, sel0, tab0),
+        (m1, sk1, sv1, k1, v1, sel1, tab1),
+    ] {
+        rows.extend(unsafe {
+            [
+                (*map.raw()).data as i64,
+                (*sk.raw()).data as i64,
+                (*sv.raw()).data as i64,
+                (*k.raw()).data as i64,
+                (*v.raw()).data as i64,
+                (*sel.raw()).data as i64,
+                (*tab.raw()).data as i64,
+            ]
+        });
+    }
+    ptr.set_bytes(
+        &rows
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    let (kd0, vd0) = pool_data(nb);
+    let (kd1, vd1) = pool_data(nb);
+    for (k, v, sel, tab) in [(k0, v0, sel0, tab0), (k1, v1, sel1, tab1)] {
+        k.set_f32(&kd0);
+        v.set_f32(&vd0);
+        sel.set_i32(
+            &if unsafe { (*tab.raw()).data as i64 == (*sel0.raw()).data as i64 } {
+                [1, 66, -1, -1, -1]
+            } else {
+                [1, 130, -1, -1, -1]
+            },
+        );
+        tab.set_i32(&(0..nb as i32).collect::<Vec<i32>>());
+    }
+
+    backend.compute(&graph).unwrap();
+    let g0 = m0.to_i32();
+    let g1 = m1.to_i32();
+    let s0 = g0[m.slot_of_block + 1];
+    let s1 = g1[m.slot_of_block + 2];
+    assert!(
+        (1..=ns as i32).contains(&s0),
+        "group 0 placed block 1: {s0}"
+    );
+    assert!(
+        (1..=ns as i32).contains(&s1),
+        "group 1 placed block 2: {s1}"
+    );
+    assert_ne!(s0, s1, "the two groups' slots are distinct");
+    assert_eq!(g0[m.ctl], 1, "group 0's epoch");
+    assert_eq!(g1[m.ctl], 1, "group 1's epoch");
+    // Group 0's slot holds block 1's K bytes; group 1's holds block 2's.
+    let c0 = ((s0 - 1) as usize * KV_BLOCK as usize + 2) * ROW as usize;
+    assert_eq!(
+        sk0.to_f32()[c0],
+        kd0[(1 * KV_BLOCK as usize + 2) * ROW as usize]
+    );
+    let c1 = ((s1 - 1) as usize * KV_BLOCK as usize + 3) * ROW as usize;
+    assert_eq!(
+        sk1.to_f32()[c1],
+        kd1[(2 * KV_BLOCK as usize + 3) * ROW as usize]
+    );
+    for (g, map) in [(0usize, &g0), (1, &g1)] {
+        let c = map[m.ctl + 4] as u32 as u64 | (map[m.ctl + 5] as u32 as u64) << 32;
+        assert_eq!(c, 1, "group {g}: one load");
+    }
 }

@@ -36,6 +36,18 @@ static RESOLVE: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+/// The grouped resolve (docs §10 item 1): `src[0]` the pointer table (I64 `[ng][7]`: map, sk,
+/// sv, k, v, sel, table per group), `params`: ng, nb, ns, k_only bits, clear, sel_row,
+/// table_width, n_seqs, tokens, k_len. One resolve launch (grid = ng) and one grouped copy.
+static RESOLVE_GROUPS: ExternalOp = ExternalOp {
+    name: "qsa_slot_resolve_groups",
+    cpu: cpu_resolve_groups,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_resolve_groups),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 /// The write-through's cell map: `src[0]` the step's cells, `src[1]` the map; `params`: the
 /// block and slot counts. Each cell goes to its block's slot cell when the block is resident,
 /// and to the slots' pad cell (`n_slots × KV_BLOCK`, one row past the last) otherwise.
@@ -84,6 +96,45 @@ pub fn resolve<'a>(
         [1, 1, 1, 1],
         &[map, sk, sv, k, v, sel, table],
         &[nb as i32, ns as i32, k_only as i32, clear as i32],
+    ))
+}
+
+/// The grouped resolve node (docs §10 item 1): one launch resolves every group's map in the
+/// step. `k_only_bits` bit `g` marks group `g`'s layer K-only; `k_len` is the K and V run's
+/// bytes per block (the caller asserts the two are equal — same types and dims across the
+/// stage's layers).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_groups<'a>(
+    ctx: &'a Context,
+    ptr: Tensor<'a>,
+    ng: usize,
+    nb: usize,
+    ns: usize,
+    k_only_bits: u32,
+    clear: bool,
+    sel_row: usize,
+    table_width: usize,
+    n_seqs: usize,
+    tokens: usize,
+    k_len: usize,
+) -> Option<Tensor<'a>> {
+    Some(ctx.external_with(
+        &RESOLVE_GROUPS,
+        types::I32,
+        [1, 1, 1, 1],
+        &[ptr],
+        &[
+            ng as i32,
+            nb as i32,
+            ns as i32,
+            k_only_bits as i32,
+            clear as i32,
+            sel_row as i32,
+            table_width as i32,
+            n_seqs as i32,
+            tokens as i32,
+            k_len as i32,
+        ],
     ))
 }
 
@@ -178,9 +229,29 @@ mod cuda {
         pub dst: *mut i32,
     }
 
+    /// `src/cuda/kv_slot.cu`'s `legion_qsa_slot_resolve_groups` (field order included).
+    #[repr(C)]
+    pub struct SlotResolveGroups {
+        pub ptr: *const i64,
+        pub ng: i32,
+        pub n_blocks: i32,
+        pub n_slots: i32,
+        pub k_only_bits: i32,
+        pub clear: i32,
+        pub sel_row: i32,
+        pub table_width: i32,
+        pub n_seqs: i32,
+        pub tokens: i32,
+        pub k_len: i32,
+    }
+
     unsafe extern "C" {
         pub fn legion_qsa_slot_resolve_launch(p: *const SlotResolve, stream: *mut c_void) -> i32;
         pub fn legion_qsa_slot_cells_launch(p: *const SlotCells, stream: *mut c_void) -> i32;
+        pub fn legion_qsa_slot_resolve_groups_launch(
+            p: *const SlotResolveGroups,
+            stream: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -256,6 +327,35 @@ unsafe fn cuda_resolve(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
 }
 
 #[cfg(feature = "cuda")]
+unsafe fn cuda_resolve_groups(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `resolve_groups`, device tensors of the stream's device.
+    unsafe {
+        let params = crate::ggml::external_params(dst);
+        let (ng, nb, ns) = (params[0] as usize, params[1] as usize, params[2] as usize);
+        let (bits, clear) = (params[3] as u32, params[4] != 0);
+        let (sel_row, table_width) = (params[5] as usize, params[6] as usize);
+        let (n_seqs, tokens, k_len) = (params[7] as usize, params[8] as usize, params[9] as usize);
+        let p = cuda::SlotResolveGroups {
+            ptr: (*dst.src[0]).data as *const i64,
+            ng: ng as i32,
+            n_blocks: nb as i32,
+            n_slots: ns as i32,
+            k_only_bits: bits as i32,
+            clear: clear as i32,
+            sel_row: sel_row as i32,
+            table_width: table_width as i32,
+            n_seqs: n_seqs as i32,
+            tokens: tokens as i32,
+            k_len: k_len as i32,
+        };
+        launched(
+            "qsa_slot_resolve_groups",
+            cuda::legion_qsa_slot_resolve_groups_launch(&p, stream),
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
 unsafe fn cuda_slot_cells(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
     // SAFETY: a node made by `mirror`, device tensors of the stream's device.
     unsafe {
@@ -282,21 +382,30 @@ unsafe fn cuda_slot_cells(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
 /// over host memory. The clock's victim choice is a valid sweep, not necessarily the kernel's
 /// ranking — which slot a miss takes is policy; what a cell reads is decided by the stamps, and
 /// those agree.
-unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
-    // SAFETY: called by ggml for a node made by `resolve`; the output is one element, so one
-    // task runs it.
+unsafe fn resolve_core(
+    map: *mut i32,
+    sk: *mut u8,
+    sv: *mut u8,
+    k: *const u8,
+    v: *const u8,
+    sel: *const i32,
+    sel_row: usize,
+    table: *const i32,
+    table_width: usize,
+    n_seqs: usize,
+    tokens: usize,
+    nb: usize,
+    ns: usize,
+    k_only: bool,
+    clear: bool,
+    k_nb1: usize,
+    v_nb1: usize,
+) {
+    // SAFETY: the caller holds the tensors for the op's lifetime.
     unsafe {
-        if ith != 0 || nth == 0 {
-            return;
-        }
-        let params = crate::ggml::external_params(dst);
-        let (nb, ns, k_only) = (params[0] as usize, params[1] as usize, params[2] != 0);
-        let src = |i: usize| &*dst.src[i];
-        let (map, sk, sv, k, v, sel, table) =
-            (src(0), src(1), src(2), src(3), src(4), src(5), src(6));
         let m = MapLayout::new(nb, ns);
-        let base = map.data as *mut i32;
-        if params[3] != 0 {
+        let base = map;
+        if clear {
             // The bypass just stood down (docs §4.6): the slots hold pre-bypass copies
             // nobody refreshed — unclaim every block and free every slot first.
             for i in 0..nb {
@@ -315,11 +424,6 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             base.add(m.slot_ref),
             base.add(m.slot_gen),
         );
-        let (mblock, mslot) = (base.add(m.miss_block), base.add(m.miss_slot));
-        let sel_row = sel.ne[0] as usize;
-        let tokens = sel.ne[1] as usize;
-        let table_width = table.ne[0] as usize;
-        let n_seqs = table.ne[1] as usize;
         let n_tok = if n_seqs == 0 { 1 } else { tokens / n_seqs };
         let epoch = *ctl + 1;
         let claimed = ns as i32 + 1;
@@ -329,9 +433,9 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let mut misses: Vec<i32> = Vec::new();
         // 1. hits take this epoch and their reference bit; a missing block is claimed once.
         for tt in 0..tokens {
-            let row = (sel.data as *const i32).add(tt * sel_row);
+            let row = (sel).add(tt * sel_row);
             let count = *row;
-            let tab = (table.data as *const i32).add((tt / n_tok) * table_width);
+            let tab = (table).add((tt / n_tok) * table_width);
             let mut prev = i32::MAX;
             for i in 0..count.max(0) as usize {
                 let pos = *row.add(1 + i);
@@ -426,26 +530,97 @@ unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         *c.add(2) = *c.add(2) + 1; // calls
         *c.add(3) = *c.add(3) + stale as u64; // the read-side heal's reloads
         *c.add(4) = *c.add(4) + evicted as u64; // the slots the loads took over
-        let (k_nb1, v_nb1) = (k.nb[1] as usize, v.nb[1] as usize);
-        let (ks_nb1, vs_nb1) = (sk.nb[1] as usize, sv.nb[1] as usize);
+        let (ks_nb1, vs_nb1) = (k_nb1, v_nb1);
         for idx in 0..placed {
             let b = misses[idx] as usize;
             let sl = victims[idx];
             std::ptr::copy_nonoverlapping(
-                (k.data as *const u8).add(b * KV_BLOCK * k_nb1),
-                (sk.data as *mut u8).add(sl * KV_BLOCK * ks_nb1),
+                (k).add(b * KV_BLOCK * k_nb1),
+                (sk).add(sl * KV_BLOCK * ks_nb1),
                 KV_BLOCK * k_nb1,
             );
             if !k_only {
                 std::ptr::copy_nonoverlapping(
-                    (v.data as *const u8).add(b * KV_BLOCK * v_nb1),
-                    (sv.data as *mut u8).add(sl * KV_BLOCK * vs_nb1),
+                    (v).add(b * KV_BLOCK * v_nb1),
+                    (sv).add(sl * KV_BLOCK * vs_nb1),
                     KV_BLOCK * vs_nb1,
                 );
             }
         }
-        let _ = mblock;
-        let _ = mslot;
+    }
+}
+
+unsafe fn cpu_resolve(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: called by ggml for a node made by `resolve`; the output is one element, so one
+    // task runs it.
+    unsafe {
+        if ith != 0 || nth == 0 {
+            return;
+        }
+        let params = crate::ggml::external_params(dst);
+        let (nb, ns, k_only) = (params[0] as usize, params[1] as usize, params[2] != 0);
+        let src = |i: usize| &*dst.src[i];
+        let (map, sk, sv, k, v, sel, table) =
+            (src(0), src(1), src(2), src(3), src(4), src(5), src(6));
+        resolve_core(
+            map.data as *mut i32,
+            sk.data as *mut u8,
+            sv.data as *mut u8,
+            k.data as *const u8,
+            v.data as *const u8,
+            sel.data as *const i32,
+            sel.ne[0] as usize,
+            table.data as *const i32,
+            table.ne[0] as usize,
+            table.ne[1] as usize,
+            sel.ne[1] as usize,
+            nb,
+            ns,
+            k_only,
+            params[3] != 0,
+            k.nb[1] as usize,
+            v.nb[1] as usize,
+        );
+    }
+}
+
+/// The grouped resolve's CPU reference (docs §10 item 1): one pass per group over the pointer
+/// table's rows — the same [`resolve_core`] the single-group node runs, so the two can never
+/// disagree about the phases.
+unsafe fn cpu_resolve_groups(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: called by ggml for a node made by `resolve_groups`; the output is one element.
+    unsafe {
+        if ith != 0 || nth == 0 {
+            return;
+        }
+        let params = crate::ggml::external_params(dst);
+        let (ng, nb, ns) = (params[0] as usize, params[1] as usize, params[2] as usize);
+        let (bits, clear) = (params[3] as u32, params[4] != 0);
+        let (sel_row, table_width) = (params[5] as usize, params[6] as usize);
+        let (n_seqs, tokens, k_len) = (params[7] as usize, params[8] as usize, params[9] as usize);
+        let ptr = (*dst.src[0]).data as *const i64;
+        for g in 0..ng {
+            let row = ptr.add(g * 7);
+            resolve_core(
+                *row as *mut i32,
+                *row.add(1) as *mut u8,
+                *row.add(2) as *mut u8,
+                *row.add(3) as *const u8,
+                *row.add(4) as *const u8,
+                *row.add(5) as *const i32,
+                sel_row,
+                *row.add(6) as *const i32,
+                table_width,
+                n_seqs,
+                tokens,
+                nb,
+                ns,
+                (bits >> g) & 1 != 0,
+                clear,
+                k_len,
+                k_len,
+            );
+        }
     }
 }
 

@@ -95,7 +95,7 @@ __device__ int slot_block_scan(int v, int *warp_sums, int &total) {
     return excl;
 }
 
-__global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) {
+__device__ __forceinline__ void resolve_body(legion_qsa_slot_resolve p) {
     __shared__ int s_nmiss, s_lookups, s_cut, s_stale, s_evicted;
     __shared__ int warp_sums[32];
     if (p.clear) {
@@ -221,14 +221,19 @@ __global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) 
     }
 }
 
+__global__ void __launch_bounds__(RT) resolve_kernel(legion_qsa_slot_resolve p) {
+    resolve_body(p);
+}
+
 // One block per missed block (grid-stride): copy the block's K and V runs from the
 // authoritative pools into the slot. A block is 64 cells, so each run's length is a multiple
 // of 16 and both ends are 16 B aligned (the tensors' bases are): uint4 throughout.
-__global__ void copy_kernel(legion_qsa_slot_resolve p) {
+__device__ __forceinline__ void copy_body(
+    const legion_qsa_slot_resolve &p, unsigned x, unsigned gx) {
     const int need = p.ctl[2];
     const int64_t kbytes = (int64_t) BLK * p.k_nb1;
     const int64_t vbytes = (int64_t) BLK * p.v_nb1;
-    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+    for (int k = x; k < need; k += gx) {
         const int64_t b = p.miss_block[k], sl = p.miss_slot[k];
         const uint4 *ks = reinterpret_cast<const uint4 *>(p.k + b * kbytes);
         uint4 *kd = reinterpret_cast<uint4 *>(p.ks + sl * kbytes);
@@ -239,6 +244,88 @@ __global__ void copy_kernel(legion_qsa_slot_resolve p) {
             for (int64_t i = threadIdx.x; i < vbytes / 16; i += blockDim.x) vd[i] = vs[i];
         }
     }
+}
+
+__global__ void __launch_bounds__(128) copy_kernel(legion_qsa_slot_resolve p) {
+    copy_body(p, blockIdx.x, gridDim.x);
+}
+
+// The grouped resolve (docs §10 item 1, Strata's kv_stream_resolve_groups): one CTA per
+// group, each group its own residency map and selection row; one grouped copy afterwards,
+// the x-axis per group. The per-group tensors arrive through a pointer table (a ggml node
+// caps at ten sources), filled from the host once per step.
+struct legion_qsa_slot_resolve_groups {
+    const int64_t *ptr; // [ng][7]: map, sk, sv, k, v, sel, table
+    int ng;
+    int n_blocks;
+    int n_slots;
+    int k_only_bits; // bit g: group g's layer keeps K only
+    int clear;       // the bypass just stood down: every group unclaims first
+    int sel_row;     // the selection row length, in elements (uniform)
+    int table_width; // the block table's width (uniform)
+    int n_seqs;      // sequences; n_tok = tokens / n_seqs
+    int tokens;      // n_tok × n_seqs
+    int k_len;       // bytes per block of K and of V (uniform: same types and dims)
+};
+
+__device__ __forceinline__ legion_qsa_slot_resolve group_struct(
+    const legion_qsa_slot_resolve_groups &p, int g) {
+    const int64_t *row = p.ptr + (int64_t) g * 7;
+    int32_t *map = (int32_t *) row[0];
+    const int nb = p.n_blocks, ns = p.n_slots;
+    legion_qsa_slot_resolve q{};
+    q.ctl = map + 2 * nb + 4 * ns;
+    q.slot_of_block = map;
+    q.blk_dirty = map + nb;
+    q.slot_block = map + 2 * nb;
+    q.slot_stamp = map + 2 * nb + ns;
+    q.slot_ref = map + 2 * nb + 2 * ns;
+    q.slot_gen = map + 2 * nb + 3 * ns;
+    q.miss_block = q.ctl + 16;
+    q.miss_slot = q.ctl + 16 + ns;
+    q.n_blocks = nb;
+    q.n_slots = ns;
+    q.sel = (const int32_t *) row[5];
+    q.sel_row = p.sel_row;
+    q.table = (const int32_t *) row[6];
+    q.table_width = p.table_width;
+    q.n_tok = p.tokens / (p.n_seqs > 0 ? p.n_seqs : 1);
+    q.tokens = p.tokens;
+    q.k_only = (p.k_only_bits >> g) & 1;
+    q.clear = p.clear;
+    q.k = (const char *) row[3];
+    q.k_nb1 = p.k_len / BLK;
+    q.v = (const char *) row[4];
+    q.v_nb1 = p.k_len / BLK;
+    q.ks = (char *) row[1];
+    q.ks_nb1 = p.k_len / BLK;
+    q.vs = (char *) row[2];
+    q.vs_nb1 = p.k_len / BLK;
+    return q;
+}
+
+__global__ void __launch_bounds__(RT) resolve_groups_kernel(legion_qsa_slot_resolve_groups p) {
+    if (blockIdx.x >= (unsigned) p.ng)
+        return;
+    resolve_body(group_struct(p, (int) blockIdx.x));
+}
+
+__global__ void __launch_bounds__(128) copy_groups_kernel(legion_qsa_slot_resolve_groups p) {
+    const int g = (int) blockIdx.y;
+    if (g >= p.ng)
+        return;
+    copy_body(group_struct(p, g), blockIdx.x, gridDim.x);
+}
+
+int32_t legion_qsa_slot_resolve_groups_launch(const legion_qsa_slot_resolve_groups *p,
+                                              cudaStream_t stream) {
+    if (p->n_slots < RT || p->ng <= 0 || p->ng > 16)
+        return 1;
+    resolve_groups_kernel<<<(unsigned) p->ng, RT, 0, stream>>>(*p);
+    if (cudaGetLastError() != cudaSuccess)
+        return cudaGetLastError();
+    copy_groups_kernel<<<dim3(64, (unsigned) p->ng), 128, 0, stream>>>(*p);
+    return cudaGetLastError();
 }
 
 int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStream_t stream) {
