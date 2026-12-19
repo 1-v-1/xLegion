@@ -200,7 +200,7 @@ prefill 里是零头）。
 
 ```
 slot_of_block : i32[n_blocks]   块 → slot + 1，0 未驻留，n_slots+1 本次调用已认领
-blk_dirty     : i32[n_blocks]   写穿脏位（§4.7-3）：mirror 写时置 1，resolve 载入清 0
+blk_dirty     : i32[n_blocks]   写穿脏位（§4.7-3）——融合写者落地后**退役**：写者知驻留、槽在写时即新鲜，无人再置位；数组留作 reserved，布局不变
 slot_block    : i32[n_slots]    slot → 块 + 1，0 空
 slot_stamp    : i32[n_slots]    最近使用它的 resolve epoch
 slot_ref      : i32[n_slots]    clock 参考位
