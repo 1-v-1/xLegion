@@ -444,7 +444,7 @@ int32_t legion_qsa_slot_resolve_groups_launch(const legion_qsa_slot_resolve_grou
     resolve_groups_kernel<<<(unsigned) p->ng, RT, 0, stream>>>(*p);
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
-    const unsigned blk = copy_block(p->k_len / BLK, p->k_len / BLK);
+    const unsigned blk = copy_block(p->k_len, p->k_len);
     copy_groups_kernel<<<dim3((unsigned) copy_grid_x((unsigned) p->ng), (unsigned) p->ng), blk, 0, stream>>>(*p);
     return cudaGetLastError();
 }
@@ -488,8 +488,8 @@ __global__ void append_kernel(legion_qsa_slot_append p) {
     const int vals = p.row;
     const bool f32src = p.k_type == 30;
     const int64_t src = (int64_t) c * vals * (f32src ? 4 : 2);
-    const char *pk = p.pk + (int64_t) cell * p.row_bytes;
-    const char *sk = p.sk + slot_row * p.row_bytes;
+    char *pk = p.pk + (int64_t) cell * p.row_bytes;
+    char *sk = p.sk + slot_row * p.row_bytes;
     const bool q8 = p.row_bytes == (vals / 32) * 34;
     if (q8) {
         const int nq = vals / 32;
@@ -535,7 +535,7 @@ __global__ void append_kernel(legion_qsa_slot_append p) {
                 p.sv[g * 34 + 2 + lane] = vs;
             }
         }
-    } else if p.row_bytes == vals * 2 {
+    } else if (p.row_bytes == vals * 2) {
         for (int i = (int) threadIdx.x; i < vals; i += (int) blockDim.x) {
             const float kv = f32src
                 ? ((const float *) (p.k + src))[i]
@@ -591,7 +591,7 @@ int32_t legion_qsa_slot_resolve_launch(const legion_qsa_slot_resolve *p, cudaStr
     if (cudaGetLastError() != cudaSuccess)
         return cudaGetLastError();
     // The copy reads ctl[2] on the device: no miss, no work (a launch is cheaper than a sync).
-    const unsigned blk = copy_block(p->k_len / BLK, p->k_len / BLK);
+    const unsigned blk = copy_block(p->k_nb1 * BLK, p->v_nb1 * BLK);
     copy_kernel<<<(unsigned) copy_grid_x(1), blk, 0, stream>>>(*p);
     return cudaGetLastError();
 }
