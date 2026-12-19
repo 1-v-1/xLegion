@@ -379,10 +379,15 @@ static int copy_grid_x(unsigned ng) {
 // (Strata's copy_fast_kernel shape), and __launch_bounds__ must match the launched block
 // or the launch is an invalid configuration — the box's "copy launch failed: invalid
 // argument (grid 96 blk 256)" was exactly that mismatch.
+// Templates carry C++ linkage; inside the file's extern "C" block they need their own
+// escape hatch or nvcc rejects them ("this declaration may not have extern \"C\"
+// linkage").
+extern "C++" {
 template <int BLOCK>
 __global__ void __launch_bounds__(BLOCK) copy_kernel(legion_qsa_slot_resolve p) {
     copy_body(p, blockIdx.x, gridDim.x);
 }
+}  // extern "C++"
 
 // The grouped resolve (docs §10 item 1, Strata's kv_stream_resolve_groups): one CTA per
 // group, each group its own residency map and selection row; one grouped copy afterwards,
@@ -443,6 +448,7 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(legion_qsa_slot_reso
     resolve_body(group_struct(p, (int) blockIdx.x));
 }
 
+extern "C++" {
 template <int BLOCK>
 __global__ void __launch_bounds__(BLOCK) copy_groups_kernel(legion_qsa_slot_resolve_groups p) {
     const int g = (int) blockIdx.y;
@@ -450,6 +456,7 @@ __global__ void __launch_bounds__(BLOCK) copy_groups_kernel(legion_qsa_slot_reso
         return;
     copy_body(group_struct(p, g), blockIdx.x, gridDim.x);
 }
+}  // extern "C++"
 
 int32_t legion_qsa_slot_resolve_groups_launch(const legion_qsa_slot_resolve_groups *p,
                                               cudaStream_t stream) {
