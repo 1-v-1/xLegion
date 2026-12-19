@@ -321,6 +321,15 @@ pub fn append<'a>(
     let (pk, pv) = kv.pools(il);
     let n = cells.ne()[0];
     let row_bytes = crate::ggml::row_size(sk.ty(), row as usize) as i64;
+    // The three destination shapes the kernel knows: q8_0's 34-byte blocks, f16's two
+    // bytes, f32's four. A row length outside all three (a q8_0 row not a multiple of
+    // 32) would take the wrong branch — the cache rows are head counts times head dims,
+    // so this is a fuse, not a path.
+    debug_assert!(
+        row_bytes == (row / 32) * 34 || row_bytes == row * 2 || row_bytes == row * 4,
+        "append: row {row} of {:?} has {row_bytes} bytes a row",
+        sk.ty()
+    );
     let node = ctx.external_with(
         &APPEND,
         types::I32,

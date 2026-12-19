@@ -542,3 +542,30 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
 7. **会话重置/回填**（`kv_stream_reset`、ring restore）：等会话持久化再补。代价低但无前置收益。
 
 顺序 1 > 2 > 3 > 4 > 5 > 6 > 7；1–4 都不动正确性面（parity 判据不变），5–6 动写/读路径各加一组对拍。
+
+## 12. 真机验收 runbook（Linux 机 /home/xx/xLegion，照抄即可）
+
+前提：`git checkout kv-slot-cache && git pull`；模型路径与生产旗标照旧
+（`--gpus 6 --ctx-size 1000000 --kv-cache-tokens … --kv-host-tokens 4194304 --cache-type-k/v q8_0 --spec mtp --spec-k 2 --qsa-attn-chain --qsa-scores-tc --speed-projection on`）。
+入口一律 `scripts/kv_slot_check.sh <档>`。
+
+1. **test**（CPU 单测）：`./scripts/kv_slot_check.sh test` → 期望 6+6 全过
+   （slot_cache 6 + qsa_slot 6：落位/计数/清图/重认领/逐字节 parity×2/分组）。
+2. **build**（nvcc 全量）：`./scripts/kv_slot_check.sh build` → 期望零错。
+   cuda 门控代码只在真机编译过：`append_kernel`/`resolve_groups_kernel`/
+   `copy_body` 的 FAST 形、`SlotAppend`/`SlotResolveGroups` 的字段序是首跑对象。
+3. **greedy**（逐字节对拍）：`./scripts/kv_slot_check.sh greedy` → 期望
+   on 与 off 的输出**逐字节相同**（`--deterministic --prefix-cache-states 0 --spec-fixed`）。
+   这一档现在罩着融合写者与 copy FAST 两笔写路径改动。
+4. **ab**（20K 与 120K、并发 1 与 4）：`./scripts/kv_slot_check.sh ab` → 期望
+   - 20K：on ≈ off（旁路在 hbm=0 自退、流式接上后 on 不再吃 8.14s 的形状；
+     对照 off 3.47s，on 应在 ±15% 内）；
+   - 120K 与 C=4：on **优于** off（工作集超显存段时流式+守卫的赢面窗口）；
+   - `kv_slot_*` 计数：120K 档 `overflow` 应≈0（守卫 `n_slots ≥ n_q×(cap/64+2)` 已生效）、
+     `stale` 恒 0（融合写者退役了脏位）、`hits/misses` 比例随并发上升。
+5. **log**（启动日志）：`./scripts/kv_slot_check.sh log` → 期望三行：
+   `KV slot cache: … raised to …`（若守卫抬高了 token 数会写明）、cap 行（hbm=0 下无 cap）、
+   旁路状态行（hbm=0 ⇒ 旁路不站）。
+
+任何一档红了：把该档全日志贴回即可；计数器读数在 `--bandwidth` 表的 `kv_slot_*` 列与 TUI
+的 `draw_kv` 四行里同源。
