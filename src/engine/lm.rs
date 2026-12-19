@@ -6125,11 +6125,28 @@ impl LmEngine {
                     tracing::warn!("--kv-slot-cache {}: ignored ({why})", cfg.kv_slot_cache);
                     slot_plan = None;
                 }
-                None if p.tokens > cfg.kv_slot_cache => tracing::info!(
-                    requested = cfg.kv_slot_cache,
-                    tokens = p.tokens,
-                    "KV slot cache: raised to the resolve kernel's clock-sweep floor"
-                ),
+                None if p.tokens > cfg.kv_slot_cache => {
+                    // Which raise bound it: the resolve kernel's floor, or the sizing guard
+                    // (one call's distinct blocks). The operator reading the log should not
+                    // have to guess which of the two moved their number.
+                    let floor = crate::model::core::slot_cache::KV_SLOT_CACHE_MIN_TOKENS;
+                    let guard = crate::model::core::slot_cache::guard_tokens(
+                        (cfg.spec.k + 1).max(1) * cfg.max_seqs.max(1),
+                        exec.model().qsa_top_k(),
+                    );
+                    let why = if p.tokens > floor.max(guard) {
+                        "raised to the resolve kernel's clock-sweep floor"
+                    } else if p.tokens > floor {
+                        "raised to one call's distinct blocks (the sizing guard)"
+                    } else {
+                        "raised to the resolve kernel's clock-sweep floor"
+                    };
+                    tracing::info!(
+                        requested = cfg.kv_slot_cache,
+                        tokens = p.tokens,
+                        "KV slot cache: {why}"
+                    );
+                }
                 None => {}
             }
         }
@@ -6263,6 +6280,14 @@ impl LmEngine {
                     device_tokens_yielded = slot_give * KV_BLOCK,
                     "KV slot cache: a VRAM hot-slot region over the host tier"
                 );
+                if hbm_blocks == 0 {
+                    // The runbook's third startup line (docs §12 item 5): with no device span
+                    // left, the pools are the slow path and the streaming path is the fast
+                    // one, so the bypass never stands (the gate is in `slot_bypass`).
+                    tracing::info!(
+                        "KV slot cache: the pool keeps no device span; the bypass never stands and the streaming resolve/copy serves every step"
+                    );
+                }
             }
             let gib = (host_blocks * exec.kv_block_bytes()) as f64 / (1u64 << 30) as f64;
             if host_blocks > 0 {
@@ -8193,6 +8218,10 @@ impl Worker {
                         self.slot_bypass_on = on;
                         self.exec.set_slot_bypass(on);
                         self.exec.set_slot_clear();
+                        tracing::info!(
+                            bypass = on,
+                            "KV slot cache: stand-down toggled (the map cleared for the transition)"
+                        );
                     }
                 }
                 if let Some(experts) = expert_stats {
