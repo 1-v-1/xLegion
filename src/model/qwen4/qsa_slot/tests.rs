@@ -493,3 +493,90 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
         assert_eq!(c, 1, "group {g}: one load");
     }
 }
+
+#[test]
+fn mirror_matches_set_rows_byte_for_byte() {
+    // The single-launch write-through (docs §10 item 5) must land the same bytes ggml's
+    // set_rows would: the destination type's from_float, row for row (q8_0's per-32-block
+    // amax / d / id / roundf here, in both the CPU reference and the kernel).
+    let (nb, ns) = (8, 4);
+    let row = 32usize;
+    let n = 5usize;
+    let ctx = Context::new(48, 48);
+    let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+    let k = input(types::F32, &[row as i64, n as i64]);
+    let v = input(types::F32, &[row as i64, n as i64]);
+    let cells = input(types::I32, &[n as i64]);
+    let map = input(types::I32, &[1, MapLayout::len_with(nb, ns) as i64]);
+    let m = MapLayout::new(nb, ns);
+    let slot_ne = [row as i64, (ns * KV_BLOCK + 1) as i64];
+    let sk_a = input(types::Q8_0, &slot_ne);
+    let sv_a = input(types::Q8_0, &slot_ne);
+    let sk_b = input(types::Q8_0, &slot_ne);
+    let sv_b = input(types::Q8_0, &slot_ne);
+
+    let mut graph = ctx.new_graph(16);
+    // Path A: ggml's set_rows, the way the mirror used to run it.
+    let dest = input(types::I32, &[n as i64]);
+    let k2 = ctx.reshape_2d(k, row as i64, n as i64);
+    let v2 = ctx.reshape_2d(v, row as i64, n as i64);
+    let ka = ctx.set_rows(sk_a, k2, dest);
+    let va = ctx.set_rows(sv_a, v2, dest);
+    graph.expand(ka.as_output());
+    graph.expand(va.as_output());
+    // Path B: the single launch.
+    let node = ctx.external_with(
+        &SLOT_MIRROR,
+        types::I32,
+        [1, 1, 1, 1],
+        &[cells, map, k, v, sk_b, sv_b],
+        &[
+            nb as i32,
+            ns as i32,
+            row as i32,
+            ffi::ggml_type_GGML_TYPE_F32 as i32,
+            n as i32,
+            crate::ggml::row_size(types::Q8_0, row) as i32,
+        ],
+    );
+    graph.expand(node.as_output());
+    let mut backend = cpu();
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+
+    let cells_v: Vec<i32> = vec![66, 70, 200, 322, 9];
+    let mut map_v = vec![0i32; MapLayout::len_with(nb, ns)];
+    map_v[m.slot_of_block + 1] = 1; // block 1 resident in slot 0
+    map_v[m.slot_of_block + 3] = 2; // block 3 resident in slot 1
+    let kv: Vec<f32> = (0..row * n).map(|c| (c % 97) as f32 - 48.0).collect();
+    let vv: Vec<f32> = kv.iter().map(|x| x + 0.25).collect();
+    k.set_f32(&kv);
+    v.set_f32(&vv);
+    cells.set_i32(&cells_v);
+    map.set_i32(&map_v);
+    let mut dest_v: Vec<i32> = Vec::new();
+    for &cell in &cells_v {
+        let b = (cell / KV_BLOCK as i32) as usize;
+        let sl = map_v[m.slot_of_block + b];
+        let off = cell as usize % KV_BLOCK as usize;
+        dest_v.push(if (1..=ns as i32).contains(&sl) {
+            ((sl as usize - 1) * KV_BLOCK as usize + off) as i32
+        } else {
+            (ns * KV_BLOCK as usize) as i32
+        });
+    }
+    dest.set_i32(&dest_v);
+
+    backend.compute(&graph).unwrap();
+    assert_eq!(sk_a.bytes(), sk_b.bytes(), "the K slot bytes are the same");
+    assert_eq!(sv_a.bytes(), sv_b.bytes(), "the V slot bytes are the same");
+    // The resident blocks' rows are the quantized source rows; the pad row got them too.
+    let raw = sk_b.bytes();
+    let q8_row = crate::ggml::row_size(types::Q8_0, row);
+    let pad = ns * KV_BLOCK as usize;
+    assert_ne!(
+        &raw[pad * q8_row..pad * q8_row + q8_row],
+        &vec![0u8; q8_row][..],
+        "the pad row holds the unresident cells"
+    );
+}

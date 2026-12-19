@@ -1545,6 +1545,9 @@ pub struct Pass<'a> {
     pub(crate) ple: Option<Tensor<'a>>,
     /// The architecture's inputs, per group (see [`Inputs`]).
     pub(crate) group: Vec<Vec<Tensor<'a>>>,
+    /// The step's write-through node (docs §10 item 5): its output, unread, orders every
+    /// resolve after the step's mirror.
+    pub(crate) kv_mirror: std::cell::RefCell<Option<Tensor<'a>>>,
     /// The selective scan's slot ids (see [`Inputs`]).
     pub(crate) seq_ids: Option<Tensor<'a>>,
     /// Tokens in this pass.
@@ -3751,6 +3754,7 @@ impl Model {
             exclusive: false,
             split: None,
             mtp: opts.mtp,
+            kv_mirror: std::cell::RefCell::new(None),
         };
         let arch = &hp.arch;
         let x = match inputs.res_in {
@@ -5130,7 +5134,7 @@ impl Model {
         // implies a host tier, and `direct_caches` is `None` with one.
         let mirroring = !pass.kv.slot_bypass();
         if mirroring {
-            crate::model::qwen4::qsa_slot::mirror(
+            *pass.kv_mirror.borrow_mut() = crate::model::qwen4::qsa_slot::mirror(
                 ctx,
                 &mut pass.graph.borrow_mut(),
                 pass.kv,

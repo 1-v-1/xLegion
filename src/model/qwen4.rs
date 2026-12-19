@@ -3256,9 +3256,7 @@ impl Arch for Qwen4Params {
         // device-resident pool to read directly. And while the runtime bypass stands
         // (§4.6), the machinery is down and the attention reads the pools.
         let streamed = pass.kv.hbm_blocks() == 0;
-        let resolve = if !pass.kv.slot_bypass()
-            && (streamed || tokens <= qsa_attn::DECODE_TOKENS)
-        {
+        let resolve = if !pass.kv.slot_bypass() && (streamed || tokens <= qsa_attn::DECODE_TOKENS) {
             qsa_slot::resolve(
                 pass.ctx,
                 pass.kv,
@@ -3269,6 +3267,7 @@ impl Arch for Qwen4Params {
                 v,
                 !m.hp.kv_has_v(il),
                 pass.kv.take_slot_clear(),
+                pass.kv_mirror.borrow().clone(),
             )
         } else {
             None

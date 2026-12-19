@@ -39,6 +39,17 @@ static RESOLVE: ExternalOp = ExternalOp {
 /// The grouped resolve (docs §10 item 1): `src[0]` the pointer table (I64 `[ng][7]`: map, sk,
 /// sv, k, v, sel, table per group), `params`: ng, nb, ns, k_only bits, clear, sel_row,
 /// table_width, n_seqs, tokens, k_len. One resolve launch (grid = ng) and one grouped copy.
+/// The write-through as one launch (docs §10 item 5): `src[0..6]` the cells, the map, the
+/// step's K and V, the two slot tensors; `params`: nb, ns, row, k_type, n, sk_row.
+static SLOT_MIRROR: ExternalOp = ExternalOp {
+    name: "qsa_slot_mirror",
+    cpu: cpu_mirror,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_mirror),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 static RESOLVE_GROUPS: ExternalOp = ExternalOp {
     name: "qsa_slot_resolve_groups",
     cpu: cpu_resolve_groups,
@@ -86,15 +97,23 @@ pub fn resolve<'a>(
     v: Tensor<'a>,
     k_only: bool,
     clear: bool,
+    precede: Option<Tensor<'a>>,
 ) -> Option<Tensor<'a>> {
     let (sk, sv, map) = kv.slot_tensors(il)?;
     let sv = sv.unwrap_or(sk);
     let (nb, ns) = pool_and_slots(map, sk);
+    // The write-through's output, unread: a trailing src that puts the mirror in this
+    // node's dependency closure — the resolve of a step follows that step's mirror, the
+    // way prepare_kv orders them.
+    let mut args = vec![map, sk, sv, k, v, sel, table];
+    if let Some(m) = precede {
+        args.push(m);
+    }
     Some(ctx.external_with(
         &RESOLVE,
         types::I32,
         [1, 1, 1, 1],
-        &[map, sk, sv, k, v, sel, table],
+        &args,
         &[nb as i32, ns as i32, k_only as i32, clear as i32],
     ))
 }
@@ -142,6 +161,135 @@ pub fn resolve_groups<'a>(
 /// `n` of them at `cells`) to the pool, the same rows land again in the resident blocks' slots
 /// — the same ggml `set_rows`, so the same bits. `None`-free: a pool without a slot region (or
 /// a layer outside it) is a no-op, which is every model without `--kv-slot-cache`.
+unsafe fn cpu_mirror(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: called by ggml for a node made by `mirror`; the output is one element.
+    unsafe {
+        if ith != 0 || nth == 0 {
+            return;
+        }
+        let params = crate::ggml::external_params(dst);
+        let (ns, row, k_type, n, sk_row) = (
+            params[1] as usize,
+            params[2] as usize,
+            params[3],
+            params[4] as usize,
+            params[5] as usize,
+        );
+        let src = |i: usize| &*dst.src[i];
+        let (cells, map, k, v, sk, sv) = (
+            src(0).data as *const i32,
+            src(1).data as *const i32,
+            src(2).data as *const u8,
+            src(3).data as *const u8,
+            src(4).data as *mut u8,
+            src(5).data as *mut u8,
+        );
+        let k_only = sv == sk;
+        let f32src = k_type == ffi::ggml_type_GGML_TYPE_F32 as i32;
+        let q8 = sk_row == (row / 32) * 34;
+        let get = |base: *const u8, i: usize| -> f32 {
+            if f32src {
+                *(base as *const f32).add(i)
+            } else {
+                ffi::ggml_fp16_to_fp32(*(base as *const u16).add(i))
+            }
+        };
+        for c in 0..n {
+            let cell = *cells.add(c) as usize;
+            let b = cell / KV_BLOCK as usize;
+            let sl = *map.add(b);
+            let off = cell % KV_BLOCK as usize;
+            let dst_row = if (1..=(ns as i32 + 1)).contains(&sl) {
+                (sl as usize - 1) * KV_BLOCK as usize + off
+            } else {
+                ns * KV_BLOCK as usize
+            };
+            let step = c as usize * row * if f32src { 4 } else { 2 };
+            let krow = k.add(step);
+            let vrow = v.add(step);
+            let skrow = sk.add(dst_row * sk_row);
+            let svrow = sv.add(dst_row * sk_row);
+            if q8 {
+                for g in 0..row / 32 {
+                    let amax = (0..32)
+                        .map(|j| get(krow, g * 32 + j).abs())
+                        .fold(0.0f32, f32::max);
+                    let amax = (0..32)
+                        .map(|j| get(vrow, g * 32 + j).abs())
+                        .fold(amax, f32::max);
+                    let d = amax / 127.0;
+                    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                    let h = ffi::ggml_fp32_to_fp16(d);
+                    std::ptr::copy_nonoverlapping(
+                        &h as *const u16 as *const u8,
+                        skrow.add(g * 34),
+                        2,
+                    );
+                    if !k_only {
+                        std::ptr::copy_nonoverlapping(
+                            &h as *const u16 as *const u8,
+                            svrow.add(g * 34),
+                            2,
+                        );
+                    }
+                    for j in 0..32 {
+                        let q = (get(krow, g * 32 + j) * id).round() as i8;
+                        *skrow.add(g * 34 + 2 + j) = q as u8;
+                        if !k_only {
+                            let qv = (get(vrow, g * 32 + j) * id).round() as i8;
+                            *svrow.add(g * 34 + 2 + j) = qv as u8;
+                        }
+                    }
+                }
+            } else {
+                for i in 0..row {
+                    let h = ffi::ggml_fp32_to_fp16(get(krow, i));
+                    std::ptr::copy_nonoverlapping(
+                        &h as *const u16 as *const u8,
+                        (skrow as *mut u8).add(i * 2),
+                        2,
+                    );
+                    if !k_only {
+                        let hv = ffi::ggml_fp32_to_fp16(get(vrow, i));
+                        std::ptr::copy_nonoverlapping(
+                            &hv as *const u16 as *const u8,
+                            (svrow as *mut u8).add(i * 2),
+                            2,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_mirror(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a node made by `mirror`, device tensors of the stream's device.
+    unsafe {
+        let params = crate::ggml::external_params(dst);
+        let src = |i: usize| &*dst.src[i];
+        let p = cuda::SlotMirror {
+            cells: src(0).data as *const i32,
+            map: src(1).data as *const i32,
+            n_blocks: params[0],
+            n_slots: params[1],
+            k: src(2).data as *const i8,
+            v: src(3).data as *const i8,
+            row: params[2],
+            k_type: params[3],
+            n: params[4],
+            sk: src(4).data as *mut i8,
+            sv: src(5).data as *mut i8,
+            sk_row: params[5],
+        };
+        launched(
+            "qsa_slot_mirror",
+            cuda::legion_qsa_slot_mirror_launch(&p, stream),
+        )
+    }
+}
+
 pub fn mirror<'a>(
     ctx: &'a Context,
     graph: &mut Graph<'a>,
@@ -151,25 +299,30 @@ pub fn mirror<'a>(
     v: Tensor<'a>,
     cells: Tensor<'a>,
     row: i64,
-) {
+) -> Option<Tensor<'a>> {
     let Some((sk, sv, map)) = kv.slot_tensors(il) else {
-        return;
+        return None;
     };
+    let sv = sv.unwrap_or(sk);
     let (nb, ns) = pool_and_slots(map, sk);
     let n = cells.ne()[0];
-    let slot_cells = ctx.external_with(
-        &SLOT_CELLS,
+    let sk_row = crate::ggml::row_size(sk.ty(), row as usize) as i64;
+    let node = ctx.external_with(
+        &SLOT_MIRROR,
         types::I32,
-        [n, 1, 1, 1],
-        &[cells, map],
-        &[nb as i32, ns as i32],
+        [1, 1, 1, 1],
+        &[cells, map, k, v, sk, sv],
+        &[
+            nb as i32,
+            ns as i32,
+            row as i32,
+            k.ty() as i32,
+            n as i32,
+            sk_row as i32,
+        ],
     );
-    let k2 = ctx.reshape_2d(k, row, n);
-    graph.expand(ctx.set_rows(sk, k2, slot_cells));
-    if let Some(sv) = sv {
-        let v2 = ctx.reshape_2d(v, row, n);
-        graph.expand(ctx.set_rows(sv, v2, slot_cells));
-    }
+    graph.expand(node.as_output());
+    Some(node)
 }
 
 #[cfg(feature = "cuda")]
@@ -245,8 +398,26 @@ mod cuda {
         pub k_len: i32,
     }
 
+    /// `src/cuda/kv_slot.cu`'s `legion_qsa_slot_mirror` (field order included).
+    #[repr(C)]
+    pub struct SlotMirror {
+        pub cells: *const i32,
+        pub map: *const i32,
+        pub n_blocks: i32,
+        pub n_slots: i32,
+        pub k: *const i8,
+        pub v: *const i8,
+        pub row: i32,
+        pub k_type: i32,
+        pub n: i32,
+        pub sk: *mut i8,
+        pub sv: *mut i8,
+        pub sk_row: i32,
+    }
+
     unsafe extern "C" {
         pub fn legion_qsa_slot_resolve_launch(p: *const SlotResolve, stream: *mut c_void) -> i32;
+        pub fn legion_qsa_slot_mirror_launch(p: *const SlotMirror, stream: *mut c_void) -> i32;
         pub fn legion_qsa_slot_cells_launch(p: *const SlotCells, stream: *mut c_void) -> i32;
         pub fn legion_qsa_slot_resolve_groups_launch(
             p: *const SlotResolveGroups,

@@ -128,6 +128,7 @@ impl Model {
                     .as_input()
             });
         let pass = Pass {
+            kv_mirror: std::cell::RefCell::new(None),
             ctx,
             graph: std::cell::RefCell::new(ctx.new_graph(graph_size(shape.len()))),
             tap: Tap {

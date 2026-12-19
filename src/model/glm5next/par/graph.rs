@@ -59,6 +59,7 @@ impl Model {
 
         let mut inputs = self.stage_inputs(ctx, shape, true, 0..hp.n_layer);
         let pass = Pass {
+            kv_mirror: std::cell::RefCell::new(None),
             ctx,
             graph: std::cell::RefCell::new(ctx.new_graph(GRAPH_SIZE)),
             tap: Tap {

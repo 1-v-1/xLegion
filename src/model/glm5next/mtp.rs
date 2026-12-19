@@ -49,6 +49,7 @@ impl Model {
             .named("mtp_h")
             .as_input();
         let pass = Pass {
+            kv_mirror: std::cell::RefCell::new(None),
             ctx,
             graph: std::cell::RefCell::new(ctx.new_graph(GRAPH_SIZE)),
             tap: Tap {

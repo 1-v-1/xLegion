@@ -677,17 +677,20 @@ impl KvPool {
 
     /// The controller's drive: whether the bypass stands now.
     pub fn set_slot_bypass(&self, on: bool) {
-        self.slot_bypass.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.slot_bypass
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The controller's transition signal: the next resolve invalidates the map first.
     pub fn set_slot_clear(&self) {
-        self.slot_clear.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.slot_clear
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Takes the one-shot clear: `true` exactly once per transition.
     pub fn take_slot_clear(&self) -> bool {
-        self.slot_clear.swap(false, std::sync::atomic::Ordering::Relaxed)
+        self.slot_clear
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Layer `il`'s cache row width (`(head_dim + compact) × n_head_kv`): what a step's K/V
