@@ -330,14 +330,14 @@ resolve 带 `clear` 参数先清驻留图（旁路期间没人刷新过 slot 副
 ### 4.9 计数与观测
 
 每层 `ctl` u64（已实现，`qsa_slot::SlotCounters` 读回）：`misses`（resolve 载入数）、
-`lookups`（选中块去重后的查表数）、`calls`、`stale`（读侧自愈的重灌次数，§4.7-3）、
+`lookups`（选中块去重后的查表数）、`calls`、`stale`（读侧自愈的重灌次数，§4.7-3——**融合写者落地后恒 0**：写者知驻留、槽在写时即新鲜，字段留作管道占位）、
 `evicted`（载入接管的已占 slot 数）、`overflow`。链路（已实现）：`Executor::
 kv_slot_counters()`（每 stage 每计划层同步读回，按层求和）→ worker 的 stats 轮询填
 `EngineStats.kv_slot_{lookups,misses,stale,evicted}` → replicas 合并 → `EngineSnap`
 （API JSON，`#[serde(default)]`）→ Prometheus `legion_engine_kv_slot_*` 四个 gauge。
 statusline 一行未接（P5 候选）。判读口径：`misses / lookups` 是 miss 率；decode 稳态
 下它应随上下文增长而**不**线性涨（热点有界），涨了说明 `n_slots` 小于工作集；
-`stale` 持续大于 0 说明块号复用频繁（长会话 churn），`evicted` 接近 `misses` 说明
+`stale` 持续大于 0 说明块号复用频繁（长会话 churn）——融合写者后恒 0，此判词留作历史；`evicted` 接近 `misses` 说明
 容量在硬顶。
 
 ### 4.10 全命中为什么不等于模式 0 的速度：机制税

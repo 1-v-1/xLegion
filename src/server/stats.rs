@@ -386,6 +386,7 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         kv_slot_lookups: s.kv_slot_lookups,
         kv_slot_misses: s.kv_slot_misses,
         kv_slot_stale: s.kv_slot_stale,
+        kv_slot_calls: s.kv_slot_calls,
         kv_slot_evicted: s.kv_slot_evicted,
         kv_slot_tokens: s.kv_slot_tokens,
         kv_slot_layers: s.kv_slot_layers,

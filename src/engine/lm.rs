@@ -8166,6 +8166,7 @@ impl Worker {
                     s.kv_slot_lookups = c.lookups;
                     s.kv_slot_misses = c.misses;
                     s.kv_slot_stale = c.stale;
+                    s.kv_slot_calls = c.calls;
                     s.kv_slot_evicted = c.evicted;
                     s.kv_slot_overflow = c.overflow;
                 }

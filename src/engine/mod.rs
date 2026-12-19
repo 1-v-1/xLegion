@@ -356,6 +356,7 @@ pub struct EngineStats {
     pub kv_slot_lookups: u64,
     pub kv_slot_misses: u64,
     pub kv_slot_stale: u64,
+    pub kv_slot_calls: u64,
     pub kv_slot_evicted: u64,
     /// The KV slot cache's region as it runs (docs/kv-slot-cache.md §4.9): resident tokens
     /// per sparse-attention layer, the layers with slots, the region's bytes over all of them,

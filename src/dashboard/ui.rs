@@ -1462,10 +1462,10 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
             r.map_or(0.0, |r| r.kv_slot_miss_per_s),
         )));
         lines.push(Line::raw(format!(
-            "misses {} / lookups {}  stale {}",
+            "misses {} / lookups {}  calls {}",
             tokens(e.kv_slot_misses),
             tokens(e.kv_slot_lookups),
-            e.kv_slot_stale,
+            tokens(e.kv_slot_calls),
         )));
         lines.push(Line::raw(format!(
             "evicted {}  overflow {}",

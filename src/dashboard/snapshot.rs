@@ -91,6 +91,8 @@ pub struct EngineSnap {
     #[serde(default)]
     pub kv_slot_stale: u64,
     #[serde(default)]
+    pub kv_slot_calls: u64,
+    #[serde(default)]
     pub kv_slot_evicted: u64,
     /// The KV slot cache's region as it runs (docs/kv-slot-cache.md §4.9): resident tokens
     /// per layer, the layers with slots, the region's bytes, the last resolve's overflow.
