@@ -565,8 +565,9 @@ reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set
 （`--gpus 6 --ctx-size 1000000 --kv-cache-tokens … --kv-host-tokens 4194304 --cache-type-k/v q8_0 --spec mtp --spec-k 2 --qsa-attn-chain --qsa-scores-tc --speed-projection on`）。
 入口一律 `scripts/kv_slot_check.sh <档>`。
 
-1. **test**（CPU 单测）：`./scripts/kv_slot_check.sh test` → 期望 6+6 全过
-   （slot_cache 6 + qsa_slot 6：落位/计数/清图/重认领/逐字节 parity×2/分组）。
+1. **test**（CPU 单测）：`./scripts/kv_slot_check.sh test` → 期望 8+7 全过
+   （slot_cache 8：无 plan/取层/地板抬升/布局连续/长度反演/字节覆盖/旁路滞回/守卫；
+   qsa_slot 7：池槽推导/落位拷贝/命中盖章/同世重写与驱逐重认领/清图/分组/逐字节 parity）。
 2. **build**（nvcc 全量）：`./scripts/kv_slot_check.sh build` → 期望零错。
    cuda 门控代码只在真机编译过：`append_kernel`/`resolve_groups_kernel`/
    `copy_body` 的 FAST 形、`SlotAppend`/`SlotResolveGroups` 的字段序是首跑对象。

@@ -537,27 +537,6 @@ unsafe fn cuda_resolve_groups(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Re
 }
 
 #[cfg(feature = "cuda")]
-unsafe fn cuda_slot_cells(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
-    // SAFETY: a node made by `mirror`, device tensors of the stream's device.
-    unsafe {
-        let params = crate::ggml::external_params(dst);
-        let (nb, ns) = (params[0] as usize, params[1] as usize);
-        let map = (*dst.src[1]).data as *mut i32;
-        let p = cuda::SlotCells {
-            cells: (*dst.src[0]).data as *const i32,
-            map,
-            dirty: map.add(MapLayout::new(nb, ns).blk_dirty),
-            n_blocks: params[0],
-            n_slots: params[1],
-            n: dst.ne[0] as i32,
-            dst: dst.data as *mut i32,
-        };
-        launched(
-            "qsa_slot_cells",
-            cuda::legion_qsa_slot_cells_launch(&p, stream),
-        )
-    }
-}
 
 /// [`RESOLVE`] on the CPU (the tests and the CPU engine): the same algorithm single-threaded
 /// over host memory. The clock's victim choice is a valid sweep, not necessarily the kernel's
@@ -796,43 +775,6 @@ unsafe fn cpu_resolve_groups(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 k_len,
                 k_len,
             );
-        }
-    }
-}
-
-/// [`SLOT_CELLS`] on the CPU: the same gather over host memory, split by output rows.
-unsafe fn cpu_slot_cells(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
-    // SAFETY: called by ggml for a node made by `mirror`, with host tensors.
-    unsafe {
-        let params = crate::ggml::external_params(dst);
-        let (nb, ns) = (params[0] as usize, params[1] as usize);
-        let cells = &*dst.src[0];
-        let map = &*dst.src[1];
-        let n = dst.ne[0] as usize;
-        let (cells, map, dst) = (
-            cells.data as *const i32,
-            map.data as *mut i32,
-            dst.data as *mut i32,
-        );
-        let dirty = map.add(MapLayout::new(nb, ns).blk_dirty);
-        let pad = (ns * KV_BLOCK) as i32;
-        let (lo, hi) = ((ith * n) / nth, ((ith + 1) * n) / nth);
-        for i in lo..hi {
-            let cell = *cells.add(i);
-            let b = cell / KV_BLOCK as i32;
-            let sl = if (0..nb as i32).contains(&b) {
-                *map.add(b as usize)
-            } else {
-                0
-            };
-            if sl >= 1 {
-                // The write-through's mark (docs §4.7-3): the next resolve reloads the block
-                // whole, so a block number that came back reads only its new life's data.
-                *dirty.add(b as usize) = 1;
-                *dst.add(i) = (sl - 1) * KV_BLOCK as i32 + cell % KV_BLOCK as i32;
-            } else {
-                *dst.add(i) = pad;
-            }
         }
     }
 }
