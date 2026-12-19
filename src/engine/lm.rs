@@ -5655,11 +5655,15 @@ impl LmEngine {
         if tp_fit {
             n_blocks = 1;
         } else {
-            // A host tier (below) holds the rest of a context.
+            // A host tier (below) holds the rest of a context — and when it holds all of
+            // it, the device segment may be empty: a pure host tier is a shape this engine
+            // supports (the slot cache's hbm=0 form lives beside it), so the floor here is
+            // the remainder, not a forced block. Without a tier the remainder is the whole
+            // context, exactly as before.
             let host_blocks = host_tokens.div_ceil(KV_BLOCK);
             n_blocks = kv_floor(
                 n_blocks,
-                ctx_blocks.saturating_sub(host_blocks).max(1),
+                ctx_blocks.saturating_sub(host_blocks),
                 cfg.kv_cache_tokens.is_some(),
                 shared,
                 native_ctx,
