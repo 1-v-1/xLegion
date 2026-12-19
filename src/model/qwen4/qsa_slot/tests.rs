@@ -452,7 +452,7 @@ fn resolve_groups_places_each_layer_in_its_own_map() {
     ] {
         k.set_f32(kd);
         v.set_f32(vd);
-        sel.set_i32(&if map.raw() == m0.raw() {
+        sel.set_i32(&if k.raw() == k0.raw() {
             [1, 66, -1, -1, -1]
         } else {
             [1, 130, -1, -1, -1]
