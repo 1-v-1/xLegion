@@ -458,7 +458,7 @@ Strata @ `strata-src`（`include/strata/kernels/kv_stream.hpp`、`src/kernels/cu
 | resolve 核 | 1×1024、epoch stamp、CAS −1→−2、clock 扫 + block_scan 前缀和、前一 id 去重（`kv_stream.cu:82-160`） | 同构移植（`kv_slot.cu` resolve_kernel），去重用 prev 块号 | 等价（移植） |
 | copy 核 | 96×128 grid-stride uint4；`Runs` 按格式最多 4 段字节游程（fp16/int8/q4/k8v4） | 同构移植；K+V 两段游程按 `kv_cell_bytes` | 等价；格式面 Strata 更宽 |
 | 计数 | ctl u64 [4]/[6]/[8] = misses/lookups/calls，[3] overflow（`kv_stream.cu:155-160`） | 同位 + [10] stale、[12] evicted | 我们多两个，因为写路径要记账 |
-| prompt 路径 | 前缀 DMA 整段 stage 进 VRAM staging pool（`prefill.cpp:2238/2654` `kv_stage_from_host`），attention 跑在驻留 staging 上，再 `kv_unstage_to_host` DMA 写回（#579 #613） | hbm=0 时每 chunk resolve/copy；hbm>0 时直读池子；mirror 每 chunk 跑；无 staging pool、无 unstage | **要紧**：coherent NVLink 上带宽同源差不多；PCIe 机器上 Strata 的 DMA 批量赢 |
+| prompt 路径 | 前缀 DMA 整段 stage 进 VRAM staging pool（`prefill.cpp:2238/2654` `kv_stage_from_host`），attention 跑在驻留 staging 上，再 `kv_unstage_to_host` DMA 写回（#579 #613） | hbm=0 时每 chunk resolve/copy；hbm>0 时直读池子；mirror 每 chunk 跑；无 staging pool、无 unstage | **要紧**：见 §9.1——staging 把每字节的链路 pass 压成一次，之后读 HBM；直读/逐 chunk 每读一次付一次 |
 | MTP / ring | 静态表 `block → block % n_slots`、不 resolve、resume 时 host 回填（`layer.cpp:862`、`mtp.cpp:1204`、`conversation_snapshot.cpp:219`） | MTP head 池子**没有** slot 区（`state.rs` `new_tiered(..., None)`），head 读自己的池子 | **要紧**：Strata 的 MTP 读 VRAM slot，我们读 host 段 |
 | 定容守卫 | 引擎保证 `n_slots ≥ n_q × (cap/page_size + 2)`（hpp:104-106）；`n_slots < RT(1024)` 直接 `exit(1)`（`kv_stream.cu:218-222`） | 加载期下限 65536 token/层（`slot_cache::KV_SLOT_CACHE_MIN_TOKENS`）+ 运行期 overflow 旗标 | 策略差异：他们硬拒、我们旗标 |
 | 会话/重置 | `kv_stream_reset` 全清（会话切换）；ring restore 回填 | 分配零初始化；旁路切换 clear；无会话切换重置（本分支无 KV 会话恢复） | 缺口，等会话持久化再补 |
@@ -470,3 +470,19 @@ Strata @ `strata-src`（`include/strata/kernels/kv_stream.hpp`、`src/kernels/cu
 （mask vs 回读）、prompt 怎么跑（DMA staging vs 逐 chunk/直读）、MTP 给不给缓存（ring vs 无）、
 写者知不知道驻留（融合单核 vs 三节点 + 自愈）。20K 全 host 那组数是 hbm 定容的问题，不是
 reader 或 kernel 的问题；120K/并发档的判读要看 overflow 与 hot-set 超容时两边的不同代价。
+
+### 9.1 带宽认知（改正）：NVLink 远低于 HBM
+
+这台机器的两个速率：设备 roofline ~894 GB/s（HBM2，bandwidth 表的 device 列）；host 零拷贝
+走 NVLink/ATS ~50–68 GB/s/卡（早前实测）——**差 13–18 倍**。由此四条：
+
+1. 凡是重复触碰 host 数据的读，都跑在本地速率的 ~1/15 上；小块散读还要再吃 NVLink 的延迟。
+2. Strata 的 prompt staging = 每字节一次批量链路 pass，之后读 HBM 速率——比「重复 host 读」
+   严格更好，coherent 与 PCIe  alike；「coherent NVLink 上差不多」是旧认知，错的。PCIe 机器上
+   差距只是更大，不是反过来。
+3. 我们的直读/逐 chunk 读每读一次付一次。20K 开 cache 那组 link 7.38 GB、link_GB/s ~1.0：
+   远低于链路顶（~60 GB/s/卡），所以 damage 表现为延迟/串行化 + 失去 HBM 速率的读，而不是
+   带宽打满——但结论不变：staging 是结构性修法。
+4. 「链路读藏在计算下面」只在每步链路字节 ≪ 步长 × 链路速率时成立（22 MB/步 ≈ 0.37 ms
+   对 10–25 ms 步长 ✓）；工作集把批量 host 流量顶上来时（大上下文 prefill），藏不住，
+   NVLink 速率就是天花板。
