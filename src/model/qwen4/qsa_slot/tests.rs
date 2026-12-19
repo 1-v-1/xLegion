@@ -587,7 +587,14 @@ fn append_parity(backend: &mut Backend) {
     // invisible to alloc_graph; give them memory before the host fills them. No-op elsewhere.
     ctx.alloc_tensors(backend.buffer_type()).unwrap();
 
-    let cells_v: Vec<i32> = vec![66, 70, 200, 322, 9];
+    let cells_v: Vec<i32> = std::env::var("LEGION_PARITY_CELLS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .map(|x| x.trim().parse().expect("a cell"))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![66, 70, 200, 322, 9]);
     let mut map_v = vec![0i32; MapLayout::len_with(nb, ns)];
     map_v[m.slot_of_block + 1] = 1; // block 1 resident in slot 0
     map_v[m.slot_of_block + 3] = 2; // block 3 resident in slot 1
