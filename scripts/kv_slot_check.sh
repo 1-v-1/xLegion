@@ -58,11 +58,14 @@ serve_up() { # serve_up <log> <arm> <prefix flags...>: start and wait; a dead on
              # server retries at half the slots (the region competes with weight staging
              # for VRAM on tight boxes; the floor is the slot cache's own 65536 minimum)
     local log=$1 arm=$2; shift 2
-    local slots=$SLOTS pid attempt=0
+    # NOT named `flags`: bash locals are dynamically scoped, and serve_bg reads the
+    # global `flags` base array by that name — a local shadow here would pass every
+    # prefix flag twice (clap: "cannot be used multiple times").
+    local slots=$SLOTS pid attempt=0 sflags
     while :; do
-        local flags=("$@")
-        if [ "$arm" = on ]; then flags+=(--kv-slot-cache="$slots"); else flags+=(--kv-slot-cache=0); fi
-        pid=$(serve_bg "$log" "${flags[@]}")
+        sflags=("$@")
+        if [ "$arm" = on ]; then sflags+=(--kv-slot-cache="$slots"); else sflags+=(--kv-slot-cache=0); fi
+        pid=$(serve_bg "$log" "${sflags[@]}")
         wait_port "$pid" "$log" && { echo "$pid"; return 0; }
         [ "$arm" = on ] && [ $attempt -lt 2 ] || return 1
         attempt=$((attempt + 1))
