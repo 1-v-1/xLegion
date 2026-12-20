@@ -672,6 +672,13 @@ on 臂服务若死在启动期（region 与 weight staging 抢显存），脚本
   （疑放置+copy 跑在本步写池之前，未证）。1ff358cf^ 与 2e17969c 对照构建均 cuda 编译不过
   （cuda 门控代码当年未上 Linux 编译），深二分需补编译补丁，未做。**后果：slot 开态在
   当前构建上对长 thinking 工作负载不安全；缺省 0 即干净。修复或搁置等用户拍板。**
+- **slot 开态退化已修（0f4cc82f，2026-12-20 容器验证）**：根因是 76906ae6 在 slot plan
+  存在时无条件把设备段零化（强制 host-canonical），把一切 slot-on 形状推上从第一步就坏
+  的流式 resolve/copy 路径。修复删掉该强制零化：slot-on 回到 pre-76906ae6 布局（设备段
+  存活、运行期 bypass 起、读走设备池），region 保留但 inert 并打 INFO 行。验证：slot-on
+  探针 reasoning 943 收敛、tail 连贯、content 462（512 预算截断非循环），日志带
+  "region allocated but inert" 行。流式核本身为何坏仍未命名（字节 dump rig 未做，
+  后续项）；hbm>0 形状的流式未测。
 
 - **长提示的逐请求实例噪声**：26K token 提示下同服三请求第 0 字符即分叉（off 臂、
   确定性三件套、容器形状实测）；短提示（~200 token）同服重复全同。sanitizer 五跑
