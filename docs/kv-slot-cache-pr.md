@@ -53,8 +53,12 @@ and reported at load, bypassed at runtime when it cannot win.
   loop otherwise) with the 128/256 block pick by widest run, the resolve's
   stamp-write skip, the 128-bit vectorised selection walk with per-row
   alignment peeling, and the warp-reduced lookups sum — all bit-identical
-  transformations, all covered by the byte-exact tests on the CPU side and by
-  the box's build and parity runs on the CUDA side.
+  transformations, covered by the byte-exact tests on the CPU side. The fused
+  writer's CUDA kernel has a known quantized-byte defect (docs §12.1: the row
+  scale lands, some cells' quantized bytes land as zeros); its cuda parity
+  test carries `#[ignore]` until the kernel is fixed, and `--kv-append` — the
+  only path that ships those bytes — is off by default, so the default graph
+  uses ggml's nodes and is unaffected.
 - The startup log now states what an operator needs before misreading a slow
   start: which raise bound moved their number (floor or guard), that a
   region-on pool keeps no device span and so never stands down, and a line
@@ -72,7 +76,9 @@ and reported at load, bypassed at runtime when it cannot win.
   (on 8.14 s / off 3.47 s — the bypass standing over an all-host pool, fixed
   by the `hbm > 0` gate). `greedy` byte-parity, the 120K and concurrency-4
   arms and the counter readings (`overflow ≈ 0`, `stale ≡ 0`) are the runbook
-  in docs/kv-slot-cache.md §12, pending on the box.
+  in docs/kv-slot-cache.md §12, pending on the box; §12.1 records why the
+  long-prompt byte-parity reading is instance-noise-bound and what the
+  canary line is while that decision is open.
 - With no new flags nothing changes: region off is the same graph as before.
 
 # Tooling
