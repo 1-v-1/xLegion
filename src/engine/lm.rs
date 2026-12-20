@@ -6101,9 +6101,16 @@ impl LmEngine {
             (cfg.spec.k + 1).max(1) * cfg.max_seqs.max(1),
             exec.model().qsa_top_k(),
         );
-        let mut slot_plan = slot_cache::plan(cfg.kv_slot_cache.max(guard), hp.n_layer, |il| {
-            hp.arch.indexed(il)
-        });
+        // 0 means off (the flag's documented meaning, and what every script arm treats it
+        // as); the sizing guard only lifts a NON-ZERO request. Forcing the floor at 0 used
+        // to leave a streaming host-canonical region running for "off" arms.
+        let mut slot_plan = if cfg.kv_slot_cache == 0 {
+            None
+        } else {
+            slot_cache::plan(cfg.kv_slot_cache.max(guard), hp.n_layer, |il| {
+                hp.arch.indexed(il)
+            })
+        };
         if let Some(p) = &slot_plan {
             if cfg.switches.kv_vmm.is_some() {
                 // The doc's §4.2 promised this warn; the code never had it. Both take free
