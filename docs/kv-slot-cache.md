@@ -663,6 +663,16 @@ on 臂服务若死在启动期（region 与 weight staging 抢显存），脚本
 
 ### 12.1 已知问题（2026-12-19 容器与宿主实测归档）
 
+- **slot 开态长 reasoning 退化（未命名回归，缓解已 shipped）**：2026-12-20 容器实测——
+  slot 开（150000/65536，host 正本 + 流式 resolve）时开 thinking 的长 reasoning（16–32K
+  token）重复循环吃满预算、content 空；真关（`--kv-slot-cache 0`，89f3993b 起 0 即真关）
+  同提示干净（content 1067 / reasoning 943 / stop）。矩阵：老构建 slot 开干净、新构建 slot
+  开退化、新构建真关干净 ⇒ 回归 = 新构建 × slot 开的交互；计数器 stale 0 / evicted 0 /
+  misses 2.6K vs lookups 9.8M ⇒ 驱逐/溢出/stale 修复路径全排除，坏的是放入 slot 的字节本身
+  （疑放置+copy 跑在本步写池之前，未证）。1ff358cf^ 与 2e17969c 对照构建均 cuda 编译不过
+  （cuda 门控代码当年未上 Linux 编译），深二分需补编译补丁，未做。**后果：slot 开态在
+  当前构建上对长 thinking 工作负载不安全；缺省 0 即干净。修复或搁置等用户拍板。**
+
 - **长提示的逐请求实例噪声**：26K token 提示下同服三请求第 0 字符即分叉（off 臂、
   确定性三件套、容器形状实测）；短提示（~200 token）同服重复全同。sanitizer 五跑
   （initcheck 热核/全仪表、memcheck、synccheck、racecheck）全清、九维旗标 bisect 清、
