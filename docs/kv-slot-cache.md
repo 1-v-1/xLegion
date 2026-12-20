@@ -681,6 +681,14 @@ on 臂服务若死在启动期（region 与 weight staging 抢显存），脚本
   后续项）；hbm>0 形状的流式未测。宿主工具链（gcc-toolset-12，xlp worktree @ a687a6c）
   复验同过：greedy 金丝雀短提示 on/off 逐字节 same（69/69），笨复验 slot-on 32768 预算
   content 1067 / reasoning 943 / stop，与容器基线逐字同。ab 生产形状（6 卡）仍待用户机。
+- **ab 档双形状读数（2026-12-20）**：2 卡容器（修复构建、region inert + bypass、
+  KV_SLOT_GPUS=2 / KV_SLOT_HOST_TOKENS=1048576）decode tok/s on/off = 20K/1 62.7/68.8、
+  20K/4 157.8/128.2、120K/1 47.3/47.7、120K/4 65.5/68.1 ⇒ on≈off 噪声带内（20K/4 的
+  +23% 为单跑方差），修复无回归、inert region 不带来提速（设计如此：正确性优先）。
+  用户手动 6 卡（decode | prefill）：kv-cache-tokens 0 + slot 20k = C1 37.67/2595.86、
+  C4 146.04/1258.19；kv-cache-tokens 20k + slot 0 = C1 94.08/7544.33、C4 196.55/1359.77
+  ⇒ host-canonical + region 形状在 6 卡上输给设备段形状（C1 decode 2.5x、prefill 2.9x）；
+  修复形状（设备段 + region 共存）6 卡未测。容器随后关闭，容器侧 ab 以本节为准。
 
 - **长提示的逐请求实例噪声**：26K token 提示下同服三请求第 0 字符即分叉（off 臂、
   确定性三件套、容器形状实测）；短提示（~200 token）同服重复全同。sanitizer 五跑
