@@ -84,7 +84,15 @@ fn main() {
         .define("GGML_CUDA", if cuda { "ON" } else { "OFF" })
         // Replays a decode step's kernels as one captured CUDA graph when the step's ggml graph
         // is unchanged (the engine reuses it); llama.cpp builds with this on, ggml alone off.
-        .define("GGML_CUDA_GRAPHS", if cuda { "ON" } else { "OFF" })
+        // Env-overridable for diagnosis: a degenerate-reasoning bisect suspects graph replay.
+        .define(
+            "GGML_CUDA_GRAPHS",
+            if cuda {
+                env::var("GGML_CUDA_GRAPHS").unwrap_or_else(|_| "ON".into())
+            } else {
+                "OFF".into()
+            },
+        )
         .profile("Release");
     if let Ok(archs) = env::var("CMAKE_CUDA_ARCHITECTURES") {
         cfg.define("CMAKE_CUDA_ARCHITECTURES", archs);
