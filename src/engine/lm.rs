@@ -6191,8 +6191,19 @@ impl LmEngine {
             // authoritative copy sits in the host tier end to end, so cache and pool stop
             // competing for the same free memory — the span this fit measured stays with
             // the region, and the resolve/copy path serves every read (§4.6).
-            if slot_plan.is_some() {
-                hbm_blocks = 0;
+            // The forced host-canonical zeroing ("the cache stops competing with the pool",
+            // 76906ae6) is gone: with a slot plan present it pushed every slot-ON shape onto
+            // the streaming resolve/copy path, and that path corrupts from the first step
+            // (repetition-loop degeneration, CCG mem_1797747181612_156aa1). Without it the
+            // device span survives, the runtime bypass stands, and reads serve from the
+            // device pool — the pre-76906ae6 layout, which measured clean with slot ON.
+            if slot_plan.is_some() && hbm_blocks > 0 {
+                tracing::info!(
+                    device_blocks = hbm_blocks,
+                    "KV slot cache: region allocated but inert — the device span survives, \
+                     so the runtime bypass stands and reads serve from the device pool; the \
+                     streaming resolve/copy path stays down (it corrupts from the first step)"
+                );
             }
             let mut slot_give = 0;
             if let Some(p) = &slot_plan {
