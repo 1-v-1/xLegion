@@ -678,7 +678,9 @@ on 臂服务若死在启动期（region 与 weight staging 抢显存），脚本
   存活、运行期 bypass 起、读走设备池），region 保留但 inert 并打 INFO 行。验证：slot-on
   探针 reasoning 943 收敛、tail 连贯、content 462（512 预算截断非循环），日志带
   "region allocated but inert" 行。流式核本身为何坏仍未命名（字节 dump rig 未做，
-  后续项）；hbm>0 形状的流式未测。
+  后续项）；hbm>0 形状的流式未测。宿主工具链（gcc-toolset-12，xlp worktree @ a687a6c）
+  复验同过：greedy 金丝雀短提示 on/off 逐字节 same（69/69），笨复验 slot-on 32768 预算
+  content 1067 / reasoning 943 / stop，与容器基线逐字同。ab 生产形状（6 卡）仍待用户机。
 
 - **长提示的逐请求实例噪声**：26K token 提示下同服三请求第 0 字符即分叉（off 臂、
   确定性三件套、容器形状实测）；短提示（~200 token）同服重复全同。sanitizer 五跑
